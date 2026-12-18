@@ -6,7 +6,9 @@ description = "Pirouette's window: recent clips, trim editor, Discord compressio
 license = "MIT"
 
 [dependencies]
-gpui = "0.2"
+# No default features: "windows-manifest" would embed a second manifest and clash
+# with the one the exe already carries (pirouette.manifest).
+gpui = { version = "0.2", default-features = false, features = ["font-kit"] }
 pirouette-core = { path = "../pirouette-core" }
 pirouette-media = { path = "../pirouette-media" }
 async-channel = "2"
