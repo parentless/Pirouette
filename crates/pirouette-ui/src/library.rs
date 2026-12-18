@@ -1,0 +1,119 @@
+//! Pure logic for the clips tab: filtering, grid geometry, cache keys.
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use pirouette_core::clips::ClipInfo;
+
+pub const ALL: &str = "All";
+pub const CARD_MIN_W: f32 = 190.0;
+pub const GAP: f32 = 10.0;
+pub const META_H: f32 = 48.0;
+
+/// Indices of the clips shown for `filter` ("All" or a game, case-insensitive).
+pub fn visible(clips: &[ClipInfo], filter: &str) -> Vec<usize> {
+    clips
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| filter == ALL || c.game.eq_ignore_ascii_case(filter))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// CSS `repeat(auto-fill, minmax(190px, 1fr))`: how many columns fit.
+pub fn columns(avail_w: f32) -> usize {
+    (((avail_w + GAP) / (CARD_MIN_W + GAP)).floor() as usize).max(1)
+}
+
+pub fn card_width(avail_w: f32, cols: usize) -> f32 {
+    ((avail_w - GAP * (cols as f32 - 1.0)) / cols as f32).max(1.0)
+}
+
+/// Height of one card: 16:9 picture + caption.
+pub fn card_height(card_w: f32) -> f32 {
+    (card_w * 9.0 / 16.0).round() + META_H
+}
+
+/// Next focused index when moving by arrow key inside `n` cards.
+pub fn move_focus(cur: Option<usize>, n: usize, cols: usize, dx: i32, dy: i32) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    let Some(i) = cur else { return Some(0) };
+    let step = dx as i64 + dy as i64 * cols as i64;
+    let j = (i as i64 + step).clamp(0, n as i64 - 1) as usize;
+    Some(j)
+}
+
+/// Stable (across runs) cache key for a thumbnail: path + mtime + size.
+pub fn thumb_key(path: &Path, modified: SystemTime, size: u64) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut feed = |bytes: &[u8]| {
+        for b in bytes {
+            h = (h ^ *b as u64).wrapping_mul(0x100000001b3);
+        }
+    };
+    feed(path.to_string_lossy().as_bytes());
+    let ns = modified.duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    feed(&ns.to_le_bytes());
+    feed(&size.to_le_bytes());
+    format!("{h:016x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn clip(game: &str) -> ClipInfo {
+        ClipInfo {
+            path: PathBuf::from(format!("{game}.mp4")),
+            file_name: format!("{game}.mp4"),
+            game: game.into(),
+            taken: None,
+            modified: UNIX_EPOCH,
+            size: 1,
+            duration_secs: 1.0,
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            audio_tracks: 0,
+        }
+    }
+
+    #[test]
+    fn filter_is_case_insensitive() {
+        let v = [clip("cs2"), clip("Valorant"), clip("CS2")];
+        assert_eq!(visible(&v, ALL), vec![0, 1, 2]);
+        assert_eq!(visible(&v, "CS2"), vec![0, 2]);
+        assert!(visible(&v, "apex").is_empty());
+    }
+
+    #[test]
+    fn grid_columns() {
+        assert_eq!(columns(732.0), 3);
+        assert_eq!(columns(100.0), 1);
+        assert_eq!(columns(790.0), 4);
+        let w = card_width(732.0, 3);
+        assert!((w - 237.333).abs() < 0.01);
+        assert_eq!(card_height(240.0), 135.0 + META_H);
+    }
+
+    #[test]
+    fn arrow_focus() {
+        assert_eq!(move_focus(None, 5, 3, 1, 0), Some(0));
+        assert_eq!(move_focus(Some(1), 5, 3, 0, 1), Some(4));
+        assert_eq!(move_focus(Some(4), 5, 3, 0, 1), Some(4));
+        assert_eq!(move_focus(Some(0), 5, 3, -1, 0), Some(0));
+        assert_eq!(move_focus(Some(0), 0, 3, 1, 0), None);
+    }
+
+    #[test]
+    fn thumb_key_changes_with_inputs() {
+        let p = Path::new("a.mp4");
+        let k1 = thumb_key(p, UNIX_EPOCH, 10);
+        assert_eq!(k1, thumb_key(p, UNIX_EPOCH, 10));
+        assert_ne!(k1, thumb_key(p, UNIX_EPOCH, 11));
+        assert_ne!(k1, thumb_key(Path::new("b.mp4"), UNIX_EPOCH, 10));
+        assert_ne!(k1, thumb_key(p, UNIX_EPOCH + std::time::Duration::from_secs(1), 10));
+    }
+}

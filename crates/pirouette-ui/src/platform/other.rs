@@ -1,0 +1,37 @@
+//! Stand-ins for non-Windows development builds.
+use std::path::Path;
+use std::process::Command;
+
+pub fn single_instance() -> bool {
+    true
+}
+
+pub fn reduced_motion() -> bool {
+    false
+}
+
+pub fn open_default(path: &Path) -> Result<(), String> {
+    Command::new("open").arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+pub fn reveal(path: &Path) -> Result<(), String> {
+    Command::new("open").arg("-R").arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Ok(true) = moved to the Recycle Bin, Ok(false) = deleted for good.
+pub fn trash(path: &Path) -> Result<bool, String> {
+    std::fs::remove_file(path).map(|_| false).map_err(|e| e.to_string())
+}
+
+pub fn copy_file(_path: &Path) -> Result<(), String> {
+    Err("Copying files to the clipboard is Windows only".into())
+}
+
+pub fn notify_reload() {}
+
+/// False when the recorder couldn't be reached.
+pub fn show_recorder_settings() -> bool {
+    false
+}
+
+pub const HAS_RECYCLE_BIN: bool = false;

@@ -1,0 +1,349 @@
+//! The single seam between the UI and pirouette-core / pirouette-media.
+//!
+//! Every call the UI makes goes through here, so the demo backend
+//! (`PIROUETTE_DEMO=1`, for developing on a Mac) can stand in for the real one.
+//! Nothing in this file touches GPUI.
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
+
+use pirouette_core::clips::{ClipInfo, Stamp};
+use pirouette_core::discord::Plan;
+use pirouette_core::mp4::{Probe, TrimRange, TrimResult};
+use pirouette_core::settings::{Config, RecorderStatus};
+pub use pirouette_media::{CompressJob, Rgba};
+
+static DEMO: OnceLock<bool> = OnceLock::new();
+
+pub fn init() {
+    let on = std::env::var("PIROUETTE_DEMO").map(|v| !v.is_empty() && v != "0").unwrap_or(false);
+    let _ = DEMO.set(on);
+    if on {
+        demo::seed();
+    }
+}
+
+pub fn is_demo() -> bool {
+    *DEMO.get().unwrap_or(&false)
+}
+
+pub fn config_dir() -> PathBuf {
+    if is_demo() { demo::dir().join("config") } else { pirouette_core::settings::config_dir() }
+}
+
+pub fn load_config() -> Config {
+    if is_demo() {
+        return Config {
+            save_folder: demo::dir(),
+            theme: "dark".into(),
+            replay_seconds: 60,
+            gpu_priority: "low".into(),
+            low_impact: true,
+        };
+    }
+    pirouette_core::settings::load_config(&config_dir())
+}
+
+pub fn save_keys(updates: &[(&str, String)]) -> io::Result<()> {
+    if is_demo() {
+        return Ok(());
+    }
+    pirouette_core::settings::save_keys(&config_dir(), updates)
+}
+
+pub fn read_status() -> Option<RecorderStatus> {
+    if is_demo() {
+        return Some(RecorderStatus {
+            video: "Recording 1080p60 with NVIDIA H.264 Encoder MFT".into(),
+            audio_problem: std::env::var("PIROUETTE_DEMO_AUDIO_PROBLEM").unwrap_or_default(),
+            replay_seconds: 60,
+            updated_unix: now_unix(),
+        });
+    }
+    pirouette_core::settings::read_status(&config_dir())
+}
+
+pub fn now_unix() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Files we create while working (never shown as clips).
+pub const TEMP_MARK: &str = ".pirouette-tmp";
+
+pub fn scan(folder: &Path) -> Vec<ClipInfo> {
+    let mut v = if is_demo() { demo::scan(folder) } else { pirouette_core::clips::scan(folder) };
+    v.retain(|c| !c.file_name.contains(TEMP_MARK));
+    v
+}
+
+pub fn games(clips: &[ClipInfo]) -> Vec<(String, usize)> {
+    pirouette_core::clips::games(clips)
+}
+
+pub fn unused_copy_path(original: &Path, suffix: &str) -> PathBuf {
+    pirouette_core::clips::unused_copy_path(original, suffix)
+}
+
+/// A scratch path in the clip's folder that scan() hides.
+pub fn temp_path(original: &Path) -> PathBuf {
+    let stem = original.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    original.with_file_name(format!("{stem}{TEMP_MARK}.mp4"))
+}
+
+pub fn plan(duration_secs: f64, audio_bps: u32, limit: u64) -> Option<Plan> {
+    if is_demo() {
+        let total = limit as f64 * 8.0 * 0.93 / duration_secs.max(1.0);
+        let v = total - audio_bps as f64;
+        return (v > 100_000.0).then_some(Plan { video_bps: v as u32, audio_bps, safety: 0.93 });
+    }
+    pirouette_core::discord::plan(duration_secs, audio_bps, limit)
+}
+
+pub fn probe(path: &Path) -> io::Result<Probe> {
+    if is_demo() { demo::probe(path) } else { pirouette_core::mp4::probe(path) }
+}
+
+pub fn estimate_size(path: &Path, range: TrimRange) -> io::Result<u64> {
+    if is_demo() {
+        let p = demo::probe(path)?;
+        return Ok((p.file_size as f64 * (range.end - range.start) / p.duration_secs) as u64);
+    }
+    pirouette_core::mp4::estimate_size(path, range)
+}
+
+pub fn trim(input: &Path, output: &Path, range: TrimRange) -> io::Result<TrimResult> {
+    if is_demo() { demo::trim(input, output, range) } else { pirouette_core::mp4::trim(input, output, range) }
+}
+
+pub fn thumbnail(path: &Path, max_width: u32) -> pirouette_media::Result<Rgba> {
+    if is_demo() { demo::thumbnail(path, max_width) } else { pirouette_media::thumbnail(path, max_width) }
+}
+
+pub fn compress(job: &CompressJob, progress: &dyn Fn(f32), cancel: &AtomicBool) -> pirouette_media::Result<u64> {
+    if is_demo() { demo::compress(job, progress, cancel) } else { pirouette_media::compress(job, progress, cancel) }
+}
+
+/// Frame source for the editor (lives on one worker thread).
+pub enum PreviewHandle {
+    Real(pirouette_media::Preview),
+    Demo { duration: f64, next: f64, w: u32 },
+}
+
+impl PreviewHandle {
+    pub fn open(path: &Path, max_width: u32) -> Result<Self, String> {
+        if is_demo() {
+            let d = demo::probe(path).map_err(|e| e.to_string())?.duration_secs;
+            return Ok(Self::Demo { duration: d, next: 0.0, w: max_width });
+        }
+        pirouette_media::Preview::open(path, max_width).map(Self::Real)
+    }
+
+    pub fn frame_at(&mut self, secs: f64) -> Result<Rgba, String> {
+        match self {
+            Self::Real(p) => p.frame_at(secs),
+            Self::Demo { duration, next, w } => {
+                std::thread::sleep(Duration::from_millis(15));
+                *next = secs + 1.0 / 30.0;
+                Ok(demo::frame(secs, *duration, *w))
+            }
+        }
+    }
+
+    pub fn next_frame(&mut self) -> Result<Option<(f64, Rgba)>, String> {
+        match self {
+            Self::Real(p) => p.next_frame(),
+            Self::Demo { duration, next, w } => {
+                if *next >= *duration {
+                    return Ok(None);
+                }
+                let t = *next;
+                *next += 1.0 / 30.0;
+                Ok(Some((t, demo::frame(t, *duration, *w))))
+            }
+        }
+    }
+}
+
+/// Demo backend: sparse fake clips in a temp folder, gradient pictures and
+/// fake progress, so every flow can be driven without Windows.
+mod demo {
+    use super::*;
+    use std::fs::File;
+
+    pub fn dir() -> PathBuf {
+        std::env::temp_dir().join("pirouette-demo")
+    }
+
+    const CLIPS: [(&str, u64); 9] = [
+        ("cs2 2026-12-16 21-14-03", 142_000_000),
+        ("valorant 2026-12-16 20-31-44", 98_000_000),
+        ("apex 2026-12-16 19-02-10", 151_000_000),
+        ("cs2 2026-12-15 22-47-31", 44_000_000),
+        ("desktop 2026-12-15 18-20-09", 21_000_000),
+        ("fortnite 2026-12-14 23-05-55", 133_000_000),
+        ("valorant 2026-12-14 20-10-02", 76_000_000),
+        ("cs2 2026-12-13 19-58-40", 118_000_000),
+        ("apex 2026-12-12 21-33-17", 64_000_000),
+    ];
+
+    pub fn seed() {
+        let d = dir();
+        let _ = std::fs::create_dir_all(&d);
+        let _ = std::fs::create_dir_all(d.join("config"));
+        let empty = std::fs::read_dir(&d)
+            .map(|r| !r.flatten().any(|e| e.path().extension().is_some_and(|x| x == "mp4")))
+            .unwrap_or(true);
+        if !empty {
+            return;
+        }
+        let n: usize = std::env::var("PIROUETTE_DEMO_COUNT").ok().and_then(|v| v.parse().ok()).unwrap_or(CLIPS.len());
+        for i in 0..n {
+            let (name, size) = CLIPS[i % CLIPS.len()];
+            let name = if i < CLIPS.len() { name.to_string() } else { format!("{name} ({i})") };
+            if let Ok(f) = File::create(d.join(format!("{name}.mp4"))) {
+                let _ = f.set_len(size);
+            }
+        }
+    }
+
+    fn hash(s: &str) -> u32 {
+        let mut h: u32 = 2166136261;
+        for b in s.bytes() {
+            h = (h ^ b as u32).wrapping_mul(16777619);
+        }
+        h
+    }
+
+    fn stem(p: &Path) -> String {
+        p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    /// 15..=60 s, stable per name; "(discord)" copies keep their parent's length.
+    fn duration(p: &Path) -> f64 {
+        let s = stem(p);
+        let base = s.split(" (").next().unwrap_or(&s).to_string();
+        15.0 + (hash(&base) % 46) as f64
+    }
+
+    fn stamp(stem: &str) -> Option<Stamp> {
+        let mut it = stem.split(' ').skip(1);
+        let d: Vec<u16> = it.next()?.split('-').filter_map(|x| x.parse().ok()).collect();
+        let t: Vec<u8> = it.next()?.split('-').filter_map(|x| x.parse().ok()).collect();
+        (d.len() == 3 && t.len() == 3).then(|| Stamp {
+            year: d[0],
+            month: d[1] as u8,
+            day: d[2] as u8,
+            hour: t[0],
+            minute: t[1],
+            second: t[2],
+        })
+    }
+
+    pub fn scan(folder: &Path) -> Vec<ClipInfo> {
+        let mut v: Vec<ClipInfo> = std::fs::read_dir(folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "mp4"))
+            .filter_map(|e| {
+                let meta = e.metadata().ok()?;
+                let path = e.path();
+                let s = stem(&path);
+                let game = s.split(' ').next().unwrap_or("Other").to_string();
+                Some(ClipInfo {
+                    file_name: e.file_name().to_string_lossy().into_owned(),
+                    game,
+                    taken: stamp(&s),
+                    modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                    size: meta.len(),
+                    duration_secs: duration(&path),
+                    width: 1920,
+                    height: 1080,
+                    fps: 60.0,
+                    audio_tracks: 1,
+                    path,
+                })
+            })
+            .collect();
+        v.sort_by(|a, b| (b.taken, b.modified).cmp(&(a.taken, a.modified)));
+        v
+    }
+
+    pub fn probe(path: &Path) -> io::Result<Probe> {
+        let meta = std::fs::metadata(path)?;
+        let d = duration(path);
+        Ok(Probe {
+            duration_secs: d,
+            width: 1920,
+            height: 1080,
+            fps: 60.0,
+            keyframes: (0..d.floor() as usize).map(|i| i as f64).collect(),
+            audio_tracks: 1,
+            file_size: meta.len(),
+        })
+    }
+
+    pub fn trim(input: &Path, output: &Path, r: TrimRange) -> io::Result<TrimResult> {
+        std::thread::sleep(Duration::from_millis(350));
+        let p = probe(input)?;
+        let start = r.start.floor();
+        let size = (p.file_size as f64 * (r.end - start) / p.duration_secs) as u64;
+        File::create(output)?.set_len(size)?;
+        Ok(TrimResult { start, end: r.end, size })
+    }
+
+    fn rgb_at(g: u32, u: f32, v: f32, shift: f32) -> [u8; 4] {
+        let a = ((g >> 3) & 0xff) as f32 / 255.0;
+        let r = 0.10 + 0.35 * u * (0.5 + a) + 0.1 * shift;
+        let gr = 0.14 + 0.30 * v + 0.1 * (1.0 - u);
+        let b = 0.22 + 0.35 * (1.0 - v) * (0.5 + 0.5 * a) + 0.2 * shift;
+        [(r.min(1.0) * 255.0) as u8, (gr.min(1.0) * 255.0) as u8, (b.min(1.0) * 255.0) as u8, 255]
+    }
+
+    pub fn thumbnail(path: &Path, max_w: u32) -> pirouette_media::Result<Rgba> {
+        std::thread::sleep(Duration::from_millis(40 + (hash(&stem(path)) % 200) as u64));
+        let (w, h) = (max_w.min(320), max_w.min(320) * 9 / 16);
+        let g = hash(&stem(path));
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                px.extend_from_slice(&rgb_at(g, x as f32 / w as f32, y as f32 / h as f32, 0.0));
+            }
+        }
+        Ok(Rgba { width: w, height: h, pixels: px })
+    }
+
+    /// A gradient that drifts with time plus a bar sweeping across it.
+    pub fn frame(t: f64, dur: f64, max_w: u32) -> Rgba {
+        let (w, h) = (max_w.min(480), max_w.min(480) * 9 / 16);
+        let shift = (t / dur.max(1.0)) as f32;
+        let bar = (shift * w as f32) as u32;
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let mut c = rgb_at(0x5a, x as f32 / w as f32, y as f32 / h as f32, shift);
+                if x.abs_diff(bar) < 3 {
+                    c = [255, 255, 255, 255];
+                }
+                px.extend_from_slice(&c);
+            }
+        }
+        Rgba { width: w, height: h, pixels: px }
+    }
+
+    pub fn compress(job: &CompressJob, progress: &dyn Fn(f32), cancel: &AtomicBool) -> pirouette_media::Result<u64> {
+        for i in 0..=40 {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
+            progress(i as f32 / 40.0);
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let secs = (job.end - job.start).max(1.0);
+        let size = ((job.video_bps + job.audio_bps) as f64 / 8.0 * secs * 0.99) as u64;
+        File::create(&job.output).and_then(|f| f.set_len(size)).map_err(|e| e.to_string())?;
+        Ok(size)
+    }
+}

@@ -1,0 +1,37 @@
+//! Messages that background threads send to the UI.
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use pirouette_core::clips::ClipInfo;
+use pirouette_core::mp4::Probe;
+use pirouette_core::settings::RecorderStatus;
+use gpui::RenderImage;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveKind {
+    Copy,
+    Replace,
+    Discord,
+}
+
+pub struct Finished {
+    pub path: PathBuf,
+    pub size: u64,
+    /// Whether the new file made it onto the clipboard (or why not).
+    pub copied: Result<(), String>,
+}
+
+pub enum Msg {
+    Scanned { folder: PathBuf, clips: Vec<ClipInfo> },
+    Status(Option<RecorderStatus>),
+    Thumb { path: PathBuf, img: Option<Arc<RenderImage>> },
+    Toast { text: String, error: bool },
+    Progress { key: PathBuf, p: f32, note: Option<String> },
+    CompressDone { key: PathBuf, result: Result<Finished, String> },
+    EditorProbe { ver: u64, result: Result<Probe, String> },
+    EditorFrame { ver: u64, t: f64, img: Arc<RenderImage> },
+    EditorEnded { ver: u64 },
+    EditorStrip { ver: u64, i: usize, img: Arc<RenderImage> },
+    EditorEstimate { ver: u64, start: f64, end: f64, size: u64 },
+    EditorSaved { ver: u64, kind: SaveKind, result: Result<PathBuf, String> },
+}

@@ -1,0 +1,8 @@
+[package]
+name = "pirouette-core"
+version = "0.1.0"
+edition = "2024"
+description = "Pirouette's clip library: MP4 probing, lossless trimming, clip index, Discord size planning, config access. Pure Rust, no Windows APIs."
+license = "MIT"
+
+[dependencies]

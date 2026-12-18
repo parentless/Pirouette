@@ -1,0 +1,187 @@
+//! Windows OS integration for pirouette-ui: single-instance mutex, reduced motion,
+//! Shell open/reveal/Recycle Bin, CF_HDROP clipboard copy, and IPC to pirouette.exe.
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, GlobalFree, HANDLE, LPARAM, WPARAM,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
+};
+use windows::Win32::System::Ole::CF_HDROP;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Shell::{
+    DROPFILES, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+    SHFILEOPSTRUCTW, SHFileOperationW, ShellExecuteW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, PostMessageW, RegisterWindowMessageW, SPI_GETCLIENTAREAANIMATION,
+    SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+};
+use windows::core::{BOOL, PCWSTR, w};
+
+pub const HAS_RECYCLE_BIN: bool = true;
+
+static INSTANCE_MUTEX: OnceLock<usize> = OnceLock::new();
+
+fn to_wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn path_wide_nul(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn clean_abs_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map(|d| d.join(path)).unwrap_or_else(|_| path.to_path_buf())
+    };
+    let s = abs.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        abs
+    }
+}
+
+pub fn single_instance() -> bool {
+    unsafe {
+        let Ok(handle) = CreateMutexW(None, true, w!("Local\\Pirouette.UI.SingleInstance")) else {
+            return true;
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            return false;
+        }
+        let _ = INSTANCE_MUTEX.set(handle.0 as usize);
+        true
+    }
+}
+
+pub fn reduced_motion() -> bool {
+    unsafe {
+        let mut animations_enabled: i32 = 1;
+        let ok = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut animations_enabled as *mut i32 as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        ok.is_ok() && animations_enabled == 0
+    }
+}
+
+pub fn open_default(path: &Path) -> Result<(), String> {
+    let wpath = path_wide_nul(&clean_abs_path(path));
+    let h = unsafe {
+        ShellExecuteW(None, w!("open"), PCWSTR(wpath.as_ptr()), None, None, SW_SHOWNORMAL)
+    };
+    if (h.0 as isize) > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW failed ({})", h.0 as isize))
+    }
+}
+
+pub fn reveal(path: &Path) -> Result<(), String> {
+    let abs = clean_abs_path(path);
+    Command::new("explorer.exe")
+        .arg(format!("/select,{}", abs.display()))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Ok(true) = moved to the Recycle Bin, Ok(false) = deleted for good.
+pub fn trash(path: &Path) -> Result<bool, String> {
+    let abs = clean_abs_path(path);
+    let mut from: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    from.push(0);
+    from.push(0); // SHFileOperationW requires double-NUL termination.
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        ..Default::default()
+    };
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code == 0 && !op.fAnyOperationsAborted.as_bool() {
+        Ok(true)
+    } else {
+        Err(format!("SHFileOperationW failed ({code})"))
+    }
+}
+
+pub fn copy_file(path: &Path) -> Result<(), String> {
+    let abs = clean_abs_path(path);
+    let mut wide: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    wide.push(0);
+    wide.push(0); // CF_HDROP list is double-NUL terminated.
+
+    let header_bytes = size_of::<DROPFILES>();
+    let total_bytes = header_bytes + wide.len() * size_of::<u16>();
+
+    unsafe {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes)
+            .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(hmem));
+            return Err("GlobalLock failed".into());
+        }
+        let header = ptr as *mut DROPFILES;
+        (*header).pFiles = header_bytes as u32;
+        (*header).fWide = BOOL(1);
+        let dst = (ptr as *mut u8).add(header_bytes) as *mut u16;
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        let _ = GlobalUnlock(hmem);
+
+        if let Err(e) = OpenClipboard(None) {
+            let _ = GlobalFree(Some(hmem));
+            return Err(format!("OpenClipboard failed: {e}"));
+        }
+        let _ = EmptyClipboard();
+        let set = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hmem.0)));
+        let _ = CloseClipboard();
+        match set {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                let _ = GlobalFree(Some(hmem));
+                Err(format!("SetClipboardData failed: {e}"))
+            }
+        }
+    }
+}
+
+fn post_recorder(msg_name: &str) -> bool {
+    let wide = to_wide_nul(msg_name);
+    unsafe {
+        let Ok(hwnd) = FindWindowW(w!("Pirouette.Recorder"), None) else {
+            return false;
+        };
+        if hwnd.is_invalid() {
+            return false;
+        }
+        let msg = RegisterWindowMessageW(PCWSTR(wide.as_ptr()));
+        msg != 0 && PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)).is_ok()
+    }
+}
+
+pub fn notify_reload() {
+    let _ = post_recorder("Pirouette.ReloadConfig");
+}
+
+/// False when the recorder couldn't be reached.
+pub fn show_recorder_settings() -> bool {
+    post_recorder("Pirouette.ShowSettings")
+}

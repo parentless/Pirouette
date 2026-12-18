@@ -1,0 +1,64 @@
+//! Small text formatters shared by the views.
+
+/// "0:58.0": minutes, seconds and tenths.
+pub fn time_tenths(secs: f64) -> String {
+    let secs = secs.max(0.0);
+    let tenths = (secs * 10.0).round() as u64;
+    let (m, r) = (tenths / 600, tenths % 600);
+    format!("{}:{:02}.{}", m, r / 10, r % 10)
+}
+
+/// "0:58": whole seconds, rounded down.
+pub fn time_whole(secs: f64) -> String {
+    let s = secs.max(0.0).floor() as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// Decimal megabytes like Discord counts them: "142 MB", "49.6 MB", "820 KB".
+pub fn size(bytes: u64) -> String {
+    if bytes >= 100_000_000 {
+        format!("{} MB", (bytes as f64 / 1e6).round() as u64)
+    } else if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1e6)
+    } else {
+        format!("{} KB", (bytes as f64 / 1e3).round() as u64)
+    }
+}
+
+/// "Dec 16, 21:14" from a parsed stamp; empty when unknown.
+pub fn stamp(s: Option<pirouette_core::clips::Stamp>) -> String {
+    const M: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    match s {
+        Some(s) if (1..=12).contains(&s.month) => {
+            format!("{} {}, {:02}:{:02}", M[s.month as usize - 1], s.day, s.hour, s.minute)
+        }
+        _ => String::new(),
+    }
+}
+
+/// File name without the ".mp4".
+pub fn stem(file_name: &str) -> &str {
+    file_name.strip_suffix(".mp4").unwrap_or(file_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times() {
+        assert_eq!(time_tenths(58.0), "0:58.0");
+        assert_eq!(time_tenths(41.5), "0:41.5");
+        assert_eq!(time_tenths(61.26), "1:01.3");
+        assert_eq!(time_whole(59.9), "0:59");
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(size(142_000_000), "142 MB");
+        assert_eq!(size(49_600_000), "49.6 MB");
+        assert_eq!(size(820_000), "820 KB");
+    }
+}
