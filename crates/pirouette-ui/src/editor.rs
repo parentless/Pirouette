@@ -50,6 +50,7 @@ impl Editor {
         let stop = Arc::new(AtomicBool::new(false));
         let duration = clip.duration_secs.max(0.0);
         let prev_tx = jobs::spawn_preview(tx, ver, clip.path.clone(), stop.clone());
+        crate::trace::watchdog(stop.clone());
         let est_tx = jobs::spawn_estimator(tx, ver, clip.path.clone());
         jobs::probe(tx, ver, clip.path.clone());
         let _ = prev_tx.send(PreviewCmd::Seek(0.0));

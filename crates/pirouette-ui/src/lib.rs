@@ -14,6 +14,7 @@ mod platform;
 mod squeeze;
 mod theme;
 mod timeline;
+mod trace;
 mod view;
 mod view_clips;
 mod view_editor;
@@ -28,6 +29,7 @@ pub fn run() {
         return;
     }
     backend::init();
+    trace::init();
     anim::set_reduced_motion(platform::reduced_motion());
 
     Application::new().run(|cx: &mut App| {

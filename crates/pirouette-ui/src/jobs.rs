@@ -242,10 +242,19 @@ pub fn spawn_preview(tx: &Tx, ver: u64, path: PathBuf, stop: Arc<AtomicBool>) ->
 }
 
 fn send_frame(tx: &Tx, ver: u64, t: f64, rgba: Rgba) {
+    use std::sync::atomic::Ordering::Relaxed;
     if let Some(img) = to_image(rgba) {
+        crate::trace::IN_FLIGHT.fetch_add(1, Relaxed);
+        crate::trace::SENT.fetch_add(1, Relaxed);
         let _ = tx.send(Msg::EditorFrame { ver, t, img });
     }
 }
+
+/// Playback shows at most this many pictures a second: plenty for judging a
+/// trim, and half the work for the window on 60 fps clips.
+const PREVIEW_FPS: f64 = 30.0;
+/// If the window is this many pictures behind, skip frames instead of piling up.
+const MAX_IN_FLIGHT: usize = 2;
 
 fn preview_loop(tx: &Tx, ver: u64, path: &Path, rx: Receiver<PreviewCmd>, stop: &AtomicBool) {
     let mut pv = match PreviewHandle::open(path, 720) {
@@ -254,6 +263,7 @@ fn preview_loop(tx: &Tx, ver: u64, path: &Path, rx: Receiver<PreviewCmd>, stop: 
     };
     // (wall clock at play start, media time at play start)
     let mut playing: Option<(Instant, f64)> = None;
+    let mut last_sent = f64::MIN;
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -283,6 +293,7 @@ fn preview_loop(tx: &Tx, ver: u64, path: &Path, rx: Receiver<PreviewCmd>, stop: 
             Some(PreviewCmd::Play(t)) => match pv.frame_at(t) {
                 Ok(f) => {
                     send_frame(tx, ver, t, f);
+                    last_sent = t;
                     playing = Some((Instant::now(), t));
                 }
                 Err(e) => toast(tx, format!("Preview failed: {e}"), true),
@@ -291,7 +302,10 @@ fn preview_loop(tx: &Tx, ver: u64, path: &Path, rx: Receiver<PreviewCmd>, stop: 
             None => {}
         }
         if let Some((wall0, t0)) = playing {
-            match pv.next_frame() {
+            let started = Instant::now();
+            let next = pv.next_frame();
+            crate::trace::MAX_DECODE_MS.fetch_max(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+            match next {
                 Ok(Some((ft, f))) => {
                     let due = wall0 + Duration::from_secs_f64((ft - t0).max(0.0));
                     let now = Instant::now();
@@ -300,6 +314,12 @@ fn preview_loop(tx: &Tx, ver: u64, path: &Path, rx: Receiver<PreviewCmd>, stop: 
                     } else if now - due > Duration::from_millis(120) {
                         continue; // running late: drop this frame
                     }
+                    if ft - last_sent < 1.0 / (PREVIEW_FPS + 1.0)
+                        || crate::trace::IN_FLIGHT.load(Ordering::Relaxed) >= MAX_IN_FLIGHT
+                    {
+                        continue; // not needed, or the window is behind
+                    }
+                    last_sent = ft;
                     send_frame(tx, ver, ft, f);
                 }
                 Ok(None) => {

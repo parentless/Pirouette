@@ -121,6 +121,7 @@ pub struct PirouetteApp {
     scanning: bool,
     last_scan: Instant,
     dir_mtime: Option<std::time::SystemTime>,
+    last_trace: Instant,
     _subs: Vec<Subscription>,
 }
 
@@ -174,6 +175,7 @@ impl PirouetteApp {
             scanning: false,
             last_scan: Instant::now(),
             dir_mtime: None,
+            last_trace: Instant::now(),
             _subs: subs,
         };
         app.rescan();
@@ -233,6 +235,19 @@ impl PirouetteApp {
                     ("settings", _) => app.tab = Tab::Settings,
                     ("menu", Some(p)) => app.open_menu(p, gpui::point(gpui::px(260.), gpui::px(330.)), true, cx),
                     ("editor", Some(p)) => app.open_editor(&p, cx),
+                    ("play", Some(p)) => {
+                        app.open_editor(&p, cx);
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(Duration::from_millis(1500)).await;
+                            let _ = this.update(cx, |app, cx| {
+                                if let Some(e) = app.editor.as_mut() {
+                                    e.toggle_play();
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
                     ("compress", Some(p)) => app.compress_clip(&p, cx),
                     _ => {}
                 }
@@ -256,6 +271,8 @@ impl PirouetteApp {
 
     /// Handle messages, advance progress bars. Returns true while animating.
     fn tick(&mut self, rx: &Receiver<Msg>, first: Option<Msg>, cx: &mut Context<Self>) -> bool {
+        crate::trace::HEARTBEAT.store(crate::trace::now_ms(), std::sync::atomic::Ordering::Relaxed);
+        crate::trace::PLAYING.store(self.editor.as_ref().is_some_and(|e| e.playing), std::sync::atomic::Ordering::Relaxed);
         let mut dirty = false;
         for m in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
             self.handle(m, cx);
@@ -271,6 +288,11 @@ impl PirouetteApp {
         let busy = self.busy();
         if dirty || busy {
             cx.notify();
+        }
+        if std::env::var_os("PIROUETTE_TRACE").is_some() && self.last_trace.elapsed() >= Duration::from_secs(1) {
+            self.last_trace = Instant::now();
+            let ph = self.editor.as_ref().map(|e| (e.playing, e.playhead));
+            eprintln!("trace: busy={busy} editor(playing,playhead)={ph:?}");
         }
         busy
     }
@@ -336,6 +358,11 @@ impl PirouetteApp {
                 }
             }
             Msg::EditorFrame { ver, t, img } => {
+                crate::trace::HANDLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // Only this thread decrements, so check-then-subtract can't underflow.
+                if crate::trace::IN_FLIGHT.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                    crate::trace::IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 if let Some(e) = self.editor.as_mut().filter(|e| e.ver == ver) {
                     if let Some(old) = e.on_frame(t, img) {
                         cx.drop_image(old, None);
