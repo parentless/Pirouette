@@ -4,7 +4,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::time::Instant;
 
 use pirouette_core::clips::ClipInfo;
 use pirouette_core::discord;
@@ -34,7 +33,6 @@ pub struct Editor {
     pub exact: Option<(f64, f64, u64)>,
     pub busy: Option<SaveKind>,
     pub bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub opened: Instant,
     tx: Tx,
     stop: Arc<AtomicBool>,
     prev_tx: Sender<PreviewCmd>,
@@ -69,7 +67,6 @@ impl Editor {
             exact: None,
             busy: None,
             bounds: Rc::new(Cell::new(Bounds::default())),
-            opened: Instant::now(),
             tx: tx.clone(),
             stop,
             prev_tx,
@@ -122,16 +119,8 @@ impl Editor {
         timeline::proportional_size(total, self.start, self.end, self.duration)
     }
 
-    pub fn is_exact(&self) -> bool {
-        self.exact.is_some_and(|(s, e, _)| (s - self.start).abs() < 1e-6 && (e - self.end).abs() < 1e-6)
-    }
-
     pub fn fits(&self) -> bool {
         discord::fits(self.est_size())
-    }
-
-    pub fn trimmed(&self) -> bool {
-        self.start > 1e-6 || (self.duration - self.end).abs() > 1e-6
     }
 
     /// Move the playhead and show that frame. Stops playback.

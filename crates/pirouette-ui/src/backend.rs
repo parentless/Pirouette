@@ -41,6 +41,7 @@ pub fn load_config() -> Config {
             replay_seconds: 60,
             gpu_priority: "low".into(),
             low_impact: true,
+            open_window_on_start: false,
         };
     }
     pirouette_core::settings::load_config(&config_dir())
@@ -302,32 +303,20 @@ mod demo {
         [(r.min(1.0) * 255.0) as u8, (gr.min(1.0) * 255.0) as u8, (b.min(1.0) * 255.0) as u8, 255]
     }
 
-    pub fn thumbnail(path: &Path, max_w: u32) -> pirouette_media::Result<Rgba> {
+    /// Demo clips aren't real files, so none have a thumbnail.
+    pub fn thumbnail(path: &Path, _max_w: u32) -> pirouette_media::Result<Rgba> {
         std::thread::sleep(Duration::from_millis(40 + (hash(&stem(path)) % 200) as u64));
-        let (w, h) = (max_w.min(320), max_w.min(320) * 9 / 16);
-        let g = hash(&stem(path));
-        let mut px = Vec::with_capacity((w * h * 4) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                px.extend_from_slice(&rgb_at(g, x as f32 / w as f32, y as f32 / h as f32, 0.0));
-            }
-        }
-        Ok(Rgba { width: w, height: h, pixels: px })
+        Err("demo: no thumbnail".into())
     }
 
-    /// A gradient that drifts with time plus a bar sweeping across it.
+    /// A gradient that drifts with time (demo only; real clips show real frames).
     pub fn frame(t: f64, dur: f64, max_w: u32) -> Rgba {
         let (w, h) = (max_w.min(480), max_w.min(480) * 9 / 16);
         let shift = (t / dur.max(1.0)) as f32;
-        let bar = (shift * w as f32) as u32;
         let mut px = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h {
             for x in 0..w {
-                let mut c = rgb_at(0x5a, x as f32 / w as f32, y as f32 / h as f32, shift);
-                if x.abs_diff(bar) < 3 {
-                    c = [255, 255, 255, 255];
-                }
-                px.extend_from_slice(&c);
+                px.extend_from_slice(&rgb_at(0x5a, x as f32 / w as f32, y as f32 / h as f32, shift));
             }
         }
         Rgba { width: w, height: h, pixels: px }

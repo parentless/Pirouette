@@ -17,8 +17,8 @@ impl PirouetteApp {
                 .py(px(10.))
                 .border_b_1()
                 .border_color(c(LINE))
-                .child(div().flex().flex_col().flex_1().child(title.to_string()).child(caption(note)))
-                .child(control)
+                .child(div().flex().flex_col().flex_1().min_w_0().child(title.to_string()).child(caption(note)))
+                .child(div().flex_none().child(control))
         };
 
         let level = self.config.gpu_priority.as_str();
@@ -30,8 +30,15 @@ impl PirouetteApp {
             );
         }
         let animate = self.toggled_at.is_some_and(|t| t.elapsed().as_millis() < 300);
-        let sw = switch("low-impact", self.config.low_impact, self.toggles, animate)
+        let sw = switch("low-impact", self.config.low_impact, self.toggles, animate && self.toggled_id == "low-impact")
             .on_click(cx.listener(|this, _, _, cx| this.toggle_low_impact(cx)));
+        let open_sw = switch(
+            "open-on-start",
+            self.config.open_window_on_start,
+            self.toggles,
+            animate && self.toggled_id == "open-on-start",
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_open_on_start(cx)));
 
         let gpu_note = if self.config.low_impact {
             "Low-impact mode is on, so the recorder is using Low whatever you pick here."
@@ -59,6 +66,11 @@ impl PirouetteApp {
                 "Low-impact mode",
                 "Skips repeated frames and lowers the capture thread's priority. Lighter on your PC; recordings of still scenes can look less smooth.",
                 sw.into_any_element(),
+            ))
+            .child(row(
+                "Open this window on start",
+                "Off: Pirouette starts quietly in the tray and records. On: this window opens every time it starts.",
+                open_sw.into_any_element(),
             ))
             .child(row(
                 "Replay length",

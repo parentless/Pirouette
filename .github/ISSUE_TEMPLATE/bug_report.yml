@@ -27,7 +27,7 @@ body:
     attributes:
       label: Which build?
       options:
-        - pirouette.exe (release download)
+        - Pirouette.exe (release download)
         - Built from source
     validations:
       required: true

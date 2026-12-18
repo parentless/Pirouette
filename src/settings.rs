@@ -60,6 +60,7 @@ const ID_SOUND_FILE: i32 = 123;
 const ID_BROWSE_SOUND: i32 = 124;
 const ID_NOTIFY: i32 = 125;
 const ID_THEME: i32 = 126;
+const ID_OPEN_WINDOW: i32 = 127;
 
 /// Edit boxes, which get the field colours even when disabled.
 const FIELDS: [i32; 7] = [ID_HOTKEY, ID_RECORD_HOTKEY, ID_BITRATE, ID_MIC_VOLUME, ID_FOLDER, ID_APP_TRACKS, ID_SOUND_FILE];
@@ -350,6 +351,8 @@ impl Settings {
         y += row;
         checkbox(ID_AUTOSTART, "Start with Windows", x, y, col_w, cfg.start_with_windows);
         y += row;
+        checkbox(ID_OPEN_WINDOW, "Open the Pirouette window on start", x, y, col_w, cfg.open_window_on_start);
+        y += row;
         let left_bottom = y;
 
         // --- Right column: audio and what happens on save
@@ -451,6 +454,7 @@ impl Settings {
         cfg.notifications = checked(h, ID_NOTIFY);
         cfg.theme = Theme::ALL[combo_index(h, ID_THEME).min(Theme::ALL.len() - 1)];
         cfg.start_with_windows = checked(h, ID_AUTOSTART);
+        cfg.open_window_on_start = checked(h, ID_OPEN_WINDOW);
         cfg
     }
 

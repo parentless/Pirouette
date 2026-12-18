@@ -90,6 +90,9 @@ pub struct Config {
     pub notifications: bool,
     pub theme: Theme,
     pub start_with_windows: bool,
+    /// Open the Pirouette window whenever the recorder starts. Off by default:
+    /// the recorder normally starts silently in the tray.
+    pub open_window_on_start: bool,
     /// GPU scheduling priority of the capture device.
     pub gpu_priority: GpuPriority,
     /// Stay out of the game's way: lowest GPU priority and a gentler capture
@@ -135,6 +138,7 @@ impl Default for Config {
             notifications: true,
             theme: Theme::System,
             start_with_windows: false,
+            open_window_on_start: false,
             gpu_priority: GpuPriority::Normal,
             low_impact: false,
         }
@@ -234,6 +238,7 @@ impl Config {
                 "notifications" => set(&mut self.notifications, flag()),
                 "theme" => set(&mut self.theme, text().and_then(|t| Theme::ALL.into_iter().find(|v| v.name() == t))),
                 "start_with_windows" => set(&mut self.start_with_windows, flag()),
+                "open_window_on_start" => set(&mut self.open_window_on_start, flag()),
                 "gpu_priority" => set(
                     &mut self.gpu_priority,
                     text().and_then(|t| GpuPriority::ALL.into_iter().find(|v| v.name() == t)),
@@ -278,6 +283,7 @@ impl Config {
         line("notifications", self.notifications.to_string());
         line("theme", s(self.theme.name()));
         line("start_with_windows", self.start_with_windows.to_string());
+        line("open_window_on_start", self.open_window_on_start.to_string());
         line("gpu_priority", s(self.gpu_priority.name()));
         line("low_impact", self.low_impact.to_string());
         out
@@ -488,6 +494,18 @@ fps = nope
         assert_eq!(legacy_config_to_copy(new_dir, old_dir, exists(&[new])), None);
         // Fresh install.
         assert_eq!(legacy_config_to_copy(new_dir, old_dir, exists(&[])), None);
+    }
+
+    #[test]
+    fn window_does_not_open_on_start_unless_asked() {
+        let mut cfg = Config::default();
+        assert!(!cfg.open_window_on_start);
+        cfg.parse("open_window_on_start = true\n");
+        assert!(cfg.open_window_on_start);
+        // Written out and read back.
+        let mut back = Config::default();
+        back.parse(&cfg.to_toml());
+        assert!(back.open_window_on_start);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, ObjectFit, PathBuilder,
-    StyledImage, Window, WindowControlArea, canvas, div, img, linear_color_stop, linear_gradient,
+    StyledImage, Window, WindowControlArea, canvas, div, img,
     point, px, relative,
 };
 
@@ -66,20 +66,33 @@ impl PirouetteApp {
             fmt::size(e.clip.size),
             fmt::time_whole(dur)
         );
-        let (g0, g1) = game_gradient(&e.clip.game);
-        let (g0, g1) = (hsla(g0), hsla(g1));
 
         // ------------------------------------------------------ preview
+        // The preview is the clip's own shape, as wide as the window allows, so
+        // there are no side bars unless the clip itself has an odd resolution.
+        let (cw, ch) = match e.probe.as_ref() {
+            Some(p) if p.width > 0 && p.height > 0 => (p.width, p.height),
+            _ if e.clip.width > 0 && e.clip.height > 0 => (e.clip.width, e.clip.height),
+            _ => (16, 9),
+        };
+        let aspect = (cw as f32 / ch as f32).clamp(0.4, 3.0);
+        let col_w = (self.avail_w.min(652.0)).max(200.0);
+        // Everything below the preview takes about this much height.
+        const BELOW_PREVIEW: f32 = 350.0;
+        let ph = (col_w / aspect).min((self.view_h - BELOW_PREVIEW).max(120.0)).max(120.0);
+        let pw = (ph * aspect).min(col_w);
         let mut view = div()
             .id("preview")
             .relative()
-            .flex_1()
-            .min_h(px(120.))
+            .flex_none()
+            .mx_auto()
+            .w(px(pw))
+            .h(px(ph))
             .rounded(px(10.))
             .overflow_hidden()
             .border_1()
             .border_color(c(LINE))
-            .bg(linear_gradient(135., linear_color_stop(g0, 0.), linear_color_stop(g1, 1.)))
+            .bg(c(PLACEHOLDER))
             .cursor_pointer()
             .on_click(cx.listener(|this, _, _, cx| {
                 if let Some(e) = this.editor.as_mut() {
@@ -87,6 +100,9 @@ impl PirouetteApp {
                 }
                 cx.notify();
             }));
+        if e.frame.is_none() {
+            view = view.child(crate::widgets::missing_media(44.));
+        }
         if let Some(f) = e.frame.clone() {
             view = view.child(
                 img(f)
@@ -173,7 +189,7 @@ impl PirouetteApp {
                 .h_full()
                 .when(first, |d| d.rounded_l(px(7.)))
                 .when(last, |d| d.rounded_r(px(7.)))
-                .bg(linear_gradient(135., linear_color_stop(g0, 0.), linear_color_stop(g1, 1.)))
+                .bg(c(PLACEHOLDER))
                 .opacity(if cell.is_some() { 1.0 } else { 0.5 });
             if let Some(i) = cell {
                 d = d.child(
@@ -190,22 +206,9 @@ impl PirouetteApp {
         let grip = || div().w(px(2.)).h(px(16.)).rounded(px(1.)).bg(ca(0xffffff, 0x99));
         let drag_start = matches!(e.drag, Some((timeline::Grab::Start, _)));
         let drag_end = matches!(e.drag, Some((timeline::Grab::End, _)));
-        let timeline_el = div()
-            .id("timeline")
+        let timeline_inner = div()
             .relative()
             .h(px(54.))
-            .mx(px(8.))
-            .mt(px(14.))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    if let Some(e) = this.editor.as_mut() {
-                        let b = e.bounds.get();
-                        e.press(f32::from(ev.position.x - b.origin.x), f32::from(b.size.width));
-                        cx.notify();
-                    }
-                }),
-            )
             .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
             .child(strip)
             .child(div().absolute().top_0().bottom_0().left_0().w(relative(sf)).bg(ca(0, 0x99)).rounded_l(px(8.)))
@@ -219,7 +222,7 @@ impl PirouetteApp {
                     .w(relative((ef - sf).max(0.0)))
                     .border_t_2()
                     .border_b_2()
-                    .border_color(c(GREEN_HI)),
+                    .border_color(c(TRIM_EDGE)),
             )
             .child(
                 div()
@@ -230,7 +233,7 @@ impl PirouetteApp {
                     .ml(px(-14.))
                     .w(px(14.))
                     .rounded_l(px(7.))
-                    .bg(c(if drag_start { GREEN_HI } else { GREEN }))
+                    .bg(c(if drag_start { TRIM_HANDLE_HI } else { TRIM_HANDLE }))
                     .cursor(gpui::CursorStyle::ResizeLeftRight)
                     .flex()
                     .items_center()
@@ -245,7 +248,7 @@ impl PirouetteApp {
                     .left(relative(ef))
                     .w(px(14.))
                     .rounded_r(px(7.))
-                    .bg(c(if drag_end { GREEN_HI } else { GREEN }))
+                    .bg(c(if drag_end { TRIM_HANDLE_HI } else { TRIM_HANDLE }))
                     .cursor(gpui::CursorStyle::ResizeLeftRight)
                     .flex()
                     .items_center()
@@ -274,8 +277,28 @@ impl PirouetteApp {
                             .bg(gpui::white()),
                     ),
             );
+        // The handles stick out past the strip (and past it entirely at 0 and
+        // at the end), so the clickable area is bigger than the strip itself.
+        // Margin and padding cancel out: the strip sits where it always did.
+        let timeline_el = div()
+            .id("timeline")
+            .mx(px(-8.))
+            .mt(px(8.))
+            .px(px(16.))
+            .py(px(6.))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    if let Some(e) = this.editor.as_mut() {
+                        let b = e.bounds.get();
+                        e.press(f32::from(ev.position.x - b.origin.x), f32::from(b.size.width));
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(timeline_inner);
 
-        let mut ticks = div().relative().h(px(14.)).mx(px(8.)).mt(px(6.)).text_size(px(10.5)).text_color(c(DIM));
+        let mut ticks = div().relative().h(px(14.)).mx(px(8.)).text_size(px(10.5)).text_color(c(DIM));
         if ready {
             let step = tick_step(dur);
             let mut t = 0.0;
@@ -301,11 +324,11 @@ impl PirouetteApp {
                 .px(px(10.))
                 .py(px(6.))
                 .rounded(px(8.))
-                .bg(c(PANEL))
+                .bg(c(BOX))
                 .border_1()
-                .border_color(c(LINE))
+                .border_color(c(BOX_EDGE))
                 .child(div().text_size(px(10.5)).text_color(c(DIM)).child(label.to_uppercase()))
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(value))
+                .child(div().child(value))
         };
         let info_row = div()
             .flex()
@@ -318,7 +341,7 @@ impl PirouetteApp {
         let est = e.est_size();
         let fits = e.fits();
         let tag: AnyElement = if fits {
-            div().ml_auto().font_weight(FontWeight::SEMIBOLD).text_color(c(GREEN_HI)).child("Fits Discord as-is").into_any_element()
+            div().ml_auto().text_color(c(TEXT)).child("Fits Discord as-is").into_any_element()
         } else {
             button("discord-trim", "Trim + compress for Discord", Kind::Normal, busy.is_none() && ready)
                 .ml_auto()
@@ -334,9 +357,9 @@ impl PirouetteApp {
             .px(px(10.))
             .py(px(6.))
             .rounded(px(8.))
-            .bg(c(PANEL))
+            .bg(c(BOX))
             .border_1()
-            .border_color(c(LINE))
+            .border_color(c(BOX_EDGE))
             .text_size(px(12.5))
             .text_color(c(DIM))
             .child(
@@ -344,7 +367,7 @@ impl PirouetteApp {
                     .flex()
                     .gap(px(4.))
                     .child("Trimmed size ≈")
-                    .child(div().text_color(c(TEXT)).font_weight(FontWeight::SEMIBOLD).child(fmt::size(est))),
+                    .child(div().text_color(c(TEXT)).child(fmt::size(est))),
             )
             .child(tag);
 
@@ -356,11 +379,11 @@ impl PirouetteApp {
         let footer = div()
             .w_full()
             .flex_none()
-            .mt(px(14.))
+            .mt(px(10.))
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(16.))
+            .gap(px(12.))
             .child(
                 div()
                     .flex_1()
@@ -374,17 +397,17 @@ impl PirouetteApp {
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(6.))
                     .child(
-                        button("ed-cancel", "Cancel", Kind::Normal, busy.is_none())
+                        button("ed-cancel", "Cancel", Kind::Normal, busy.is_none()).px(px(10.)).py(px(5.)).text_size(px(12.))
                             .on_click(cx.listener(|this, _, _, cx| this.close_editor(cx))),
                     )
                     .child(
-                        button("ed-copy", &label(SaveKind::Copy, "Save as copy"), Kind::Normal, can)
+                        button("ed-copy", &label(SaveKind::Copy, "Save as copy"), Kind::Normal, can).px(px(10.)).py(px(5.)).text_size(px(12.))
                             .on_click(cx.listener(|this, _, _, cx| this.editor_save(SaveKind::Copy, cx))),
                     )
                     .child(
-                        button("ed-save", &label(SaveKind::Replace, "Save"), Kind::Primary, can)
+                        button("ed-save", &label(SaveKind::Replace, "Save"), Kind::Light, can).px(px(10.)).py(px(5.)).text_size(px(12.))
                             .on_click(cx.listener(|this, _, _, cx| this.editor_save(SaveKind::Replace, cx))),
                     ),
             );

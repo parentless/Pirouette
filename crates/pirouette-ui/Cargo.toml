@@ -9,6 +9,7 @@ license = "MIT"
 gpui = "0.2"
 pirouette-core = { path = "../pirouette-core" }
 pirouette-media = { path = "../pirouette-media" }
+async-channel = "2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(windows)'.dependencies.windows]

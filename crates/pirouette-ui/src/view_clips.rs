@@ -6,7 +6,7 @@ use pirouette_core::clips::ClipInfo;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent, ObjectFit, StyledImage, canvas,
-    div, img, linear_color_stop, linear_gradient, px, uniform_list,
+    div, img, px, uniform_list,
 };
 
 use crate::anim;
@@ -101,7 +101,6 @@ impl PirouetteApp {
             Some(ThumbState::Ready(i)) => Some(i.clone()),
             _ => None,
         };
-        let (g0, g1) = game_gradient(&clip.game);
         let ok_size = self.discord_ok.contains(&path);
 
         let mut thumb = div()
@@ -110,7 +109,10 @@ impl PirouetteApp {
             .h(px(ch - META_H))
             .rounded_t(px(9.))
             .overflow_hidden()
-            .bg(linear_gradient(135., linear_color_stop(hsla(g0), 0.), linear_color_stop(hsla(g1), 1.)));
+            .bg(c(PLACEHOLDER));
+        if thumb_img.is_none() {
+            thumb = thumb.child(crate::widgets::missing_media(34.));
+        }
         if let Some(i) = thumb_img {
             thumb = thumb.child(
                 img(i)
@@ -184,7 +186,7 @@ impl PirouetteApp {
             .py(px(8.))
             .flex()
             .flex_col()
-            .child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(fmt::stem(&clip.file_name).to_string()))
+            .child(div().truncate().child(fmt::stem(&clip.file_name).to_string()))
             .child(
                 div()
                     .text_size(px(11.5))
@@ -203,12 +205,12 @@ impl PirouetteApp {
             .flex_col()
             .rounded(px(10.))
             .overflow_hidden()
-            .bg(c(PANEL))
+            .bg(c(CARD))
             .border_1()
-            .border_color(c(if selected { GREEN_HI } else { LINE }))
+            .border_color(c(if selected { SELECTED_EDGE } else { CARD_EDGE }))
             .cursor_pointer()
-            .hover(|s| s.border_color(c(if selected { GREEN_HI } else { HOVER_EDGE })))
-            .active(|s| s.bg(c(RAISE)))
+            .hover(|s| s.border_color(c(if selected { SELECTED_EDGE } else { HOVER_EDGE })))
+            .active(|s| s.bg(c(0x131417)))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 this.selected = Some(p_click.clone());
                 window.focus(&this.focus);

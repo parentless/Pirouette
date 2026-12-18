@@ -19,7 +19,22 @@ use crate::msg::{Finished, Msg, SaveKind};
 use crate::platform;
 use crate::squeeze;
 
-pub type Tx = Sender<Msg>;
+/// Sends messages to the window. Unbounded and async-aware on the receiving
+/// side, so the UI sleeps until something arrives instead of polling.
+#[derive(Clone)]
+pub struct Tx(async_channel::Sender<Msg>);
+
+impl Tx {
+    pub fn channel() -> (Tx, async_channel::Receiver<Msg>) {
+        let (tx, rx) = async_channel::unbounded();
+        (Tx(tx), rx)
+    }
+
+    /// Never blocks (the channel is unbounded). Errors once the window is gone.
+    pub fn send(&self, m: Msg) -> Result<(), ()> {
+        self.0.send_blocking(m).map_err(|_| ())
+    }
+}
 
 pub fn toast(tx: &Tx, text: impl Into<String>, error: bool) {
     let _ = tx.send(Msg::Toast { text: text.into(), error });
@@ -123,11 +138,6 @@ impl ThumbPool {
         q.retain(|r| r.path != path);
         q.push(ThumbReq { path, modified, size });
         self.cv.notify_one();
-    }
-
-    /// Drop queued requests that are no longer on screen.
-    pub fn keep_only(&self, wanted: &dyn Fn(&Path) -> bool) {
-        self.q.lock().unwrap_or_else(|e| e.into_inner()).retain(|r| wanted(&r.path));
     }
 }
 

@@ -70,7 +70,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/pirouette.exe dist/pirouette.exe -Force
+          Copy-Item target/release/pirouette.exe dist/Pirouette.exe -Force
           Get-ChildItem dist | Format-Table Name, Length -AutoSize
 
       - uses: actions/upload-artifact@v7
@@ -85,8 +85,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          notes="Download **pirouette.exe** and run it. There's no installer. It lives in the tray (double-click the icon to open the clip window)."
+          notes="Download **Pirouette.exe** and run it. There's no installer. It lives in the tray (double-click the icon to open the clip window)."
           # Creates the tag too when it doesn't exist yet. Tags made with the
           # workflow token don't trigger another run.
-          gh release create "$VERSION" dist/pirouette.exe \
+          gh release create "$VERSION" dist/Pirouette.exe \
             --target "$GITHUB_SHA" --title "Pirouette $VERSION" --notes "$notes" --generate-notes

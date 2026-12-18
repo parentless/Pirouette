@@ -38,6 +38,8 @@ pub struct Config {
     pub gpu_priority: String,
     /// Skip duplicate frames and lower capture thread priority.
     pub low_impact: bool,
+    /// Open this window whenever the recorder starts (default: no, it starts in the tray).
+    pub open_window_on_start: bool,
 }
 
 fn default_config(home: Option<String>) -> Config {
@@ -48,6 +50,7 @@ fn default_config(home: Option<String>) -> Config {
         replay_seconds: 60,
         gpu_priority: "normal".into(),
         low_impact: false,
+        open_window_on_start: false,
     }
 }
 
@@ -89,6 +92,11 @@ fn parse_config(cfg: &mut Config, text: &str) {
                     cfg.replay_seconds = n.clamp(5, 30 * 60);
                 }
             }
+            "open_window_on_start" => match value {
+                "true" => cfg.open_window_on_start = true,
+                "false" => cfg.open_window_on_start = false,
+                _ => {}
+            },
             "low_impact" => match value {
                 "true" => cfg.low_impact = true,
                 "false" => cfg.low_impact = false,

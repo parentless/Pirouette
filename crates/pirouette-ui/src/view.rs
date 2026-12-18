@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, BoxShadow, Context, FontWeight, Image, ImageFormat, KeyDownEvent, MouseButton,
+    AnyElement, App, BoxShadow, Context, FontWeight, Image, ImageFormat, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, Window, WindowControlArea, div,
     img, point, px,
 };
@@ -112,8 +112,7 @@ impl Render for PirouetteApp {
                 .size_full()
                 .flex()
                 .flex_col()
-                .child(self.render_header(window))
-                .child(self.render_tabs(cx))
+                .child(self.render_header(window, cx))
                 .child(match self.tab {
                     Tab::Clips => self.render_clips(cx).into_any_element(),
                     Tab::Settings => self.render_settings(cx).into_any_element(),
@@ -136,6 +135,8 @@ impl Render for PirouetteApp {
             .child(body)
             .children(self.render_menu(window, cx))
             .children(self.render_toast())
+            // Outer frame, drawn last so it sits on top of everything.
+            .child(div().absolute().top_0().left_0().size_full().border_1().border_color(c(FRAME)))
     }
 }
 
@@ -237,53 +238,53 @@ impl PirouetteApp {
         }
     }
 
-    fn render_header(&self, window: &Window) -> impl IntoElement {
+    fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (dot, text, problem) = self.status_line();
+        let double_click = |ev: &MouseDownEvent, window: &mut Window, _: &mut App| {
+            if cfg!(target_os = "macos") && ev.click_count == 2 {
+                window.titlebar_double_click();
+            }
+        };
+        // Logo + name: part of the drag area.
+        let brand = div()
+            .flex_none()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .pl(titlebar_left_pad(window))
+            .pr(px(14.))
+            .font_weight(FontWeight::BOLD)
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, double_click)
+            .child(img(icon()).size(px(22.)))
+            .child("Pirouette");
+        // Everything right of the tabs is drag area too, with the status on the right.
         let drag = div()
             .flex_1()
             .min_w_0()
             .h_full()
             .flex()
             .items_center()
-            .gap(px(10.))
-            .pl(titlebar_left_pad(window))
+            .justify_end()
+            .gap(px(12.))
+            .pl(px(14.))
             .pr(px(14.))
             .window_control_area(WindowControlArea::Drag)
-            .on_mouse_down(MouseButton::Left, |ev, window, _| {
-                if cfg!(target_os = "macos") && ev.click_count == 2 {
-                    window.titlebar_double_click();
-                }
+            .on_mouse_down(MouseButton::Left, double_click)
+            .when(!problem.is_empty(), |d| {
+                d.child(div().min_w_0().truncate().text_size(px(11.)).text_color(c(WARN)).child(problem.clone()))
             })
             .child(
                 div()
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .font_weight(FontWeight::BOLD)
-                    .child(img(icon()).size(px(22.)))
-                    .child("Pirouette"),
-            )
-            .child(
-                div()
-                    .ml_auto()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .items_end()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.))
-                            .text_size(px(12.))
-                            .text_color(c(DIM))
-                            .child(div().flex_none().size(px(7.)).rounded_full().bg(c(dot)))
-                            .child(div().truncate().child(text)),
-                    )
-                    .when(!problem.is_empty(), |d| {
-                        d.child(div().text_size(px(11.)).text_color(c(WARN)).child(problem.clone()))
-                    }),
+                    .gap(px(7.))
+                    .text_size(px(12.))
+                    .text_color(c(DIM))
+                    .child(div().flex_none().size(px(7.)).rounded_full().bg(c(dot)))
+                    .child(text),
             );
         div()
             .h(px(TITLEBAR_H))
@@ -292,6 +293,8 @@ impl PirouetteApp {
             .items_center()
             .border_b_1()
             .border_color(c(LINE))
+            .child(brand)
+            .child(self.render_tabs(cx))
             .child(drag)
             .children(window_controls(window))
     }
@@ -301,11 +304,7 @@ impl PirouetteApp {
         let now = crate::backend::now_unix();
         match &self.status {
             Some(s) if now.saturating_sub(s.updated_unix) <= 10 => {
-                let mut t = format!("Buffering · {} s", s.replay_seconds);
-                if !s.video.is_empty() {
-                    t = format!("{t} · {}", s.video);
-                }
-                (OK, t, s.audio_problem.clone())
+                (OK, format!("Buffering · {} s", s.replay_seconds), s.audio_problem.clone())
             }
             _ => (0x5c574f, "Recorder not running".into(), String::new()),
         }
@@ -314,14 +313,18 @@ impl PirouetteApp {
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = |id: &'static str, label: &'static str, t: Tab| {
             let on = self.tab == t;
+            // Flat text tab: no box, just a thin underline under the current one.
             div()
                 .id(id)
-                .px(px(12.))
-                .py(px(7.))
-                .rounded(px(8.))
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .px(px(10.))
+                .text_size(px(12.5))
                 .cursor_pointer()
-                .bg(if on { c(RAISE) } else { ca(0, 0) })
-                .text_color(c(if on { TEXT } else { DIM }))
+                .border_b_2()
+                .border_color(if on { c(0xb4b8c0) } else { ca(0, 0) })
+                .text_color(c(if on { 0xffffff } else { DIM }))
                 .when(!on, |d| d.hover(|s| s.text_color(c(TEXT))))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -331,10 +334,10 @@ impl PirouetteApp {
                 }))
         };
         div()
+            .flex_none()
             .flex()
-            .gap(px(4.))
-            .px(px(14.))
-            .pt(px(8.))
+            .items_center()
+            .gap(px(2.))
             .child(tab("tab-clips", "Clips", Tab::Clips))
             .child(tab("tab-settings", "Settings", Tab::Settings))
     }
@@ -358,7 +361,7 @@ impl PirouetteApp {
             .flex_col()
             .bg(c(RAISE))
             .border_1()
-            .border_color(c(EDGE))
+            .border_color(c(MENU_LINE))
             .rounded(px(10.))
             .occlude()
             .shadow(vec![BoxShadow {
@@ -369,7 +372,7 @@ impl PirouetteApp {
             }]);
         for (i, it) in MENU.iter().enumerate() {
             if it.sep_before {
-                panel = panel.child(div().h(px(1.)).mx(px(2.)).my(px(4.)).bg(c(LINE)));
+                panel = panel.child(div().h(px(1.)).mx(px(2.)).my(px(4.)).bg(c(MENU_LINE)));
             }
             let active = sel == Some(i);
             let p = path.clone();

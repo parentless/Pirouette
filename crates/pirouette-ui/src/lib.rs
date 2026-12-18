@@ -31,7 +31,7 @@ pub fn run() {
     anim::set_reduced_motion(platform::reduced_motion());
 
     Application::new().run(|cx: &mut App| {
-        let mut bounds = Bounds::centered(None, size(px(760.), px(600.)), cx);
+        let mut bounds = Bounds::centered(None, size(px(760.), px(740.)), cx);
         // Demo only: park the window at x,y so a stray pointer doesn't hover it while screenshotting.
         if let Some((x, y)) = std::env::var("PIROUETTE_DEMO_POS").ok().and_then(|v| {
             let (a, b) = v.split_once(',')?;

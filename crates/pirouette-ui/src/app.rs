@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use async_channel::Receiver;
 use std::time::{Duration, Instant};
 
 use pirouette_core::clips::ClipInfo;
@@ -115,16 +115,18 @@ pub struct PirouetteApp {
     pub sel_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub toggles: usize,
     pub toggled_at: Option<Instant>,
+    /// Which switch was flipped last, so only that one replays its slide.
+    pub toggled_id: &'static str,
     counter: u64,
     scanning: bool,
     last_scan: Instant,
-    last_status: Instant,
+    dir_mtime: Option<std::time::SystemTime>,
     _subs: Vec<Subscription>,
 }
 
 impl PirouetteApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (tx, rx) = channel();
+        let (tx, rx) = Tx::channel();
         let config = backend::load_config();
         let pool = ThumbPool::start(tx.clone(), backend::config_dir().join("thumbs"));
         let focus = cx.focus_handle();
@@ -167,10 +169,11 @@ impl PirouetteApp {
             sel_bounds: Rc::new(Cell::new(Bounds::default())),
             toggles: 0,
             toggled_at: None,
+            toggled_id: "",
             counter: 0,
             scanning: false,
             last_scan: Instant::now(),
-            last_status: Instant::now(),
+            dir_mtime: None,
             _subs: subs,
         };
         app.rescan();
@@ -182,15 +185,36 @@ impl PirouetteApp {
         app
     }
 
+    /// The UI thread sleeps until a background job sends something. While
+    /// something animates it ticks every 16 ms; otherwise it does nothing at all.
     fn start_pump(&mut self, cx: &mut Context<Self>) {
         let Some(rx) = self.rx.take() else { return };
         cx.spawn(async move |this, cx| {
-            let mut wait = 16u64;
+            let mut busy = true;
             loop {
-                cx.background_executor().timer(Duration::from_millis(wait)).await;
-                match this.update(cx, |app, cx| app.tick(&rx, cx)) {
-                    Ok(busy) => wait = if busy { 16 } else { 60 },
+                let first = if busy {
+                    cx.background_executor().timer(Duration::from_millis(16)).await;
+                    None
+                } else {
+                    match rx.recv().await {
+                        Ok(m) => Some(m),
+                        Err(_) => break,
+                    }
+                };
+                match this.update(cx, |app, cx| app.tick(&rx, first, cx)) {
+                    Ok(b) => busy = b,
                     Err(_) => break,
+                }
+            }
+        })
+        .detach();
+        // Slow housekeeping: recorder status and new clips. Twice a minute at
+        // idle would do, but the status text is shown live, so every 2 s.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                if this.update(cx, |app, _| app.housekeeping()).is_err() {
+                    break;
                 }
             }
         })
@@ -223,25 +247,19 @@ impl PirouetteApp {
         self.counter
     }
 
+    /// True while something on screen is animating and needs a frame every tick.
     pub fn busy(&self) -> bool {
         !self.jobs.is_empty()
-            || self.editor.is_some()
+            || self.editor.as_ref().is_some_and(|e| e.playing || e.drag.is_some() || e.busy.is_some())
             || self.entrance.first_at.is_some_and(|t| t.elapsed() < Duration::from_millis(900))
     }
 
-    /// Drain messages, run timers. Returns true while something is animating.
-    fn tick(&mut self, rx: &Receiver<Msg>, cx: &mut Context<Self>) -> bool {
+    /// Handle messages, advance progress bars. Returns true while animating.
+    fn tick(&mut self, rx: &Receiver<Msg>, first: Option<Msg>, cx: &mut Context<Self>) -> bool {
         let mut dirty = false;
-        while let Ok(m) = rx.try_recv() {
+        for m in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
             self.handle(m, cx);
             dirty = true;
-        }
-        if self.last_scan.elapsed() > Duration::from_secs(5) {
-            self.rescan();
-        }
-        if self.last_status.elapsed() > Duration::from_secs(2) {
-            self.last_status = Instant::now();
-            jobs::refresh_status(&self.tx);
         }
         for j in self.jobs.values_mut() {
             let d = j.target - j.shown;
@@ -257,12 +275,23 @@ impl PirouetteApp {
         busy
     }
 
+    /// Every 2 s: ask for the recorder's status, and look for new clips only
+    /// if the folder changed (a cheap stat) or it has been a while.
+    fn housekeeping(&mut self) {
+        jobs::refresh_status(&self.tx);
+        let changed = std::fs::metadata(&self.config.save_folder).and_then(|m| m.modified()).ok() != self.dir_mtime;
+        if changed || self.last_scan.elapsed() > Duration::from_secs(30) {
+            self.rescan();
+        }
+    }
+
     pub fn rescan(&mut self) {
         if self.scanning {
             return;
         }
         self.scanning = true;
         self.last_scan = Instant::now();
+        self.dir_mtime = std::fs::metadata(&self.config.save_folder).and_then(|m| m.modified()).ok();
         jobs::refresh(&self.tx, self.config.save_folder.clone());
     }
 
@@ -765,7 +794,17 @@ impl PirouetteApp {
         self.config.low_impact = !self.config.low_impact;
         self.toggles += 1;
         self.toggled_at = Some(Instant::now());
+        self.toggled_id = "low-impact";
         self.save_setting("low_impact", self.config.low_impact.to_string());
+        cx.notify();
+    }
+
+    pub fn toggle_open_on_start(&mut self, cx: &mut Context<Self>) {
+        self.config.open_window_on_start = !self.config.open_window_on_start;
+        self.toggles += 1;
+        self.toggled_at = Some(Instant::now());
+        self.toggled_id = "open-on-start";
+        self.save_setting("open_window_on_start", self.config.open_window_on_start.to_string());
         cx.notify();
     }
 

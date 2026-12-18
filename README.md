@@ -17,13 +17,15 @@ Pirouette keeps the last minute (up to 20) of your screen in RAM, already encode
 
 ## Download
 
-Get **`pirouette.exe`** from the [latest release](../../releases/latest) and run it. There's no installer. It sits in the tray (Windows hides new icons behind the **^** arrow; drag it onto the taskbar to keep it visible).
+Get **`Pirouette.exe`** from the [latest release](../../releases/latest) and run it. There's no installer. It sits in the tray (Windows hides new icons behind the **^** arrow; drag it onto the taskbar to keep it visible).
 
 The exe isn't code-signed, so Windows may say "Windows protected your PC". Click **More info**, then **Run anyway**.
 
 ## One exe, two modes
 
-`pirouette.exe` is the recorder: a small tray app that does the capturing. **Open Pirouette** (tray menu, or double-click the icon) starts the same exe again as `pirouette.exe --ui`, which shows the window. Closing the window ends that second process, so the window uses no memory while you play. The recorder keeps running.
+`Pirouette.exe` is the recorder: a small tray app that does the capturing. **Open Pirouette** (tray menu, or double-click the icon) starts the same exe again as `Pirouette.exe --ui`, which shows the window. Closing the window ends that second process, so the window uses no memory while you play. The recorder keeps running.
+
+The window never opens by itself: Pirouette starts silently in the tray, also when it starts with Windows. Turn on **Open this window on start** (Settings tab, or the recorder's settings) if you want it to open every time.
 
 ## Features
 
@@ -51,7 +53,7 @@ Windows 10/11 and Rust (MSVC toolchain):
 
 ```powershell
 cargo test --workspace
-cargo build --release      # target\release\pirouette.exe
+cargo build --release      # target\release\pirouette.exe (released as Pirouette.exe)
 ```
 
 The window is built with [GPUI](https://crates.io/crates/gpui). On macOS you can develop it with demo data: `PIROUETTE_DEMO=1 cargo run -p pirouette-ui --example dev`. To type-check just the recorder from a non-Windows machine: `cargo check --no-default-features --target x86_64-pc-windows-msvc`.

@@ -192,6 +192,9 @@ pub fn run(first_run: bool) {
             }
         });
         SetTimer(Some(hwnd), TIMER_STATUS, 2000, None);
+        if with_app(|a| a.cfg.open_window_on_start).unwrap_or(false) {
+            open_pirouette();
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
