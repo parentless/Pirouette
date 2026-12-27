@@ -184,7 +184,6 @@ impl PirouetteApp {
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(12.))
             .mt(px(16.))
             .mb(px(14.))
             .text_color(c(DIM))
@@ -208,6 +207,8 @@ impl PirouetteApp {
             .child(
                 div()
                     .flex()
+                    // Its own margin: a row `gap` collapses next to an `ml_auto` child.
+                    .ml(px(12.))
                     .gap(px(4.))
                     .whitespace_nowrap()
                     .child(div().font_weight(FontWeight::MEDIUM).text_color(c(TEXT)).child(fmt::time_tenths(e.playhead)))
