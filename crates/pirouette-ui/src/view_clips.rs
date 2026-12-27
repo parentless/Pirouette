@@ -55,8 +55,8 @@ impl PirouetteApp {
     pub fn set_go_hover(&mut self, id: &'static str, over: bool, cx: &mut Context<Self>) {
         self.go_hover
             .entry(id)
-            .or_insert_with(|| Tween::at(0.0))
-            .retarget(Instant::now(), if over { 1.0 } else { 0.0 }, Duration::from_millis(220));
+            .or_insert_with(|| Tween::gentle(0.0))
+            .retarget(Instant::now(), if over { 1.0 } else { 0.0 }, Duration::from_millis(420));
         cx.notify();
     }
 

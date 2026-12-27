@@ -32,7 +32,7 @@ pub enum Kind {
 }
 
 pub const PILL_STEPS: u8 = 10;
-pub const GO_STEPS: u8 = 8;
+pub const GO_STEPS: u8 = 24;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Key {
@@ -51,7 +51,8 @@ fn generate(k: Key) -> Rgba {
         }
         Kind::Go(step) => {
             let v = step as f32 / (GO_STEPS - 1) as f32;
-            dither::edge(w, h, cell, GO, GO2, GO3, 0.64 + 0.5 * v, 0.5)
+            // Ends just past where the last dot goes, so the whole hover is visible.
+            dither::edge(w, h, cell, GO, GO2, GO3, 0.68 + 0.38 * v, 0.5)
         }
         Kind::Switch => dither::edge(w, h, cell, 0xc23a48, GO2, GO2, 0.25, 0.9),
         Kind::Segment => dither::edge(w, h, cell, SEL, SEL2, SEL2, 0.5, 0.8),
@@ -65,7 +66,7 @@ fn generate(k: Key) -> Rgba {
     }
 }
 
-const CACHE_MAX: usize = 64;
+const CACHE_MAX: usize = 96;
 
 #[derive(Default)]
 struct Gfx {

@@ -60,6 +60,11 @@ pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
 }
 
 /// cubic-bezier(.23, 1, .32, 1): the strong ease-out used for every enter.
+pub fn smooth_step(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 pub fn ease_out(t: f32) -> f32 {
     cubic_bezier(0.23, 1.0, 0.32, 1.0, t)
 }
@@ -80,16 +85,23 @@ pub struct Tween {
     to: f32,
     started: Instant,
     dur: Duration,
+    ease: fn(f32) -> f32,
 }
 
 impl Tween {
     /// At rest on `v`.
     pub fn at(v: f32) -> Self {
-        Self { from: v, to: v, started: Instant::now(), dur: Duration::ZERO }
+        Self { from: v, to: v, started: Instant::now(), dur: Duration::ZERO, ease: ease_out }
+    }
+
+    /// At rest on `v`, and easing gently at both ends from then on: for changes
+    /// that should be watched rather than felt as a snap.
+    pub fn gentle(v: f32) -> Self {
+        Self { ease: smooth_step, ..Self::at(v) }
     }
 
     pub fn new(from: f32, to: f32, dur: Duration, now: Instant) -> Self {
-        Self { from, to, started: now, dur }
+        Self { from, to, started: now, dur, ease: ease_out }
     }
 
     pub fn target(&self) -> f32 {
@@ -105,7 +117,7 @@ impl Tween {
 
     pub fn value(&self, now: Instant) -> f32 {
         let p = self.progress(now);
-        if p >= 1.0 { self.to } else { self.from + (self.to - self.from) * ease_out(p) }
+        if p >= 1.0 { self.to } else { self.from + (self.to - self.from) * (self.ease)(p) }
     }
 
     /// Head for `to` from the current value, taking `dur`.

@@ -80,10 +80,17 @@ pub fn action(id: &'static str, label: impl Into<SharedString>, icon: Option<Ico
         .items_center()
         .gap(px(8.))
         .h(px(if small { 30. } else { 34. }))
-        .pl(px(if small { 12. } else if icon.is_some() { 13. } else { 15. }))
+        // The red button is wider, to give its dots room; equal sides keep
+        // the label in the middle.
+        .pl(px(match (go, small) {
+            (true, false) => 27.,
+            (true, true) => 23.,
+            (false, true) => 12.,
+            (false, false) => if icon.is_some() { 13. } else { 15. },
+        }))
         .pr(px(match (go, small) {
-            (true, false) => 38.,
-            (true, true) => 32.,
+            (true, false) => 27.,
+            (true, true) => 23.,
             (false, true) => 12.,
             (false, false) => 15.,
         }))
