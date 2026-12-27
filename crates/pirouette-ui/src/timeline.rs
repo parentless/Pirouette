@@ -48,6 +48,12 @@ pub fn nudge(t: f64, dir: i32, shift: bool, duration: f64) -> f64 {
     (((t + dir as f64 * step) * 10.0).round() / 10.0).clamp(0.0, duration)
 }
 
+/// The playhead stays inside the trim. Not `clamp`, which panics if the ends
+/// ever cross.
+pub fn within(t: f64, start: f64, end: f64) -> f64 {
+    t.max(start).min(end)
+}
+
 /// What a press at `x` (pixels from the timeline's left edge) grabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Grab {
@@ -132,6 +138,14 @@ mod tests {
         assert_eq!(nudge(1.0, -1, false, 58.0), 0.9);
         assert_eq!(nudge(0.0, -1, true, 58.0), 0.0);
         assert_eq!(nudge(57.5, 1, true, 58.0), 58.0);
+    }
+
+    #[test]
+    fn playhead_stays_in_the_trim() {
+        assert_eq!(within(1.0, 3.0, 9.0), 3.0);
+        assert_eq!(within(5.0, 3.0, 9.0), 5.0);
+        assert_eq!(within(12.0, 3.0, 9.0), 9.0);
+        assert_eq!(within(5.0, 9.0, 3.0), 3.0);
     }
 
     #[test]

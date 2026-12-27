@@ -270,6 +270,9 @@ impl PirouetteApp {
                     .border_b(px(1.5))
                     .border_color(c(RED)),
             )
+            .child(handle(sf, true, dragging(Grab::Start)))
+            .child(handle(ef, false, dragging(Grab::End)))
+            // The playhead, last so the handles never hide it.
             .child(
                 div()
                     .absolute()
@@ -280,9 +283,7 @@ impl PirouetteApp {
                     .w(px(2.))
                     .rounded(px(1.))
                     .bg(c(0xffffff)),
-            )
-            .child(handle(sf, true, dragging(Grab::Start)))
-            .child(handle(ef, false, dragging(Grab::End)));
+            );
         // The grab zones reach a little past the strip's ends, so the clickable
         // area is wider than the strip; margin and padding cancel out.
         // A trim handle keeps its cursor while dragged, wherever the pointer goes.

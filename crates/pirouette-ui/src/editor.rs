@@ -124,9 +124,9 @@ impl Editor {
         discord::fits(self.est_size())
     }
 
-    /// Move the playhead and show that frame. Stops playback.
+    /// Move the playhead, within the trim, and show that frame. Stops playback.
     pub fn seek(&mut self, t: f64) {
-        self.playhead = t.clamp(0.0, self.duration);
+        self.playhead = timeline::within(t, self.start, self.end);
         self.playing = false;
         let _ = self.prev_tx.send(PreviewCmd::Seek(self.playhead));
     }
