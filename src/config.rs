@@ -98,6 +98,11 @@ pub struct Config {
     /// Stay out of the game's way: lowest GPU priority and a gentler capture
     /// thread, at the risk of dropped frames in heavy games.
     pub low_impact: bool,
+    /// Keep each captured frame until just before the next one is due, to spare
+    /// the GPU copies in very fast games. config.toml only, off by default.
+    pub hold_frames: bool,
+    /// Log capture counters every 10 s. config.toml only.
+    pub capture_stats: bool,
 }
 
 fn known_folder(id: &windows::core::GUID) -> Option<String> {
@@ -141,6 +146,8 @@ impl Default for Config {
             open_window_on_start: false,
             gpu_priority: GpuPriority::Normal,
             low_impact: false,
+            hold_frames: false,
+            capture_stats: false,
         }
     }
 }
@@ -244,6 +251,8 @@ impl Config {
                     text().and_then(|t| GpuPriority::ALL.into_iter().find(|v| v.name() == t)),
                 ),
                 "low_impact" => set(&mut self.low_impact, flag()),
+                "hold_frames" => set(&mut self.hold_frames, flag()),
+                "capture_stats" => set(&mut self.capture_stats, flag()),
                 _ => {}
             }
         }
@@ -286,6 +295,8 @@ impl Config {
         line("open_window_on_start", self.open_window_on_start.to_string());
         line("gpu_priority", s(self.gpu_priority.name()));
         line("low_impact", self.low_impact.to_string());
+        line("hold_frames", self.hold_frames.to_string());
+        line("capture_stats", self.capture_stats.to_string());
         out
     }
 
@@ -301,7 +312,9 @@ impl Config {
         let video = |c: &Config| {
             (c.monitor, c.resolution, c.fps, c.bitrate_mbps, c.capture_cursor, c.keep_stretched, c.gpu_priority, c.low_impact)
         };
+        let tuning = |c: &Config| (c.hold_frames, c.capture_stats);
         video(self) != video(other)
+            || tuning(self) != tuning(other)
             || self.audio_config() != other.audio_config()
     }
 
@@ -405,6 +418,8 @@ mod tests {
         cfg.capture_cursor = false;
         cfg.fps = 144;
         cfg.theme = Theme::Dark;
+        cfg.hold_frames = true;
+        cfg.capture_stats = true;
         cfg.app_tracks = vec!["Discord: discord.exe".into(), r#"Odd "name": a.exe, b.exe"#.into()];
         let mut back = Config::default();
         back.parse(&cfg.to_toml());
@@ -470,6 +485,11 @@ fps = nope
         let mut c = base.clone();
         c.low_impact = true;
         assert!(base.capture_settings_differ(&c));
+        for set in [|c: &mut Config| c.hold_frames = true, |c: &mut Config| c.capture_stats = true] {
+            let mut c = base.clone();
+            set(&mut c);
+            assert!(base.capture_settings_differ(&c));
+        }
         let mut c = base.clone();
         c.theme = Theme::Dark;
         assert!(!base.capture_settings_differ(&c));

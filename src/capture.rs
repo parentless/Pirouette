@@ -17,15 +17,15 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_TARGET_PREFERRED_MODE, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
     QueryDisplayConfig,
 };
-use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE, LUID, RECT};
+use windows::Win32::Foundation::{E_ACCESSDENIED, FILETIME, HMODULE, LUID, RECT};
 use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_REGISTRY_SETTINGS, EnumDisplaySettingsW};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer, TIMER_ALL_ACCESS,
-    WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentProcess, GetProcessTimes, INFINITE,
+    SetWaitableTimer, TIMER_ALL_ACCESS, WaitForSingleObject,
 };
 use windows::core::{Interface, PCWSTR, Result};
 
@@ -33,7 +33,7 @@ use crate::clock::{self, SECOND};
 use crate::cursor::CursorOverlay;
 use crate::encoder::{EncoderSettings, H264Encoder};
 use crate::log;
-use crate::pacing::{Keyframes, Pacer, Step};
+use crate::pacing::{HoldPolicy, Keyframes, Pacer, Reattach, Stats, Step};
 use crate::ring::{Packet, Ring, VideoFormat};
 
 #[derive(Clone)]
@@ -52,6 +52,10 @@ pub struct VideoConfig {
     pub gpu_priority: i32,
     /// Run the capture thread below the highest priority, to leave the game alone.
     pub low_impact: bool,
+    /// Keep frames until just before the next tick (see `HoldPolicy`).
+    pub hold_frames: bool,
+    /// Log counters every `STATS_EVERY`.
+    pub capture_stats: bool,
 }
 
 pub struct MonitorInfo {
@@ -65,7 +69,9 @@ struct Monitor {
     output: IDXGIOutput1,
 }
 
-fn monitors() -> Result<Vec<Monitor>> {
+/// The screens, and the factory that listed them: it knows when that list is
+/// out of date.
+fn monitors() -> Result<(IDXGIFactory1, Vec<Monitor>)> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
         let mut out = Vec::new();
@@ -78,13 +84,13 @@ fn monitors() -> Result<Vec<Monitor>> {
             }
             a += 1;
         }
-        Ok(out)
+        Ok((factory, out))
     }
 }
 
 /// Monitor list for the settings UI, in the same order `VideoConfig::monitor` indexes.
 pub fn list_monitors() -> Vec<MonitorInfo> {
-    let Ok(list) = monitors() else { return Vec::new() };
+    let Ok((_, list)) = monitors() else { return Vec::new() };
     list.iter()
         .enumerate()
         .filter_map(|(i, m)| {
@@ -321,6 +327,57 @@ fn duplicate(output: &IDXGIOutput1, device: &ID3D11Device) -> Result<IDXGIOutput
     }
 }
 
+/// The desktop duplication, and whether we hold one of its frames. Dropping it
+/// releases the frame, so every way out of a session does.
+struct Duplication {
+    api: IDXGIOutputDuplication,
+    held: bool,
+}
+
+impl Duplication {
+    /// Release the frame if we hold one.
+    fn release(&mut self) -> Result<()> {
+        if !core::mem::take(&mut self.held) {
+            return Ok(());
+        }
+        match unsafe { self.api.ReleaseFrame() } {
+            // Already released.
+            Err(e) if e.code() == DXGI_ERROR_INVALID_CALL => Ok(()),
+            result => result,
+        }
+    }
+}
+
+impl Drop for Duplication {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
+/// Release the held frame, if any. A screen that's switching mode can take the
+/// duplication with it: then it's dropped and the reason returned.
+fn release_frame(dupl: &mut Option<Duplication>) -> Result<Option<windows::core::Error>> {
+    let Some(d) = dupl.as_mut() else { return Ok(None) };
+    match d.release() {
+        Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+            *dupl = None;
+            Ok(Some(e))
+        }
+        result => result.map(|()| None),
+    }
+}
+
+/// Processor time this process has used, 100ns units.
+fn cpu_time() -> i64 {
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    let _ = unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
+    let ticks = |t: FILETIME| (t.dwHighDateTime as i64) << 32 | t.dwLowDateTime as i64;
+    ticks(kernel) + ticks(user)
+}
+
+/// How often `capture_stats` logs a line.
+const STATS_EVERY: i64 = 10 * SECOND;
+
 /// Small pool of encoder input surfaces so the encoder can hold on to a few
 /// frames while we keep converting new ones.
 const POOL: usize = 8;
@@ -365,7 +422,7 @@ enum Session {
 }
 
 fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mutex<String>) -> Result<Session> {
-    let mut list = monitors()?;
+    let (factory, mut list) = monitors()?;
     if list.is_empty() {
         return Err(windows::core::Error::new(E_ACCESSDENIED, "no monitors found"));
     }
@@ -397,8 +454,8 @@ fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mu
         let _ = device.cast::<IDXGIDevice>()?.SetGPUThreadPriority(cfg.gpu_priority);
     }
 
-    let mut dupl = Some(duplicate(&output, &device)?);
-    let ddesc = unsafe { dupl.as_ref().unwrap().GetDesc() };
+    let mut dupl = Some(Duplication { api: duplicate(&output, &device)?, held: false });
+    let ddesc = unsafe { dupl.as_ref().unwrap().api.GetDesc() };
     let (src_w, src_h) = (ddesc.ModeDesc.Width, ddesc.ModeDesc.Height);
     let stretched = if cfg.keep_stretched { stretched_size(&output, (src_w, src_h)) } else { None };
     let (base_w, base_h) = stretched.unwrap_or((src_w, src_h));
@@ -465,6 +522,12 @@ fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mu
     // A frame that was due while the encoder was busy, waiting to go in.
     let mut pending: Option<i64> = None;
     let mut last_dupl_attempt = 0i64;
+    // Why the duplication went away, until that's been dealt with.
+    let mut lost: Option<windows::core::Error> = None;
+    let mut reattach = Reattach::default();
+    let mut hold = HoldPolicy::new(interval as i64);
+    let mut stats = cfg.capture_stats.then(Stats::default);
+    let (mut stats_at, mut stats_cpu) = (start, if cfg.capture_stats { cpu_time() } else { 0 });
 
     let keyframes = Keyframes::new(start);
 
@@ -477,13 +540,33 @@ fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mu
     let mut on_seq = |s| ring.lock().update_seq_header(s);
 
     while !stop.load(Ordering::Relaxed) {
+        if let Some(e) = lost.take() {
+            // Fullscreen switch, UAC prompt, resolution change... keep
+            // encoding the last frame and try to reattach.
+            log!("video: duplication lost ({e}), reattaching");
+            reattach = Reattach::default();
+            if cursor.as_mut().is_some_and(|c| c.reset()) {
+                pacer.change();
+            }
+        }
+        if let Some(s) = stats.as_mut() {
+            s.ticks += 1;
+        }
+
         // 1. Grab the newest desktop image if there is one.
-        if let Some(d) = dupl.as_ref() {
+        // How long before the next tick to let go of the frame, if we keep it.
+        let mut lead = None;
+        if let Some(d) = dupl.as_mut() {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;
-            match unsafe { d.AcquireNextFrame(0, &mut info, &mut resource) } {
+            // Never wait here: a waiting acquire holds the device lock and
+            // starves the encoder.
+            match unsafe { d.api.AcquireNextFrame(0, &mut info, &mut resource) } {
                 Ok(()) => {
-                    if info.LastPresentTime != 0 {
+                    d.held = true;
+                    let new_picture = info.LastPresentTime != 0;
+                    if new_picture {
+                        // The only use of the frame's contents, before any release.
                         if let Some(tex) = resource.and_then(|r| r.cast::<ID3D11Texture2D>().ok()) {
                             unsafe { context.CopyResource(&frame, &tex) };
                             have_frame = true;
@@ -491,7 +574,7 @@ fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mu
                         }
                     }
                     if let Some(c) = cursor.as_mut() {
-                        match c.update(&device, d, &info) {
+                        match c.update(&device, &d.api, &info) {
                             Ok(true) => pacer.change(),
                             Ok(false) => {}
                             Err(e) => {
@@ -501,29 +584,47 @@ fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mu
                             }
                         }
                     }
-                    unsafe { d.ReleaseFrame()? };
-                }
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
-                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST || e.code() == DXGI_ERROR_INVALID_CALL => {
-                    // Fullscreen switch, UAC prompt, resolution change... keep
-                    // encoding the last frame and try to reattach.
-                    log!("video: duplication lost ({e}), reattaching");
-                    dupl = None;
-                    if cursor.as_mut().is_some_and(|c| c.reset()) {
-                        pacer.change();
+                    if cfg.hold_frames {
+                        lead = hold.tick(clock::now(), new_picture, info.AccumulatedFrames);
                     }
+                    if let Some(s) = stats.as_mut() {
+                        s.acquired(info.AccumulatedFrames);
+                        s.held += lead.is_some() as u64;
+                    }
+                    if lead.is_none() {
+                        lost = release_frame(&mut dupl)?;
+                    }
+                }
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    if cfg.hold_frames {
+                        hold.tick(clock::now(), false, 0);
+                    }
+                }
+                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST || e.code() == DXGI_ERROR_INVALID_CALL => {
+                    lost = Some(e);
+                    dupl = None;
                 }
                 Err(e) => return Err(e),
             }
         } else if clock::now() - last_dupl_attempt > SECOND / 4 {
             last_dupl_attempt = clock::now();
-            if let Ok(d) = duplicate(&output, &device) {
-                let desc = unsafe { d.GetDesc() };
-                if (desc.ModeDesc.Width, desc.ModeDesc.Height) != (src_w, src_h) {
-                    // Resolution changed: start over with a fresh pipeline.
-                    return Ok(Session::ModeChanged);
+            match duplicate(&output, &device) {
+                Ok(api) => {
+                    let desc = unsafe { api.GetDesc() };
+                    if (desc.ModeDesc.Width, desc.ModeDesc.Height) != (src_w, src_h) {
+                        // Resolution changed: start over with a fresh pipeline.
+                        return Ok(Session::ModeChanged);
+                    }
+                    dupl = Some(Duplication { api, held: false });
+                    hold = HoldPolicy::new(interval as i64);
                 }
-                dupl = Some(d);
+                Err(e) => {
+                    let outdated = !unsafe { factory.IsCurrent() }.as_bool();
+                    if reattach.failed(clock::now(), outdated, e.code() == E_ACCESSDENIED) {
+                        log!("video: can't get the screen back ({e}), starting over");
+                        return Ok(Session::ModeChanged);
+                    }
+                }
             }
         }
 
@@ -551,9 +652,16 @@ fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mu
         encoder.poll(&mut on_packet, &mut on_seq)?;
         let pts = start + (tick as f64 * interval) as i64;
         // A skipped tick leaves any waiting frame to go in when it can.
-        if have_frame && pacer.step(pts) != Step::Skip {
+        let step = have_frame.then(|| pacer.step(pts));
+        if let (Some(s), Some(step)) = (stats.as_mut(), step) {
+            s.step(step);
+        }
+        if step.is_some_and(|step| step != Step::Skip) {
             if pending.take().is_some() {
                 // The encoder never got to the last one.
+                if let Some(s) = stats.as_mut() {
+                    s.dropped += 1;
+                }
                 dropped += 1;
                 if dropped.is_power_of_two() {
                     log!("video: encoder busy, dropped {dropped} frames so far");
@@ -561,8 +669,14 @@ fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mu
             }
             if encoder.wants_input() {
                 encode(&mut encoder, &mut pacer, pts)?;
+                if let Some(s) = stats.as_mut() {
+                    s.submitted(clock::now() - pts);
+                }
             } else {
                 pending = Some(pts);
+                if let Some(s) = stats.as_mut() {
+                    s.waited += 1;
+                }
             }
         }
         encoder.poll(&mut on_packet, &mut on_seq)?;
@@ -576,25 +690,53 @@ fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mu
             tick = behind + 1;
         }
         let due = start + (tick as f64 * interval) as i64;
-        loop {
+        let release_at = lead.map_or(due, |lead| due - lead);
+        let woke = loop {
             // At high frame rates the encoder often asks for the next frame
             // just after it was due, so keep checking until the next one.
             if pending.is_some() {
                 encoder.poll(&mut on_packet, &mut on_seq)?;
                 if encoder.wants_input() {
-                    encode(&mut encoder, &mut pacer, pending.take().unwrap())?;
+                    let pts = pending.take().unwrap();
+                    encode(&mut encoder, &mut pacer, pts)?;
+                    if let Some(s) = stats.as_mut() {
+                        s.submitted(clock::now() - pts);
+                    }
                     encoder.poll(&mut on_packet, &mut on_seq)?;
                 }
             }
-            let wait = due - clock::now();
-            if wait <= 0 {
-                break;
+            let now = clock::now();
+            // A held frame goes back first, always before the next acquire:
+            // `release_at` is never after `due`.
+            if now >= release_at {
+                if let Some(e) = release_frame(&mut dupl)? {
+                    lost = Some(e);
+                }
             }
-            let step = if pending.is_some() { wait.min(busy_poll) } else { wait };
+            let wait = due - now;
+            if wait <= 0 {
+                break now;
+            }
+            let mut step = wait;
+            if dupl.as_ref().is_some_and(|d| d.held) {
+                step = step.min(release_at - now);
+            }
+            if pending.is_some() {
+                step = step.min(busy_poll);
+            }
             unsafe {
                 // Negative = relative time in 100ns units.
                 SetWaitableTimer(timer, &-step, 0, None, None, false)?;
                 WaitForSingleObject(timer, INFINITE);
+            }
+        };
+        if let Some(s) = stats.as_mut() {
+            s.late += (woke - due > SECOND / 500) as u64;
+            if woke - stats_at >= STATS_EVERY {
+                let cpu = cpu_time();
+                log!("video: {}", s.line(cpu - stats_cpu));
+                *s = Stats::default();
+                (stats_at, stats_cpu) = (woke, cpu);
             }
         }
     }

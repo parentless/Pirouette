@@ -1,6 +1,8 @@
 //! The capture loop's decisions, kept free of Windows so they can be tested
 //! anywhere. Times are passed in, in 100ns units.
 
+use crate::prelude::*;
+
 use core::cell::Cell;
 
 use crate::clock::SECOND;
@@ -15,6 +17,17 @@ const SLACK: i64 = SECOND / 1000;
 /// Ask the encoder for a keyframe when none has come out for this long. It
 /// normally sends one a second, but it counts frames, not time.
 const KEYFRAME_OVERDUE: i64 = SECOND * 3 / 2;
+/// Ticks watched without holding, to see how often the desktop updates.
+const HOLD_SAMPLE: u32 = 30;
+/// Holding only pays off with at least this many desktop updates per tick.
+const HOLD_MIN_UPDATES: u64 = 3;
+/// How long to leave it alone after deciding not to hold.
+const HOLD_RETRY: i64 = 10 * SECOND;
+/// While holding, this many of the last `HOLD_WINDOW` ticks may miss a frame.
+const HOLD_MISSES: u32 = HOLD_WINDOW / 20;
+const HOLD_WINDOW: u32 = 120;
+/// How long to keep trying to reattach to a screen before starting over.
+const REATTACH_LIMIT: i64 = 10 * SECOND;
 
 /// What a tick should hand the encoder.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -100,6 +113,158 @@ impl Keyframes {
     }
 }
 
+enum Hold {
+    Measuring { ticks: u32, updates: u64 },
+    Off { until: i64 },
+    On { lead: i64, missed: u128 },
+}
+
+/// Whether to keep the captured frame until shortly before the next tick.
+/// While we own it Windows doesn't copy desktop updates into it, which saves
+/// full-screen copies when a game draws much faster than we record. Releasing
+/// late could cost the next frame, so only hold when there's plenty to save.
+pub struct HoldPolicy {
+    interval: i64,
+    state: Hold,
+}
+
+impl HoldPolicy {
+    /// Start over, as for every new duplication.
+    pub fn new(interval: i64) -> Self {
+        Self { interval, state: Hold::Measuring { ticks: 0, updates: 0 } }
+    }
+
+    /// Call once per tick with whether the acquire brought a new desktop image
+    /// and the `AccumulatedFrames` it reported. Returns how long before the
+    /// next tick to release the frame, or None to release it right away.
+    pub fn tick(&mut self, now: i64, new_frame: bool, accumulated: u32) -> Option<i64> {
+        let off = Hold::Off { until: now + HOLD_RETRY };
+        match &mut self.state {
+            Hold::Measuring { ticks, updates } => {
+                *ticks += 1;
+                if new_frame {
+                    *updates += accumulated as u64;
+                }
+                if *ticks == HOLD_SAMPLE {
+                    let (samples, updates) = (*ticks as u64, *updates);
+                    self.state = off;
+                    if updates >= HOLD_MIN_UPDATES * samples {
+                        // Two updates' worth of slack, and a little more.
+                        let lead = 2 * self.interval * samples as i64 / updates as i64 + SECOND / 1000;
+                        if lead <= self.interval * 3 / 4 {
+                            self.state = Hold::On { lead, missed: 0 };
+                        }
+                    }
+                }
+            }
+            Hold::Off { until } => {
+                if now >= *until {
+                    self.state = Hold::Measuring { ticks: 0, updates: 0 };
+                }
+            }
+            Hold::On { missed, .. } => {
+                *missed = (*missed << 1 | !new_frame as u128) & ((1 << HOLD_WINDOW) - 1);
+                if missed.count_ones() > HOLD_MISSES {
+                    self.state = off;
+                }
+            }
+        }
+        match self.state {
+            Hold::On { lead, .. } => Some(lead),
+            _ => None,
+        }
+    }
+}
+
+/// Decides when a screen that won't come back needs a fresh start: it was
+/// unplugged or changed, and the old output is dead.
+#[derive(Default)]
+pub struct Reattach {
+    failing_since: Option<i64>,
+}
+
+impl Reattach {
+    /// An attempt failed. `outdated`: the list of screens has changed.
+    /// `access_denied`: the lock screen or a UAC prompt, which will pass.
+    pub fn failed(&mut self, now: i64, outdated: bool, access_denied: bool) -> bool {
+        if access_denied {
+            self.failing_since = None;
+            return outdated;
+        }
+        let since = *self.failing_since.get_or_insert(now);
+        outdated || now - since >= REATTACH_LIMIT
+    }
+}
+
+/// Counts for `capture_stats = true`, logged and reset every few seconds.
+#[derive(Default)]
+pub struct Stats {
+    pub ticks: u64,
+    converts: u64,
+    repeats: u64,
+    skips: u64,
+    pub dropped: u64,
+    /// Desktop updates (`AccumulatedFrames`).
+    updates: u64,
+    max_updates: u32,
+    /// Ticks that woke more than 2 ms late.
+    pub late: u64,
+    /// Ticks whose frame had to wait for the encoder.
+    pub waited: u64,
+    /// Ticks that kept the captured frame.
+    pub held: u64,
+    submits: u64,
+    submit_total: i64,
+    submit_max: i64,
+}
+
+impl Stats {
+    pub fn acquired(&mut self, accumulated: u32) {
+        self.updates += accumulated as u64;
+        self.max_updates = self.max_updates.max(accumulated);
+    }
+
+    pub fn step(&mut self, step: Step) {
+        match step {
+            Step::Convert => self.converts += 1,
+            Step::Repeat => self.repeats += 1,
+            Step::Skip => self.skips += 1,
+        }
+    }
+
+    /// A frame went to the encoder `delay` after its tick.
+    pub fn submitted(&mut self, delay: i64) {
+        self.submits += 1;
+        self.submit_total += delay;
+        self.submit_max = self.submit_max.max(delay);
+    }
+
+    /// One log line. `cpu`: processor time the whole process used meanwhile.
+    /// Integer math, like the rest of the app's formatting.
+    pub fn line(&self, cpu: i64) -> String {
+        let ticks = self.ticks.max(1);
+        let updates = self.updates * 10 / ticks;
+        format!(
+            "{} ticks: {} new pictures, {} repeats, {} skips, {} dropped; desktop updates per tick avg {}.{} max {}; \
+             {} woke late, {} waited for the encoder; tick to submit avg {} us, max {} us; held {}%; cpu {} ms",
+            self.ticks,
+            self.converts,
+            self.repeats,
+            self.skips,
+            self.dropped,
+            updates / 10,
+            updates % 10,
+            self.max_updates,
+            self.late,
+            self.waited,
+            self.submit_total / self.submits.max(1) as i64 / 10,
+            self.submit_max / 10,
+            self.held * 100 / ticks,
+            cpu / 10_000,
+        )
+    }
+}
+
 /// Whether a pointer update changes the picture. `before` and `after` are where
 /// the cursor is drawn, or None when it isn't.
 pub fn cursor_changed(before: Option<(i32, i32)>, after: Option<(i32, i32)>, new_shape: bool) -> bool {
@@ -181,6 +346,90 @@ mod tests {
             p.converted();
             assert!(!p.needs_convert());
         }
+    }
+
+    const INTERVAL: i64 = SECOND / 60;
+
+    /// Feed `n` ticks that each saw `updates` desktop updates (0 = no frame).
+    fn hold(h: &mut HoldPolicy, from: i64, n: i64, updates: u32) -> Option<i64> {
+        (from..from + n).map(|t| h.tick(at(t), updates > 0, updates)).last().unwrap()
+    }
+
+    #[test]
+    fn holds_only_after_seeing_enough_updates() {
+        let mut h = HoldPolicy::new(INTERVAL);
+        assert_eq!(hold(&mut h, 0, 29, 4), None);
+        // 240 fps into 60: two updates of slack is half a tick, plus 1 ms.
+        assert_eq!(hold(&mut h, 29, 1, 4), Some(INTERVAL / 2 + SECOND / 1000));
+        // A 120 fps game has too little to save.
+        let mut h = HoldPolicy::new(INTERVAL);
+        assert_eq!(hold(&mut h, 0, 500, 2), None);
+    }
+
+    #[test]
+    fn does_not_hold_when_the_release_would_be_too_early() {
+        // 3 updates a tick at 144 fps: the lead is over 3/4 of the interval.
+        let mut h = HoldPolicy::new(SECOND / 144);
+        assert_eq!(hold(&mut h, 0, 100, 3), None);
+    }
+
+    #[test]
+    fn measures_again_ten_seconds_later() {
+        let mut h = HoldPolicy::new(INTERVAL);
+        assert_eq!(hold(&mut h, 0, 30, 1), None);
+        // Fast updates now, but it isn't looking yet.
+        assert_eq!(hold(&mut h, 30, 599, 5), None);
+        assert!(hold(&mut h, 629, 32, 5).is_some());
+    }
+
+    #[test]
+    fn stops_holding_when_frames_go_missing() {
+        let mut h = HoldPolicy::new(INTERVAL);
+        assert!(hold(&mut h, 0, 30, 4).is_some());
+        // 5% of the last 120 ticks may come up empty, but no more.
+        assert!(hold(&mut h, 30, 6, 0).is_some());
+        assert!(hold(&mut h, 36, 120, 4).is_some());
+        assert!(hold(&mut h, 156, 6, 0).is_some());
+        assert_eq!(hold(&mut h, 162, 1, 0), None);
+        assert_eq!(hold(&mut h, 163, 500, 4), None);
+        assert!(hold(&mut h, 663, 140, 4).is_some());
+    }
+
+    #[test]
+    fn starts_over_only_when_the_screen_is_really_gone() {
+        let mut r = Reattach::default();
+        assert!(!r.failed(0, false, false));
+        assert!(!r.failed(REATTACH_LIMIT - 1, false, false));
+        assert!(r.failed(REATTACH_LIMIT, false, false));
+        // A lock screen can stay for hours; the clock starts afterwards.
+        let mut r = Reattach::default();
+        assert!(!r.failed(0, false, false));
+        assert!(!r.failed(100 * SECOND, false, true));
+        assert!(!r.failed(200 * SECOND, false, false));
+        assert!(r.failed(211 * SECOND, false, false));
+        // The list of screens changed: no point waiting.
+        assert!(Reattach::default().failed(0, true, false));
+        assert!(Reattach::default().failed(0, true, true));
+    }
+
+    #[test]
+    fn formats_a_stats_line() {
+        let mut s = Stats::default();
+        for step in [Step::Convert, Step::Repeat, Step::Skip, Step::Skip] {
+            s.ticks += 1;
+            s.step(step);
+        }
+        s.acquired(5);
+        s.held = 1;
+        s.submitted(1200);
+        s.submitted(4000);
+        assert_eq!(
+            s.line(123_456),
+            "4 ticks: 1 new pictures, 1 repeats, 2 skips, 0 dropped; desktop updates per tick avg 1.2 max 5; \
+             0 woke late, 0 waited for the encoder; tick to submit avg 260 us, max 400 us; held 25%; cpu 12 ms"
+        );
+        // Nothing counted: no division by zero.
+        assert!(Stats::default().line(0).starts_with("0 ticks"));
     }
 
     #[test]

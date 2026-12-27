@@ -46,6 +46,8 @@ impl Pipeline {
             keep_stretched: cfg.keep_stretched,
             gpu_priority: cfg.effective_gpu_priority().thread_priority(),
             low_impact: cfg.low_impact,
+            hold_frames: cfg.hold_frames,
+            capture_stats: cfg.capture_stats,
         };
         {
             let (ring, stop, status) = (ring.clone(), stop.clone(), status.clone());
