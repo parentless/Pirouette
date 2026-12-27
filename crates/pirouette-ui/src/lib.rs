@@ -9,6 +9,10 @@ mod backend;
 mod dither;
 mod editor;
 mod fmt;
+#[allow(dead_code)]
+mod gfx;
+#[allow(dead_code)]
+mod icons;
 mod jobs;
 mod library;
 mod msg;
@@ -21,6 +25,7 @@ mod view;
 mod view_clips;
 mod view_editor;
 mod view_settings;
+#[allow(dead_code)]
 mod widgets;
 
 use gpui::{App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};

@@ -1,6 +1,6 @@
 //! Motion helpers: the Emil Kowalski curve and delayed enter animations.
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{Animation, AnimationExt, IntoElement, Styled};
 
@@ -72,6 +72,55 @@ pub fn delayed(t: f32, delay: Duration, dur: Duration) -> f32 {
     ease_out(local.clamp(0.0, 1.0))
 }
 
+/// A value easing toward a target. It can be retargeted at any moment and
+/// carries on from where it is.
+#[derive(Clone, Copy, Debug)]
+pub struct Tween {
+    from: f32,
+    to: f32,
+    started: Instant,
+    dur: Duration,
+}
+
+impl Tween {
+    /// At rest on `v`.
+    pub fn at(v: f32) -> Self {
+        Self { from: v, to: v, started: Instant::now(), dur: Duration::ZERO }
+    }
+
+    pub fn new(from: f32, to: f32, dur: Duration, now: Instant) -> Self {
+        Self { from, to, started: now, dur }
+    }
+
+    pub fn target(&self) -> f32 {
+        self.to
+    }
+
+    fn progress(&self, now: Instant) -> f32 {
+        if reduced_motion() || self.dur.is_zero() {
+            return 1.0;
+        }
+        (now.saturating_duration_since(self.started).as_secs_f32() / self.dur.as_secs_f32()).min(1.0)
+    }
+
+    pub fn value(&self, now: Instant) -> f32 {
+        let p = self.progress(now);
+        if p >= 1.0 { self.to } else { self.from + (self.to - self.from) * ease_out(p) }
+    }
+
+    /// Head for `to` from the current value, taking `dur`.
+    pub fn retarget(&mut self, now: Instant, to: f32, dur: Duration) {
+        self.from = self.value(now);
+        self.to = to;
+        self.started = now;
+        self.dur = dur;
+    }
+
+    pub fn done(&self, now: Instant) -> bool {
+        self.from == self.to || self.progress(now) >= 1.0
+    }
+}
+
 /// Stagger between neighbouring cards on first show (inside the 30-80 ms band).
 pub const STAGGER_MS: u64 = 40;
 /// Cards past this index just appear with the rest.
@@ -138,6 +187,26 @@ mod tests {
         }
         // Strong ease-out: well past half-way at 20% of the time.
         assert!(ease_out(0.2) > 0.6);
+    }
+
+    #[test]
+    fn tween_retargets_from_where_it_is() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut t = Tween::new(0.0, 10.0, ms(200), t0);
+        assert_eq!(t.value(t0), 0.0);
+        assert!(!t.done(t0 + ms(100)));
+        let mid = t.value(t0 + ms(50));
+        assert!(mid > 0.0 && mid < 10.0);
+        // Turn back half way: no jump.
+        t.retarget(t0 + ms(50), 0.0, ms(200));
+        assert!((t.value(t0 + ms(50)) - mid).abs() < 1e-5);
+        assert!(t.value(t0 + ms(100)) < mid);
+        assert_eq!(t.value(t0 + ms(250)), 0.0);
+        assert!(t.done(t0 + ms(250)));
+        assert_eq!(t.target(), 0.0);
+        assert!(Tween::at(3.0).done(t0));
+        assert_eq!(Tween::at(3.0).value(t0), 3.0);
     }
 
     #[test]

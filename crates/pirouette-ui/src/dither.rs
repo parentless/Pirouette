@@ -393,6 +393,32 @@ mod tests {
             save(format!("hero-{tag}.png"), &hero);
             let none = hero_compose(None, w, h, scale);
             save(format!("hero-none-{tag}.png"), &none);
+            // Icons on a tile, then the logo, on one strip each.
+            let n = crate::icons::Icon::ALL.len() as u32;
+            let size = (15.0 * scale).round() as u32;
+            let mut strip = solid(n * d(24.0), d(24.0), MAIN);
+            for (i, ic) in crate::icons::Icon::ALL.into_iter().enumerate() {
+                let art = crate::icons::icon(ic, size, 0xfbeeec);
+                let pad = (d(24.0) - size) / 2;
+                for y in 0..d(24.0) {
+                    for x in 0..d(24.0) {
+                        let at = ((y * strip.width + i as u32 * d(24.0) + x) * 4) as usize;
+                        let base = tile(d(24.0), cell);
+                        let b = ((y * base.width + x) * 4) as usize;
+                        strip.pixels[at..at + 4].copy_from_slice(&base.pixels[b..b + 4]);
+                        if x >= pad && y >= pad && x - pad < size && y - pad < size {
+                            let j = (((y - pad) * size + x - pad) * 4) as usize;
+                            let a = art.pixels[j + 3] as f32 / 255.0;
+                            for c in 0..3 {
+                                let v = strip.pixels[at + c] as f32 * (1.0 - a) + art.pixels[j + c] as f32 * a;
+                                strip.pixels[at + c] = v.round() as u8;
+                            }
+                        }
+                    }
+                }
+            }
+            save(format!("icons-{tag}.png"), &strip);
+            save(format!("logo-{tag}.png"), &crate::icons::logo(d(20.0), d(18.0)));
             for k in [2, 4, 6] {
                 save(format!("hero-step{k}-{tag}.png"), &hero_step(&none, &hero, cell, k, 8));
             }
