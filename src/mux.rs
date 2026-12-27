@@ -406,8 +406,10 @@ fn write_moov(f: &VideoFormat, sps: &[u8], pps: &[u8], video: &Track, audio: &[(
     m.u32(0);
     m.u16(1); // frame count
     let mut compressor = [0u8; 32];
-    compressor[0] = 4;
-    compressor[1..5].copy_from_slice(b"pirouette");
+    // Length from the name itself: a mismatch here panics on every save.
+    let name = b"pirouette";
+    compressor[0] = name.len() as u8;
+    compressor[1..=name.len()].copy_from_slice(name);
     m.bytes(&compressor);
     m.u16(0x0018);
     m.u16(0xffff);
@@ -738,5 +740,113 @@ mod tests {
         let nals: Vec<&[u8]> = nal_units(&data).collect();
         assert_eq!(nals, vec![&[0x67, 1, 2][..], &[0x68, 3][..], &[0x65, 4, 5][..]]);
         assert_eq!(avcc_size(&data), 4 + 3);
+    }
+
+    // Writing real files, read back with the window's own MP4 reader.
+
+    const SPS: &[u8] = &[0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40, 0x50, 0x05, 0xbb];
+    const PPS: &[u8] = &[0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
+
+    fn frame(pts: i64, key: bool) -> Arc<Packet> {
+        let mut data = Vec::new();
+        if key {
+            for nal in [SPS, PPS] {
+                data.extend_from_slice(&[0, 0, 0, 1]);
+                data.extend_from_slice(nal);
+            }
+        }
+        data.extend_from_slice(&[0, 0, 0, 1, if key { 0x65 } else { 0x41 }]);
+        data.resize(data.len() + 200, 0x5a);
+        Arc::new(Packet { pts, key, data })
+    }
+
+    /// 60 fps video at these times with a keyframe every 60 frames.
+    fn video(times: impl IntoIterator<Item = i64>) -> Vec<Arc<Packet>> {
+        times.into_iter().enumerate().map(|(i, t)| frame(t, i % 60 == 0)).collect()
+    }
+
+    fn steady(seconds: i64) -> Vec<Arc<Packet>> {
+        video((0..seconds * 60).map(|i| i * SECOND / 60))
+    }
+
+    fn audio(seconds: i64) -> Vec<Arc<Packet>> {
+        (0..seconds * AUDIO_RATE as i64 / AAC_FRAME as i64)
+            .map(|i| {
+                let pts = i * AAC_FRAME as i64 * SECOND / AUDIO_RATE as i64;
+                Arc::new(Packet { pts, key: true, data: vec![0x21; 64] })
+            })
+            .collect()
+    }
+
+    fn format() -> VideoFormat {
+        VideoFormat { width: 1280, height: 720, fps: 60, seq_header: Vec::new() }
+    }
+
+    fn clip(video: Vec<Arc<Packet>>, audio: Vec<Vec<Arc<Packet>>>) -> Clip {
+        let audio_names = (0..audio.len()).map(|i| format!("Track {i}")).collect();
+        Clip { format: format(), video, audio, audio_names }
+    }
+
+    fn temp(name: &str) -> String {
+        let file = format!("pirouette-mux-{}-{name}.mp4", std::process::id());
+        std::env::temp_dir().join(file).to_str().unwrap().into()
+    }
+
+    /// Probe the file, check what every test expects of it, and delete it.
+    fn check(path: &str, size: u64, seconds: f64, keyframes: &[f64], audio_tracks: usize) {
+        let probe = pirouette_core::mp4::probe(std::path::Path::new(path));
+        let on_disk = std::fs::metadata(path).unwrap().len();
+        let _ = std::fs::remove_file(path);
+        let probe = probe.unwrap();
+        assert_eq!((size, probe.file_size), (on_disk, on_disk));
+        assert_eq!((probe.width, probe.height), (1280, 720));
+        assert!((probe.duration_secs - seconds).abs() < 0.005, "duration {}", probe.duration_secs);
+        assert_eq!(probe.keyframes.len(), keyframes.len(), "keyframes {:?}", probe.keyframes);
+        for (got, want) in probe.keyframes.iter().zip(keyframes) {
+            assert!((got - want).abs() < 0.005, "keyframes {:?}", probe.keyframes);
+        }
+        assert_eq!(probe.audio_tracks, audio_tracks);
+    }
+
+    #[test]
+    fn writes_a_clip() {
+        let path = temp("clip");
+        let size = write_mp4(&path, &clip(steady(3), vec![audio(3)])).unwrap();
+        check(&path, size, 3.0, &[0.0, 1.0, 2.0], 1);
+    }
+
+    #[test]
+    fn writes_a_recording() {
+        let path = temp("recording");
+        let mut w = Mp4Writer::create(&path, vec!["Audio".into()]).unwrap();
+        w.set_format(format());
+        for p in steady(3) {
+            w.video(&p).unwrap();
+        }
+        for p in audio(3) {
+            w.audio(0, &p).unwrap();
+        }
+        let size = w.finish().unwrap();
+        check(&path, size, 3.0, &[0.0, 1.0, 2.0], 1);
+    }
+
+    #[test]
+    fn leaves_out_an_empty_audio_track() {
+        let path = temp("empty-track");
+        let size = write_mp4(&path, &clip(steady(3), vec![Vec::new(), audio(3)])).unwrap();
+        check(&path, size, 3.0, &[0.0, 1.0, 2.0], 1);
+    }
+
+    #[test]
+    fn keeps_the_length_with_uneven_frame_times() {
+        // One second at 60 fps, one at 10 fps, one at 60 again.
+        let times = (0..60)
+            .map(|i| i * SECOND / 60)
+            .chain((0..10).map(|i| SECOND + i * SECOND / 10))
+            .chain((0..60).map(|i| 2 * SECOND + i * SECOND / 60));
+        let path = temp("uneven");
+        let size = write_mp4(&path, &clip(video(times), vec![audio(3)])).unwrap();
+        // Keyframes are every 60th frame: the third comes 50 frames into the last second.
+        check(&path, size, 3.0, &[0.0, 1.0, 2.0 + 50.0 / 60.0], 1);
     }
 }

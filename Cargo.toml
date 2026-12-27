@@ -58,6 +58,10 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
+# Tests read the recorder's MP4 files back with the window's reader.
+[dev-dependencies]
+pirouette-core = { path = "crates/pirouette-core" }
+
 [profile.release]
 opt-level = 3
 lto = "fat"

@@ -364,7 +364,10 @@ impl App {
                 .and_then(|_| {
                     // Two saves within the same second shouldn't overwrite each other.
                     let path = record::unused_path(&folder, &stem);
-                    mux::write_mp4(&path, &clip).map(|size| (path, size))
+                    mux::write_mp4(&path, &clip)
+                        // Don't leave a broken file behind.
+                        .inspect_err(|_| fs::remove(&path))
+                        .map(|size| (path, size))
                 })
                 .map_err(|e| e.to_string());
             match &result {
