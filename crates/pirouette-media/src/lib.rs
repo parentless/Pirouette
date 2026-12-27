@@ -93,8 +93,8 @@ pub struct CompressJob {
 }
 
 /// Re-encode to H.264 (hardware encoder when available, software fallback)
-/// at the planned bitrate, keeping resolution and frame rate, and write
-/// `output`. Reports progress 0.0..=1.0. Stops early (deleting the partial
+/// at the planned bitrate and write `output`. Resolution and frame rate stay
+/// as they are unless the bitrate is too low for them. Reports progress 0.0..=1.0. Stops early (deleting the partial
 /// file, returning Err("cancelled")) when `cancel` is set. Returns the final
 /// file size in bytes.
 pub fn compress(job: &CompressJob, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<u64> {

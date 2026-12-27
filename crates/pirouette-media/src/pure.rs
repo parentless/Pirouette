@@ -267,6 +267,166 @@ pub fn nv12_to_rgba_scaled(
     Ok(out)
 }
 
+/// What a compressed clip looks like next to its source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub width: u32,
+    pub height: u32,
+    /// Keep one of this many frames.
+    pub every: u32,
+}
+
+/// Bits per pixel below which game footage falls apart: a smaller, clean
+/// picture then looks better than a full-size one made of blocks.
+const MIN_BITS_PER_PIXEL: f64 = 0.03;
+
+/// Picture size and frame rate worth encoding at `bps`: as they are if the
+/// bitrate allows, else at most 60 fps, else also a smaller picture.
+pub fn shape_for(w: u32, h: u32, fps: f64, bps: u32) -> Shape {
+    let fps = if fps.is_finite() && fps > 0.0 { fps } else { 30.0 };
+    let affordable = bps as f64 / MIN_BITS_PER_PIXEL;
+    let mut every = 1;
+    if w as f64 * h as f64 * fps > affordable {
+        // 144 fps becomes 72: an uneven rhythm would stutter.
+        every = ((fps / 60.0).round() as u32).max(1);
+    }
+    let fps = fps / every as f64;
+    let (mut width, mut height) = (w, h);
+    for lines in [1440, 1080, 900, 720, 540, 432, 360] {
+        if width as f64 * height as f64 * fps <= affordable {
+            break;
+        }
+        if lines < h {
+            (width, height) = ((w as f64 * lines as f64 / h as f64).round() as u32, lines);
+        }
+    }
+    // The encoder only takes even sides.
+    Shape { width: width & !1, height: height & !1, every }
+}
+
+/// Picks the frames to keep when lowering the frame rate, by time, so that
+/// frames the recorder left out don't shift the rhythm.
+#[derive(Clone, Copy, Debug)]
+pub struct Thin {
+    gap: i64,
+    slack: i64,
+    next: i64,
+}
+
+impl Thin {
+    /// `frame` is how long one source frame lasts.
+    pub fn new(every: u32, frame: i64) -> Self {
+        Self { gap: if every > 1 { frame * every as i64 } else { 0 }, slack: frame / 2, next: 0 }
+    }
+
+    /// How long a kept frame lasts, if that differs from the source.
+    pub fn duration(&self) -> Option<i64> {
+        (self.gap > 0).then_some(self.gap)
+    }
+
+    pub fn keep(&mut self, t: i64) -> bool {
+        if self.gap == 0 {
+            return true;
+        }
+        if t + self.slack < self.next {
+            return false;
+        }
+        self.next = if t - self.next > self.gap { t } else { self.next } + self.gap;
+        true
+    }
+}
+
+/// Bytes in an NV12 picture without padding.
+pub fn nv12_size(w: u32, h: u32) -> usize {
+    w as usize * h as usize * 3 / 2
+}
+
+/// Copy the visible part of an NV12 frame to `out` without any padding,
+/// scaled to `dw` x `dh` (even) by averaging.
+pub fn nv12_fit(
+    src: &[u8],
+    layout: Nv12Layout,
+    (sw, sh): (u32, u32),
+    (dw, dh): (u32, u32),
+    out: &mut [u8],
+) -> Result<(), String> {
+    let Nv12Layout { pitch, rows } = layout;
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || dw % 2 != 0 || dh % 2 != 0 || rows < sh as usize {
+        return Err(format!("bad frame geometry {sw}x{sh} ({rows} rows) -> {dw}x{dh}"));
+    }
+    let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
+    let (cw, ch) = (sw.div_ceil(2), sh.div_ceil(2));
+    if pitch < cw * 2 {
+        return Err(format!("stride {pitch} smaller than a row ({} bytes)", cw * 2));
+    }
+    let need = pitch * (rows + ch - 1) + cw * 2;
+    if src.len() < need {
+        return Err(format!("frame buffer too small: {} < {need} bytes", src.len()));
+    }
+    if out.len() != dw * dh * 3 / 2 {
+        return Err(format!("output buffer has {} bytes for {dw}x{dh}", out.len()));
+    }
+    let (luma, chroma) = out.split_at_mut(dw * dh);
+    fit_plane::<1>(src, pitch, (sw, sh), (dw, dh), luma);
+    fit_plane::<2>(&src[rows * pitch..], pitch, (cw, ch), (dw / 2, dh / 2), chroma);
+    Ok(())
+}
+
+/// One plane of `N` bytes per pixel. The caller has checked the sizes.
+fn fit_plane<const N: usize>(src: &[u8], pitch: usize, (sw, sh): (usize, usize), (dw, dh): (usize, usize), out: &mut [u8]) {
+    if (sw, sh) == (dw, dh) {
+        for (line, row) in out.chunks_exact_mut(dw * N).zip(src.chunks(pitch)) {
+            line.copy_from_slice(&row[..dw * N]);
+        }
+        return;
+    }
+    let (columns, lines) = (shares(sw, dw), shares(sh, dh));
+    let mut sum = vec![0u32; sw * N];
+    for (line, (y0, weights)) in out.chunks_exact_mut(dw * N).zip(&lines) {
+        sum.fill(0);
+        for (y, &weight) in (*y0..).zip(weights) {
+            for (a, &v) in sum.iter_mut().zip(&src[y * pitch..][..sw * N]) {
+                *a += v as u32 * weight;
+            }
+        }
+        for (px, (x0, weights)) in line.chunks_exact_mut(N).zip(&columns) {
+            let mut total = [1u32 << 15; N];
+            for (from, &weight) in sum[x0 * N..].chunks_exact(N).zip(weights) {
+                for (t, &v) in total.iter_mut().zip(from) {
+                    *t += v * weight;
+                }
+            }
+            for (p, t) in px.iter_mut().zip(total) {
+                *p = (t >> 16) as u8;
+            }
+        }
+    }
+}
+
+/// For each of `to` pixels: the first of `from` source pixels it covers, and
+/// how much each of them counts, adding up to 256.
+fn shares(from: usize, to: usize) -> Vec<(usize, Vec<u32>)> {
+    (0..to)
+        .map(|i| {
+            // In units of 1/to source pixels.
+            let (a, b) = (i * from, (i + 1) * from);
+            let first = a / to;
+            let last = (b - 1) / to;
+            // Rounding the running total keeps the sum exact.
+            let mut before = 0;
+            let weights = (first..=last)
+                .map(|p| {
+                    let covered = (b.min((p + 1) * to) - a) * 256 / from;
+                    let weight = covered - before;
+                    before = covered;
+                    weight as u32
+                })
+                .collect();
+            (first, weights)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,5 +640,95 @@ mod tests {
         assert!(bgra_to_rgba_scaled(&pic(), 4, 2, 2, 2, 2).is_err());
         assert!(bgra_to_rgba_scaled(&pic(), 8, 2, 2, 3, 3).is_err());
         assert!(bgra_to_rgba_scaled(&pic(), 8, 0, 2, 1, 1).is_err());
+    }
+
+    #[test]
+    fn small_sizes_get_a_smaller_picture() {
+        let shape = |w, h, fps, bps| {
+            let s = shape_for(w, h, fps, bps);
+            (s.width, s.height, s.every)
+        };
+        // A minute at 50 MB stays as it was.
+        assert_eq!(shape(1920, 1080, 60.0, 5_900_000), (1920, 1080, 1));
+        // At 25 and 10 MB it shrinks.
+        assert_eq!(shape(1920, 1080, 60.0, 2_900_000), (1600, 900, 1));
+        assert_eq!(shape(1920, 1080, 60.0, 1_070_000), (960, 540, 1));
+        // High frame rates go first, evenly.
+        assert_eq!(shape(1920, 1080, 240.0, 5_900_000), (1920, 1080, 4));
+        assert_eq!(shape(1920, 1080, 144.0, 5_900_000), (1920, 1080, 2));
+        assert_eq!(shape(1920, 1080, 144.0, 30_000_000), (1920, 1080, 1));
+        // Never up, never odd, and there is a floor.
+        assert_eq!(shape(640, 360, 60.0, 100_000), (640, 360, 1));
+        assert_eq!(shape(1001, 563, 30.0, 50_000_000), (1000, 562, 1));
+        for (w, h) in [(2560, 1440), (3440, 1440), (1280, 960), (1080, 1920), (7680, 4320)] {
+            let s = shape_for(w, h, 60.0, 300_000);
+            assert!(is_encodable(s.width, s.height) && s.height <= 540, "{s:?}");
+            assert!((s.width as f64 / s.height as f64 - w as f64 / h as f64).abs() < 0.01, "{s:?}");
+        }
+        assert_eq!(shape_for(1920, 1080, f64::NAN, 5_900_000).every, 1);
+    }
+
+    #[test]
+    fn thinning_keeps_an_even_rhythm() {
+        let frame = HNS_PER_SEC / 240;
+        let mut thin = Thin::new(4, frame);
+        // Times wobble a little, as they do in real files.
+        let kept: Vec<i64> = (0..240).filter(|&i| thin.keep(i * frame + i % 3 * 1000)).collect();
+        assert_eq!(kept, (0..60).map(|i| i * 4).collect::<Vec<_>>());
+        assert_eq!(thin.duration(), Some(frame * 4));
+        // After a hole it carries on from there.
+        assert!(thin.keep(HNS_PER_SEC * 5));
+        assert!(!thin.keep(HNS_PER_SEC * 5 + frame));
+        let mut all = Thin::new(1, frame);
+        assert!((0..10).all(|i| all.keep(i)) && all.duration().is_none());
+    }
+
+    #[test]
+    fn nv12_fit_leaves_out_the_padding() {
+        let layout = Nv12Layout { pitch: 80, rows: 48 };
+        let mut buf = flat(64, 36, layout, [50, 90, 200]);
+        buf[80 * 35 + 63] = 77; // last visible luma pixel
+        let mut out = vec![0; nv12_size(64, 36)];
+        nv12_fit(&buf, layout, (64, 36), (64, 36), &mut out).unwrap();
+        assert_eq!(out[64 * 36 - 1], 77);
+        assert!(out[..64 * 36 - 1].iter().all(|&v| v == 50));
+        assert!(out[64 * 36..].chunks_exact(2).all(|uv| uv == [90, 200]));
+    }
+
+    #[test]
+    fn nv12_fit_scales_without_changing_colours() {
+        let layout = Nv12Layout { pitch: 80, rows: 48 };
+        for value in [[0, 0, 0], [50, 90, 200], [255, 255, 255]] {
+            for (w, h) in [(64u32, 36u32), (63, 35)] {
+                let buf = flat(w as usize, h as usize, layout, value);
+                for (dw, dh) in [(62, 34), (48, 26), (32, 18), (18, 10), (2, 2), (100, 60)] {
+                    let mut out = vec![1; nv12_size(dw, dh)];
+                    nv12_fit(&buf, layout, (w, h), (dw, dh), &mut out).unwrap();
+                    let (y, uv) = out.split_at((dw * dh) as usize);
+                    assert!(y.iter().all(|&v| v == value[0]), "{w}x{h} -> {dw}x{dh}");
+                    assert!(uv.chunks_exact(2).all(|c| c == &value[1..]), "{w}x{h} -> {dw}x{dh}");
+                }
+            }
+        }
+        // A black to white edge lands in the middle, blended by coverage.
+        let mut buf = flat(6, 4, Nv12Layout { pitch: 6, rows: 4 }, [0, 128, 128]);
+        (0..4).for_each(|r| buf[r * 6 + 3..r * 6 + 6].fill(200));
+        let mut out = vec![0; nv12_size(4, 2)];
+        nv12_fit(&buf, Nv12Layout { pitch: 6, rows: 4 }, (6, 4), (4, 2), &mut out).unwrap();
+        assert_eq!(out[..8], [0, 0, 200, 200, 0, 0, 200, 200]);
+    }
+
+    #[test]
+    fn nv12_fit_rejects_short_buffers_and_bad_geometry() {
+        let layout = Nv12Layout { pitch: 64, rows: 36 };
+        let buf = vec![0; 64 * 54];
+        let mut out = vec![0; nv12_size(64, 36)];
+        assert!(nv12_fit(&buf, layout, (64, 36), (64, 36), &mut out).is_ok());
+        assert!(nv12_fit(&buf[1..], layout, (64, 36), (64, 36), &mut out).is_err());
+        assert!(nv12_fit(&buf, layout, (64, 37), (64, 36), &mut out).is_err());
+        assert!(nv12_fit(&buf, layout, (66, 36), (64, 36), &mut out).is_err());
+        assert!(nv12_fit(&buf, layout, (64, 36), (63, 36), &mut out).is_err());
+        assert!(nv12_fit(&buf, layout, (64, 36), (32, 18), &mut out).is_err());
+        assert!(nv12_fit(&buf, layout, (0, 36), (32, 18), &mut out).is_err());
     }
 }

@@ -1,5 +1,11 @@
 //! Re-encode a clip (trimmed) to H.264 + AAC: IMFSourceReader (decode) ->
 //! IMFSinkWriter (MPEG-4). Hardware encoder first, software fallback.
+//!
+//! Decoded frames are copied into buffers of our own on the way. The decoder
+//! announces a new format with its first frame (1080p comes out as 1088 rows
+//! plus a note on which part to show), which an encoder that's already set up
+//! can't follow. The copy leaves out the padding, and makes the picture
+//! smaller when the bitrate is too low for the full size.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,10 +18,10 @@ use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::Interface;
 
-use super::reader::{self, AUDIO, VIDEO, VideoInfo};
+use super::reader::{self, AUDIO, Unlock1D, VIDEO, VideoInfo};
 use super::{MfGuard, ctx, ensure_com, hr, pack, wide};
 use crate::CompressJob;
-use crate::pure::{self, HNS_PER_SEC, Window};
+use crate::pure::{self, HNS_PER_SEC, Shape, Thin, Window};
 
 /// How an attempt failed.
 enum Fail {
@@ -113,6 +119,35 @@ struct Track {
     pending: Option<(i64, i64, IMFSample)>, // (output time, source time, sample)
     rate: u32,
     block_align: u32,
+    /// How the decoder lays out the pending video frame.
+    layout: Option<VideoInfo>,
+    /// The visible part of it.
+    visible: (u32, u32),
+    /// Which video frames to keep.
+    thin: Thin,
+}
+
+impl Track {
+    fn new(is_video: bool) -> Self {
+        Self {
+            is_video,
+            sink_index: 0,
+            done: false,
+            pending: None,
+            rate: 0,
+            block_align: 0,
+            layout: None,
+            visible: (0, 0),
+            thin: Thin::new(1, 0),
+        }
+    }
+
+    fn set_layout(&mut self, t: &IMFMediaType) -> Result<(), Fail> {
+        let info = VideoInfo::from_type(t).map_err(Fail::Fatal)?;
+        self.visible = reader::visible_size(t, &info);
+        self.layout = Some(info);
+        Ok(())
+    }
 }
 
 fn attempt(job: &CompressJob, enc: Encoder, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<u64, Fail> {
@@ -122,10 +157,8 @@ fn attempt(job: &CompressJob, enc: Encoder, progress: &dyn Fn(f32), cancel: &Ato
         reader.SetStreamSelection(VIDEO, true).map_err(Fail::src("select the video stream (does the clip have one?)"))?;
     }
     let vtype = reader::request_video_type(&reader, &MFVideoFormat_NV12).map_err(Fail::Fatal)?;
-    let vinfo = VideoInfo::from_type(&vtype).map_err(Fail::Fatal)?;
-    if !pure::is_encodable(vinfo.width, vinfo.height) {
-        return Err(Fail::Fatal(format!("video size {}x{} can't be H.264 encoded (needs even sides, at least 16)", vinfo.width, vinfo.height)));
-    }
+    let mut video = Track::new(true);
+    video.set_layout(&vtype)?;
 
     // Audio: first track to 48 kHz stereo PCM if possible, else whatever PCM the reader offers.
     let has_audio = unsafe { reader.GetNativeMediaType(AUDIO, 0) }.is_ok();
@@ -155,17 +188,37 @@ fn attempt(job: &CompressJob, enc: Encoder, progress: &dyn Fn(f32), cancel: &Ato
         reader::seek(&reader, start).map_err(Fail::Fatal)?;
     }
 
-    // Output.
-    let _ = std::fs::remove_file(&job.output);
-    let sink = Sink::create(job, enc, &vtype, &vinfo, atype.as_ref())?;
-
-    let mut tracks = vec![Track { is_video: true, sink_index: sink.video_index, done: false, pending: None, rate: 0, block_align: 0 }];
-    if let (Some(a), Some(idx)) = (atype.as_ref(), sink.audio_index) {
-        let (rate, ch, bits) = pcm_format(a);
-        tracks.push(Track { is_video: false, sink_index: idx, done: false, pending: None, rate, block_align: (ch * bits / 8).max(1) });
+    // The real picture size is only certain once the first frame is out.
+    fill(&reader, &mut video, &range)?;
+    let source = video.layout.filter(|_| video.pending.is_some());
+    let Some(source) = source else {
+        return Err(Fail::Fatal("compress: no video frames in the selected range".into()));
+    };
+    let vtype = unsafe { reader.GetCurrentMediaType(VIDEO) }.map_err(Fail::src("IMFSourceReader::GetCurrentMediaType(video)"))?;
+    let (width, height) = video.visible;
+    let fps = source.fps_num as f64 / source.fps_den as f64;
+    let shape = pure::shape_for(width, height, fps, pure::clamp_video_bps(job.video_bps));
+    if !pure::is_encodable(shape.width, shape.height) {
+        return Err(Fail::Fatal(format!("a {width}x{height} video is too small to be H.264 encoded")));
+    }
+    video.thin = Thin::new(shape.every, source.frame_duration());
+    if let Some((out_t, _, _)) = video.pending {
+        video.thin.keep(out_t);
     }
 
-    let pump = pump(&reader, &sink.writer, &mut tracks, &range, progress, cancel);
+    // Output.
+    let _ = std::fs::remove_file(&job.output);
+    let picture = picture_type(&vtype, &source, video.visible, shape)?;
+    let sink = Sink::create(job, enc, &picture, &source, shape, atype.as_ref())?;
+
+    video.sink_index = sink.video_index;
+    let mut tracks = vec![video];
+    if let (Some(a), Some(idx)) = (atype.as_ref(), sink.audio_index) {
+        let (rate, ch, bits) = pcm_format(a);
+        tracks.push(Track { sink_index: idx, rate, block_align: (ch * bits / 8).max(1), ..Track::new(false) });
+    }
+
+    let pump = pump(&reader, &sink.writer, &mut tracks, &range, shape, progress, cancel);
     // Always finalize once writing began (flushes the encoders, closes the file).
     let fin = unsafe { sink.writer.Finalize() };
     let frames = pump?;
@@ -176,6 +229,72 @@ fn attempt(job: &CompressJob, enc: Encoder, progress: &dyn Fn(f32), cancel: &Ato
     drop(sink);
     drop(reader);
     std::fs::metadata(&job.output).map(|m| m.len()).map_err(|e| Fail::Fatal(format!("compress: can't read the output size: {e}")))
+}
+
+/// The frames as we hand them to the encoder: NV12 without padding.
+fn picture_type(source: &IMFMediaType, info: &VideoInfo, visible: (u32, u32), shape: Shape) -> Result<IMFMediaType, Fail> {
+    let Shape { width, height, every } = shape;
+    unsafe {
+        let t = MFCreateMediaType().map_err(Fail::src("MFCreateMediaType"))?;
+        let set = |key, v| t.SetUINT32(key, v).map_err(Fail::src("describe the picture"));
+        let set2 = |key, a, b| t.SetUINT64(key, pack(a, b)).map_err(Fail::src("describe the picture"));
+        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(Fail::src("describe the picture"))?;
+        t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(Fail::src("describe the picture"))?;
+        set2(&MF_MT_FRAME_SIZE, width, height)?;
+        set2(&MF_MT_FRAME_RATE, info.fps_num, info.fps_den.saturating_mul(every))?;
+        set2(&MF_MT_PIXEL_ASPECT_RATIO, 1, 1)?;
+        set(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        set(&MF_MT_DEFAULT_STRIDE, width)?;
+        set(&MF_MT_SAMPLE_SIZE, pure::nv12_size(width, height) as u32)?;
+        set(&MF_MT_FIXED_SIZE_SAMPLES, 1)?;
+        set(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
+        // Keep the source's colour description if it has one.
+        for key in [&MF_MT_VIDEO_PRIMARIES, &MF_MT_TRANSFER_FUNCTION, &MF_MT_YUV_MATRIX, &MF_MT_VIDEO_NOMINAL_RANGE] {
+            if let Ok(v) = source.GetUINT32(key) {
+                set(key, v)?;
+            }
+        }
+        // Players guess the colours by size when a video doesn't say, and the
+        // size may be about to change.
+        if (width, height) != visible && t.GetUINT32(&MF_MT_YUV_MATRIX).is_err() {
+            let matrix = if visible.1 <= 576 { MFVideoTransferMatrix_BT601 } else { MFVideoTransferMatrix_BT709 };
+            set(&MF_MT_YUV_MATRIX, matrix.0 as u32)?;
+        }
+        Ok(t)
+    }
+}
+
+/// A copy of a decoded frame as `picture_type` describes it.
+fn picture(sample: &IMFSample, track: &Track, shape: Shape, at: i64) -> Result<IMFSample, Fail> {
+    let info = track.layout.as_ref().ok_or_else(|| Fail::Fatal("a frame came without a format".into()))?;
+    let size = pure::nv12_size(shape.width, shape.height);
+    unsafe {
+        let buffer = MFCreateMemoryBuffer(size as u32).map_err(Fail::src("MFCreateMemoryBuffer(video)"))?;
+        {
+            let mut p = std::ptr::null_mut::<u8>();
+            buffer.Lock(&mut p, None, None).map_err(Fail::src("IMFMediaBuffer::Lock(new video)"))?;
+            let _unlock = Unlock1D(&buffer);
+            if p.is_null() {
+                return Err(Fail::Fatal("IMFMediaBuffer::Lock returned a null pointer".into()));
+            }
+            // A buffer of `size` bytes, all of them written below. Zeroed first,
+            // because a slice mustn't point at uninitialised memory.
+            std::ptr::write_bytes(p, 0, size);
+            let out = std::slice::from_raw_parts_mut(p, size);
+            reader::with_nv12(sample, info, |src, layout| {
+                pure::nv12_fit(src, layout, track.visible, (shape.width, shape.height), out)
+            })
+            .map_err(Fail::Fatal)?;
+        }
+        buffer.SetCurrentLength(size as u32).map_err(Fail::src("IMFMediaBuffer::SetCurrentLength(video)"))?;
+        let new = MFCreateSample().map_err(Fail::src("MFCreateSample(video)"))?;
+        new.AddBuffer(&buffer).map_err(Fail::src("IMFSample::AddBuffer(video)"))?;
+        new.SetSampleTime(at).map_err(Fail::src("IMFSample::SetSampleTime"))?;
+        let lasts = track.thin.duration().or(sample.GetSampleDuration().ok().filter(|d| *d > 0));
+        new.SetSampleDuration(lasts.unwrap_or_else(|| info.frame_duration()))
+            .map_err(Fail::src("IMFSample::SetSampleDuration(video)"))?;
+        Ok(new)
+    }
 }
 
 fn pcm_format(t: &IMFMediaType) -> (u32, u32, u32) {
@@ -247,24 +366,31 @@ fn d3d_manager() -> Result<(ID3D11Device, IMFDXGIDeviceManager), String> {
 }
 
 impl Sink {
-    fn create(job: &CompressJob, enc: Encoder, vtype: &IMFMediaType, vinfo: &VideoInfo, atype: Option<&IMFMediaType>) -> Result<Self, Fail> {
+    fn create(
+        job: &CompressJob,
+        enc: Encoder,
+        vtype: &IMFMediaType,
+        vinfo: &VideoInfo,
+        shape: Shape,
+        atype: Option<&IMFMediaType>,
+    ) -> Result<Self, Fail> {
         let retry = |m: String| Fail::Retry(m);
         let d3d = if enc == Encoder::Hardware { Some(d3d_manager().map_err(retry)?) } else { None };
         let writer = Self::open_writer(job, enc, d3d.as_ref().map(|d| &d.1))?;
         let name = |e: windows::core::Error, what: &str| Fail::Retry(format!("{} encoder: {}", if enc == Encoder::Hardware { "hardware" } else { "software" }, hr(what, e)));
 
         unsafe {
-            // Video out: H.264 High, same size and rate as the source.
+            // Video out: H.264 High, same size and rate as the frames going in.
             let out = MFCreateMediaType().map_err(|e| name(e, "MFCreateMediaType"))?;
             out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| name(e, "set video major"))?;
             out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264).map_err(|e| name(e, "set H264 subtype"))?;
             out.SetUINT32(&MF_MT_AVG_BITRATE, pure::clamp_video_bps(job.video_bps)).map_err(|e| name(e, "set bitrate"))?;
-            out.SetUINT64(&MF_MT_FRAME_SIZE, pack(vinfo.width, vinfo.height)).map_err(|e| name(e, "set frame size"))?;
-            out.SetUINT64(&MF_MT_FRAME_RATE, pack(vinfo.fps_num, vinfo.fps_den)).map_err(|e| name(e, "set frame rate"))?;
+            out.SetUINT64(&MF_MT_FRAME_SIZE, pack(shape.width, shape.height)).map_err(|e| name(e, "set frame size"))?;
+            let (fps_num, fps_den) = (vinfo.fps_num, vinfo.fps_den.saturating_mul(shape.every));
+            out.SetUINT64(&MF_MT_FRAME_RATE, pack(fps_num, fps_den)).map_err(|e| name(e, "set frame rate"))?;
             out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1)).map_err(|e| name(e, "set pixel aspect"))?;
             out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).map_err(|e| name(e, "set interlace"))?;
             out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32).map_err(|e| name(e, "set profile"))?;
-            // Keep the source's colour description if it has one.
             for key in [&MF_MT_VIDEO_PRIMARIES, &MF_MT_TRANSFER_FUNCTION, &MF_MT_YUV_MATRIX, &MF_MT_VIDEO_NOMINAL_RANGE] {
                 if let Ok(v) = vtype.GetUINT32(key) {
                     let _ = out.SetUINT32(key, v);
@@ -273,7 +399,7 @@ impl Sink {
             let video_index = writer.AddStream(&out).map_err(|e| name(e, "IMFSinkWriter::AddStream(video)"))?;
 
             // Encoder knobs ride along as attributes on the input type call.
-            let params = Self::codec_params(job, enc, vinfo);
+            let params = Self::codec_params(job, enc, fps_num, fps_den);
             let with_params = match &params {
                 Some(p) => writer.SetInputMediaType(video_index, vtype, p),
                 None => writer.SetInputMediaType(video_index, vtype, None::<&IMFAttributes>),
@@ -352,7 +478,7 @@ impl Sink {
     }
 
     /// CODECAPI settings as attributes (rate control, bitrate, GOP).
-    fn codec_params(job: &CompressJob, enc: Encoder, vinfo: &VideoInfo) -> Option<IMFAttributes> {
+    fn codec_params(job: &CompressJob, enc: Encoder, fps_num: u32, fps_den: u32) -> Option<IMFAttributes> {
         unsafe {
             let mut a = None;
             MFCreateAttributes(&mut a, 6).ok()?;
@@ -361,7 +487,7 @@ impl Sink {
             // CBR keeps the file size predictable, which is the point of compressing.
             a.SetUINT32(&CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR.0 as u32).ok()?;
             a.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, bps).ok()?;
-            a.SetUINT32(&CODECAPI_AVEncMPVGOPSize, pure::gop_frames(vinfo.fps_num, vinfo.fps_den)).ok()?;
+            a.SetUINT32(&CODECAPI_AVEncMPVGOPSize, pure::gop_frames(fps_num, fps_den)).ok()?;
             if enc == Encoder::Software {
                 a.SetUINT32(&CODECAPI_AVEncCommonQualityVsSpeed, 80).ok()?;
             }
@@ -377,11 +503,13 @@ fn pump(
     writer: &IMFSinkWriter,
     tracks: &mut [Track],
     range: &Range,
+    shape: Shape,
     progress: &dyn Fn(f32),
     cancel: &AtomicBool,
 ) -> Result<u64, Fail> {
     let mut frames = 0u64;
     let mut last_reported = -1.0f32;
+    let mut queue = Queue::new(pure::nv12_size(shape.width, shape.height));
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(Fail::Cancelled);
@@ -399,7 +527,11 @@ fn pump(
         else {
             return Ok(frames);
         };
-        let (_, src_t, sample) = tracks[i].pending.take().unwrap_or_else(|| unreachable!());
+        let (out_t, src_t, mut sample) = tracks[i].pending.take().unwrap_or_else(|| unreachable!());
+        if tracks[i].is_video {
+            sample = picture(&sample, &tracks[i], shape, out_t)?;
+            queue.wait(writer, tracks[i].sink_index, cancel);
+        }
         write_sample(writer, tracks[i].sink_index, &sample, cancel)?;
         if tracks[i].is_video {
             frames += 1;
@@ -424,7 +556,8 @@ fn fill(reader: &IMFSourceReader, t: &mut Track, range: &Range) -> Result<(), Fa
             return Err(Fail::Fatal("IMFSourceReader::ReadSample reported a stream error".into()));
         }
         if t.is_video && flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
-            return Err(Fail::Fatal("the video changes format mid-clip, which can't be re-encoded in one pass".into()));
+            let new = unsafe { reader.GetCurrentMediaType(VIDEO) }.map_err(Fail::src("GetCurrentMediaType after type change"))?;
+            t.set_layout(&new)?;
         }
         let Some(s) = sample else {
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
@@ -439,8 +572,9 @@ fn fill(reader: &IMFSourceReader, t: &mut Track, range: &Range) -> Result<(), Fa
                 Window::Before => {}
                 Window::After => t.done = true,
                 Window::Keep(out_t) => {
-                    unsafe { s.SetSampleTime(out_t) }.map_err(Fail::src("IMFSample::SetSampleTime"))?;
-                    t.pending = Some((out_t, st, s));
+                    if t.thin.keep(out_t) {
+                        t.pending = Some((out_t, st, s));
+                    }
                 }
             }
         } else {
@@ -465,17 +599,11 @@ fn fill(reader: &IMFSourceReader, t: &mut Track, range: &Range) -> Result<(), Fa
 
 /// A new sample holding frames [skip, skip+keep) of a PCM sample.
 fn slice_pcm(s: &IMFSample, skip: u64, keep: u64, t: &Track) -> Result<IMFSample, Fail> {
-    struct Unlock<'a>(&'a IMFMediaBuffer);
-    impl Drop for Unlock<'_> {
-        fn drop(&mut self) {
-            let _ = unsafe { self.0.Unlock() };
-        }
-    }
     unsafe {
         let buf = s.ConvertToContiguousBuffer().map_err(Fail::src("IMFSample::ConvertToContiguousBuffer(audio)"))?;
         let (mut p, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
         buf.Lock(&mut p, None, Some(&mut len)).map_err(Fail::src("IMFMediaBuffer::Lock(audio)"))?;
-        let _g = Unlock(&buf);
+        let _g = Unlock1D(&buf);
         let ba = t.block_align as usize;
         let from = (skip as usize * ba).min(len as usize);
         let to = ((skip + keep) as usize * ba).min(len as usize);
@@ -485,7 +613,7 @@ fn slice_pcm(s: &IMFSample, skip: u64, keep: u64, t: &Track) -> Result<IMFSample
         let out = MFCreateMemoryBuffer((to - from) as u32).map_err(Fail::src("MFCreateMemoryBuffer"))?;
         let (mut q, mut max) = (std::ptr::null_mut::<u8>(), 0u32);
         out.Lock(&mut q, Some(&mut max), None).map_err(Fail::src("IMFMediaBuffer::Lock(new audio)"))?;
-        let _g2 = Unlock(&out);
+        let _g2 = Unlock1D(&out);
         if q.is_null() || (max as usize) < to - from {
             return Err(Fail::Fatal("audio buffer allocation was too small".into()));
         }
@@ -497,6 +625,44 @@ fn slice_pcm(s: &IMFSample, skip: u64, keep: u64, t: &Track) -> Result<IMFSample
         let frames = (to - from) / ba;
         ns.SetSampleDuration(frames as i64 * HNS_PER_SEC / t.rate.max(1) as i64).map_err(Fail::src("IMFSample::SetSampleDuration"))?;
         Ok(ns)
+    }
+}
+
+/// Keeps the decoder from running far ahead of a slower encoder: the frames
+/// waiting in between are full pictures and would fill the memory.
+struct Queue {
+    most: u64,
+    /// Off once the counts turn out to be of no use.
+    on: bool,
+}
+
+impl Queue {
+    fn new(frame: usize) -> Self {
+        // 256 MB, but always more frames than an encoder may hold on to.
+        Self { most: (256_000_000 / frame.max(1) as u64).clamp(48, 600), on: true }
+    }
+
+    fn wait(&mut self, writer: &IMFSinkWriter, index: u32, cancel: &AtomicBool) {
+        let mut seen = 0;
+        let mut moved = Instant::now();
+        while self.on && !cancel.load(Ordering::Relaxed) {
+            let mut stats = MF_SINK_WRITER_STATISTICS { cb: size_of::<MF_SINK_WRITER_STATISTICS>() as u32, ..Default::default() };
+            if unsafe { writer.GetStatistics(index, &mut stats) }.is_err() {
+                self.on = false;
+                return;
+            }
+            let done = stats.qwNumSamplesEncoded;
+            if stats.qwNumSamplesReceived.saturating_sub(done) < self.most {
+                return;
+            }
+            if done != seen {
+                (seen, moved) = (done, Instant::now());
+            } else if moved.elapsed() > Duration::from_secs(5) {
+                self.on = false;
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }
 

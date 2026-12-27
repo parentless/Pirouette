@@ -104,10 +104,54 @@ impl Drop for Unlock2D<'_> {
     }
 }
 
-struct Unlock1D<'a>(&'a IMFMediaBuffer);
+pub struct Unlock1D<'a>(pub &'a IMFMediaBuffer);
 impl Drop for Unlock1D<'_> {
     fn drop(&mut self) {
         let _ = unsafe { self.0.Unlock() };
+    }
+}
+
+/// The part of a decoded frame that is picture. H.264 works in blocks of 16,
+/// so 1080p decodes to 1088 rows; the aperture says how much of that to show.
+pub fn visible_size(t: &IMFMediaType, info: &VideoInfo) -> (u32, u32) {
+    let mut area = [0u8; size_of::<MFVideoArea>()];
+    if unsafe { t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None) }.is_ok() {
+        // Offsets (always 0 here in practice), then the size as two i32.
+        let at = |i: usize| i32::from_le_bytes([area[i], area[i + 1], area[i + 2], area[i + 3]]);
+        let (w, h) = (at(8), at(12));
+        if w > 0 && h > 0 && w as u32 <= info.width && h as u32 <= info.height {
+            return (w as u32, h as u32);
+        }
+    }
+    (info.width, info.height)
+}
+
+/// Run `f` on the bytes of a decoded NV12 sample.
+pub fn with_nv12<T>(
+    sample: &IMFSample,
+    info: &VideoInfo,
+    f: impl FnOnce(&[u8], Nv12Layout) -> Result<T, String>,
+) -> Result<T, String> {
+    unsafe {
+        let buffer = sample.ConvertToContiguousBuffer().map_err(ctx("IMFSample::ConvertToContiguousBuffer"))?;
+        let mut p: *mut u8 = std::ptr::null_mut();
+        let mut len = 0u32;
+        // Plain Lock gives the documented layout: chroma right after the
+        // luma's full (padded) height, whatever kind of buffer it is.
+        buffer.Lock(&mut p, None, Some(&mut len)).map_err(ctx("IMFMediaBuffer::Lock"))?;
+        let _unlock = Unlock1D(&buffer);
+        if p.is_null() {
+            return Err("IMFMediaBuffer::Lock returned a null pointer".into());
+        }
+        // The buffer itself is the best witness for its row length; the type
+        // may describe the decoder's own layout instead.
+        let (rows, len) = (info.height as usize, len as usize);
+        let pitch = if len * 2 % (rows * 3) == 0 && len * 2 / (rows * 3) >= info.width as usize {
+            len * 2 / (rows * 3)
+        } else {
+            info.stride.filter(|s| *s > 0).map_or(info.width as usize, |s| s as usize)
+        };
+        f(std::slice::from_raw_parts(p, len), Nv12Layout { pitch, rows })
     }
 }
 
@@ -124,18 +168,7 @@ impl Pixels {
         if unsafe { t.GetGUID(&MF_MT_SUBTYPE) }.ok() != Some(MFVideoFormat_NV12) {
             return Self::Rgb32;
         }
-        // H.264 works in blocks of 16, so 1080p decodes to 1088 rows. The
-        // aperture says how much of that is picture.
-        let mut area = [0u8; size_of::<MFVideoArea>()];
-        let (mut width, mut height) = (info.width, info.height);
-        if unsafe { t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None) }.is_ok() {
-            // Offsets (always 0 here in practice), then the size as two i32.
-            let at = |i: usize| i32::from_le_bytes([area[i], area[i + 1], area[i + 2], area[i + 3]]);
-            let (w, h) = (at(8), at(12));
-            if w > 0 && h > 0 && w as u32 <= width && h as u32 <= height {
-                (width, height) = (w as u32, h as u32);
-            }
-        }
+        let (width, height) = visible_size(t, info);
         let value = |key| unsafe { t.GetUINT32(key) }.unwrap_or(0) as i32;
         let bt601 = match value(&MF_MT_YUV_MATRIX) {
             v if v == MFVideoTransferMatrix_BT601.0 => true,
@@ -164,30 +197,8 @@ fn nv12_sample_to_rgba(
     max_width: u32,
 ) -> Result<Rgba, String> {
     let (dw, dh) = pure::target_size(w, h, max_width);
-    unsafe {
-        let buffer = sample.ConvertToContiguousBuffer().map_err(ctx("IMFSample::ConvertToContiguousBuffer"))?;
-        let mut p: *mut u8 = std::ptr::null_mut();
-        let mut len = 0u32;
-        // Plain Lock gives the documented layout: chroma right after the
-        // luma's full (padded) height, whatever kind of buffer it is.
-        buffer.Lock(&mut p, None, Some(&mut len)).map_err(ctx("IMFMediaBuffer::Lock"))?;
-        let _unlock = Unlock1D(&buffer);
-        if p.is_null() {
-            return Err("IMFMediaBuffer::Lock returned a null pointer".into());
-        }
-        // The buffer itself is the best witness for its row length; the type
-        // may describe the decoder's own layout instead.
-        let (rows, len) = (info.height as usize, len as usize);
-        let pitch = if len * 2 % (rows * 3) == 0 && len * 2 / (rows * 3) >= info.width as usize {
-            len * 2 / (rows * 3)
-        } else {
-            info.stride.filter(|s| *s > 0).map_or(info.width as usize, |s| s as usize)
-        };
-        let layout = Nv12Layout { pitch, rows };
-        let src = std::slice::from_raw_parts(p, len);
-        let pixels = pure::nv12_to_rgba_scaled(src, layout, (w, h), (dw, dh), yuv)?;
-        Ok(Rgba { width: dw, height: dh, pixels })
-    }
+    let pixels = with_nv12(sample, info, |src, layout| pure::nv12_to_rgba_scaled(src, layout, (w, h), (dw, dh), yuv))?;
+    Ok(Rgba { width: dw, height: dh, pixels })
 }
 
 fn rgb32_sample_to_rgba(sample: &IMFSample, info: &VideoInfo, max_width: u32) -> Result<Rgba, String> {
