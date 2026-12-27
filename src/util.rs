@@ -78,7 +78,7 @@ pub fn icon_from_rgba(size: u32, rgba: &[u8]) -> HICON {
     }
 }
 
-/// The app icon (full-colour tile), rendered at exactly the requested size.
+/// The app icon rendered at exactly the requested size.
 pub fn app_icon(size: i32) -> HICON {
     let size = size.max(16) as u32;
     icon_from_rgba(size, &crate::icon::tile(size))

@@ -1,73 +1,139 @@
 <p align="center">
-  <img src="assets/pirouette-icon.svg" alt="Pirouette icon" width="96" height="96">
+  <img src="assets/pirouette-icon.svg" alt="" width="112" height="112">
 </p>
 
 <h1 align="center">Pirouette</h1>
 
 <p align="center">
-  An always-on replay buffer for Windows, with a clip library, a lossless trim editor and one-click Discord compression. One exe.
+  <b>Press a key, keep the last minute.</b><br>
+  An always-on replay recorder for Windows, with a clip library, instant trimming and Discord-sized exports.
 </p>
 
----
+<p align="center">
+  <a href="../../releases/latest"><img src="https://img.shields.io/github/v/release/parentless/Pirouette?style=flat-square&label=download&labelColor=170c0f&color=b23340" alt="Download the latest release"></a>
+  <a href="../../actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/parentless/Pirouette/build.yml?branch=main&style=flat-square&labelColor=170c0f" alt="Build status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b23340?style=flat-square&labelColor=170c0f" alt="MIT license"></a>
+</p>
 
-Pirouette keeps the last minute (up to 20) of your screen in RAM, already encoded by your GPU's hardware video encoder. Press **Alt+F10** and it's saved as an MP4 in milliseconds, with no re-encode. Double-click the tray icon to browse, trim and shrink your clips.
+<p align="center">
+  <img src="docs/library.webp" alt="The Pirouette window: a sidebar of games, the latest clip large at the top and recent clips below" width="860">
+</p>
+
+Pirouette sits in the tray and keeps the last minute of your screen in memory, already encoded by your graphics card. Press **Alt+F10** and that minute is an MP4 on your disk, with no re-encoding. Open the window when you want to browse, trim or share.
+
+## Get it
+
+1. Download **`Pirouette.exe`** from the [latest release](../../releases/latest). It's one file of about 11 MB, with no installer.
+2. Run it. Windows may say "Windows protected your PC", because the exe isn't code-signed. Click **More info**, then **Run anyway**.
+3. Look for the icon in the tray. Windows hides new ones behind the **^** arrow; drag it onto the taskbar to keep it in sight.
+
+You need Windows 10 or 11 and a graphics card with a hardware H.264 encoder (NVIDIA, AMD or Intel).
+
+| Press | To |
+| --- | --- |
+| **Alt+F10** | Save the last minute |
+| **Ctrl+Alt+F9** | Start or stop a full recording |
+| **Double-click the tray icon** | Open the window |
+
+The shortcuts and the replay length (15 seconds to 20 minutes) can be changed in the settings.
 
 > [!NOTE]
-> Early software. It builds in CI, but the Windows-specific parts (capture, audio, thumbnails, compression) have not been verified on real hardware yet. Expect rough edges, and please file bugs.
+> Pirouette is young and has only run on a few PCs. Its effect on game performance hasn't been measured yet either. If something breaks, please [open an issue](../../issues) and attach `%APPDATA%\pirouette\pirouette.log`.
 
-## Download
+## Trim without losing quality
 
-Get **`Pirouette.exe`** from the [latest release](../../releases/latest) and run it. There's no installer. It sits in the tray (Windows hides new icons behind the **^** arrow; drag it onto the taskbar to keep it visible).
+<p align="center">
+  <img src="docs/editor.webp" alt="The trim editor: a preview, a timeline with a selected part and the size of the result" width="860">
+</p>
 
-The exe isn't code-signed, so Windows may say "Windows protected your PC". Click **More info**, then **Run anyway**.
+Drag the two handles, or press <kbd>I</kbd> and <kbd>O</kbd> while it plays. The size of the result updates as you go. **Save** replaces the clip and **Save as copy** keeps both.
 
-## One exe, two modes
+Nothing is re-encoded, so a trim is quick and looks exactly like the original. In return, the start snaps back to the nearest keyframe before it, about one a second. The preview has no sound yet; the saved clip does.
 
-`Pirouette.exe` is the recorder: a small tray app that does the capturing. **Open Pirouette** (tray menu, or double-click the icon) starts the same exe again as `Pirouette.exe --ui`, which shows the window. Closing the window ends that second process, so the window uses no memory while you play. The recorder keeps running.
+## Right-click, done
 
-The window never opens by itself: Pirouette starts silently in the tray, also when it starts with Windows. Turn on **Open this window on start** (Settings tab, or the recorder's settings) if you want it to open every time.
+<p align="center">
+  <img src="docs/menu.webp" alt="Right-click menu on a clip: Play, Edit, Show in folder, Compress for Discord, Copy file, Delete" width="678">
+</p>
 
-## Features
+**Compress for Discord** gets a clip under 50 MB. If it already fits, it's copied as it is. If not, it's re-encoded at the best quality that fits. That does cost some quality, and more so for long clips. Trimming first helps, and the editor can do both in one go.
 
-**Recorder**
-- Replay buffer (**Alt+F10**) and full recordings (**Ctrl+Alt+F9**), both to MP4.
-- Hardware H.264 through Media Foundation (NVIDIA, AMD, Intel). No overlay, no game hooks; capture uses Windows Desktop Duplication.
-- Clips are named after the app on screen (`cs2 2026-12-16 21-14-03.mp4`).
-- Choose monitor, resolution, frame rate (up to 360), bitrate, replay length (15 s to 20 min) and whether the cursor is drawn.
-- Audio: system loopback (default or a chosen output), microphone with gain, optional separate tracks, and per-app tracks on Windows 11 (`Discord: discord.exe`).
-- Audio problems (like a device another app has locked) show in the tray tooltip instead of silently recording silence.
-- Game-impact options: **GPU priority** (low / normal / high) and **Low-impact mode**. They exist to keep capture from competing with your game. They have not been benchmarked yet, so measure with PresentMon if input latency matters to you.
+**Copy file** puts the clip on the clipboard, ready to paste into a chat. **Delete** moves it to the Recycle Bin.
 
-**Window**
-- Clip library with thumbnails and length badges, a sidebar that filters by game, and search (Ctrl+F). Your latest clip sits large at the top.
-- Right-click a clip: Play, Edit, Show in folder, **Compress for Discord**, Copy file, Delete (to the Recycle Bin).
-- Trim editor: preview, timeline with draggable start/end handles, live size estimate. Save over the original or **Save as copy**. The start snaps back to the previous keyframe (one a second in a moving picture), which is what makes trimming lossless and instant.
-- **Compress for Discord (50 MB):** copies the file as-is if it already fits; otherwise re-encodes at the best quality that fits and verifies the size. Shrinking a video to a size budget is not lossless, and the app says so.
-- Performance settings, and a button to open the full native settings (hotkeys, audio routing, folders).
-- **Updates:** Settings → Check for updates. It downloads the newest release, swaps the exe and restarts. It only looks when you press the button.
+<details>
+<summary><b>Keyboard shortcuts in the window</b></summary>
 
-Settings and logs live in `%APPDATA%\pirouette\`. Settings from the older `bufferless` folder are copied on first run.
+| Library | | Editor | |
+| --- | --- | --- | --- |
+| Arrow keys | Pick a clip | <kbd>Space</kbd> | Play or pause |
+| <kbd>Enter</kbd> | Play | <kbd>I</kbd> / <kbd>O</kbd> | Set start / end |
+| <kbd>E</kbd> | Edit | <kbd>←</kbd> / <kbd>→</kbd> | Small step |
+| <kbd>Ctrl</kbd>+<kbd>D</kbd> | Compress for Discord | <kbd>Shift</kbd>+<kbd>←</kbd> / <kbd>→</kbd> | Bigger step |
+| <kbd>Ctrl</kbd>+<kbd>C</kbd> | Copy file | <kbd>Esc</kbd> | Back to the library |
+| <kbd>Ctrl</kbd>+<kbd>F</kbd> | Search | | |
+| <kbd>Delete</kbd> | Move to the Recycle Bin | | |
 
-## Build from source
+</details>
 
-Windows 10/11 and Rust (MSVC toolchain):
+## Made to stay out of the way
+
+<p align="center">
+  <img src="docs/settings.webp" alt="Settings: GPU priority, low-impact mode, open on start, replay length and updates" width="860">
+</p>
+
+- **The window is optional.** It's the same exe, started a second time as its own process. Close it and it's gone from memory, while the recorder carries on. It never opens by itself unless you turn on **Open this window on start**.
+- **No hooks, no overlay.** The screen is captured with Windows Desktop Duplication and encoded on the graphics card. Nothing is injected into your game.
+- **You decide who goes first.** **GPU priority** and **Low-impact mode** set how much the recorder gives way to your game.
+- **Updates only when you ask.** **Check for updates** downloads the newest release, swaps the exe and restarts. Pirouette doesn't go online otherwise.
+
+## Recording options
+
+- **Video:** monitor, resolution, 10 to 360 fps, bitrate, and whether the cursor is drawn.
+- **Audio:** system sound from the default or a chosen output, plus a microphone with its own volume. Each can get a separate track. On Windows 11, single apps can too (`Discord: discord.exe`).
+- **Clip names:** after the app on screen, like `cs2 2026-12-26 21-14-03.mp4`. That's how the window sorts them by game.
+- **Audio trouble:** if another app has locked a device, the tray icon's tooltip says so.
+
+You'll find these under **Open full settings**, or in the tray menu. Settings and the log live in `%APPDATA%\pirouette\`.
+
+## Build it yourself
+
+You need Windows and [Rust](https://rustup.rs) with the MSVC toolchain:
 
 ```powershell
 cargo test --workspace
-cargo build --release      # target\release\pirouette.exe (released as Pirouette.exe)
+cargo build --release      # target\release\pirouette.exe
 ```
-
-The window is built with [GPUI](https://crates.io/crates/gpui). On macOS you can develop it with demo data: `PIROUETTE_DEMO=1 cargo run -p pirouette-ui --example dev`. To type-check just the recorder from a non-Windows machine: `cargo check --no-default-features --target x86_64-pc-windows-msvc`.
 
 | Crate | What it does |
 | --- | --- |
-| `pirouette` (`src/`) | Tray recorder: capture, encoding, audio, ring buffer, MP4 writer, settings dialog |
-| `pirouette-core` | Pure Rust: MP4 probing and lossless trim, clip index, Discord bitrate planning, config |
-| `pirouette-media` | Media Foundation: thumbnails, frame preview, compression |
-| `pirouette-ui` | The GPUI window |
+| `pirouette` (`src/`) | The recorder: capture, encoding, audio, replay buffer, MP4 writer, tray and settings dialog |
+| `pirouette-core` | Plain Rust: MP4 reading and lossless trim, clip list, Discord bitrate planning, config |
+| `pirouette-media` | Media Foundation: thumbnails, preview, compression |
+| `pirouette-ui` | The window, built with [GPUI](https://crates.io/crates/gpui) |
 
-## Credits and license
+<details>
+<summary><b>Working on it from a Mac</b></summary>
 
-Pirouette is built on [Bufferless](https://github.com/veyzyn/bufferless) by veyzyn (MIT): the capture, encoding, audio and MP4 writer come from there. [MIT](LICENSE).
+The window runs with made-up clips:
 
-The window uses the [Inter](https://github.com/rsms/inter) typeface under the SIL Open Font License ([OFL.txt](crates/pirouette-ui/assets/fonts/OFL.txt)).
+```sh
+PIROUETTE_DEMO=1 PIROUETTE_DEMO_ART=1 cargo run -p pirouette-ui --example dev
+```
+
+Type-check the recorder for Windows:
+
+```sh
+cargo check --no-default-features --target x86_64-pc-windows-msvc
+```
+
+</details>
+
+Every push to `main` is tested, built and released by [GitHub Actions](.github/workflows/build.yml).
+
+## Credits
+
+Pirouette grew out of [Bufferless](https://github.com/veyzyn/bufferless) by veyzyn (MIT), where the capture, encoding, audio and MP4 writing come from. The window uses the [Inter](https://github.com/rsms/inter) typeface ([SIL Open Font License](crates/pirouette-ui/assets/fonts/OFL.txt)).
+
+The clips in the screenshots are scenes drawn for this page, not footage of the games they're named after.
+
+[MIT](LICENSE)

@@ -1,89 +1,86 @@
-//! The Pirouette mark ("Frame Trail": three offset frames with a play triangle on
-//! the front one), rasterized in software. Shared by build.rs, which bakes the
-//! exe icon, and the app, which draws the tray icon at runtime. Geometry is in
-//! a 64x64 space and follows assets/pirouette-icon.svg.
+//! The Pirouette icon: the window's pixel logo (three frames, the front one
+//! with a play triangle) on a dark tile with a red glow. Drawn cell by cell in
+//! software, and shared by build.rs, which bakes the exe icon, and the app,
+//! which draws the tray icon at runtime.
 //!
-//! Two flavours:
-//! * [`tile`]: the full-colour app icon (glows, gloss, rim) for the exe and
-//!   large surfaces.
-//! * [`tray`] / [`tray_recording`]: a plain gray tile with slightly bolder
-//!   frames, which stays legible at 16-32 px.
+//! Cells are always whole pixels. Rather than stretching one drawing, each size
+//! gets a tile of as many cells as fit, with the mark that fills it best: the
+//! full logo, cell for cell as in the window (`logo_grid` in pirouette-ui), or
+//! one of two simpler ones for the tray.
 
 // Self-contained (no crate imports): build.rs includes this file too.
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 
-/// Premultiplied RGBA.
-type Color = [f32; 4];
-type Rgb = [f32; 3];
+type Cell = Option<u32>;
 
-const fn hex(v: u32) -> Rgb {
-    [((v >> 16) & 0xff) as f32 / 255.0, ((v >> 8) & 0xff) as f32 / 255.0, (v & 0xff) as f32 / 255.0]
+const FRONT: u32 = 0xfff6f3;
+const PLAY: u32 = 0x2a0c11;
+const MID: u32 = 0xf14d58;
+const MID_LIGHT: u32 = 0xf7b9b8;
+const BACK: u32 = 0xb23340;
+const RIM: u32 = 0x50282f;
+/// The tile, from the glow in its corner outwards.
+const GLOW: u32 = 0x5a1b26;
+const GLOW_FAR: u32 = 0x35121b;
+const TILE: u32 = 0x170c0f;
+const RECORDING: u32 = 0xff3242;
+
+/// x, y, width, height in cells.
+type Rect = [usize; 4];
+
+struct Mark {
+    size: (usize, usize),
+    /// Back, middle, front. A gap of one cell is kept around the nearer ones.
+    frames: [Rect; 3],
+    triangle: &'static [Rect],
 }
 
-const TILE_RADIUS: f32 = 15.0;
-const TILE_TOP_LEFT: Rgb = hex(0x40434b);
-const TILE_BOTTOM_RIGHT: Rgb = hex(0x121316);
-const GLOW_GREEN: Rgb = hex(0x2fbf71);
-const GLOW_VIOLET: Rgb = hex(0x7a86ff);
-const WHITE: Rgb = [1.0; 3];
-const BLACK: Rgb = [0.0; 3];
-const RED: Rgb = hex(0xe83b3b);
-
-/// The three frames in the group's local space: (x, y, width, height).
-const FRAME_BACK: [f32; 4] = [24.0, 6.0, 34.0, 26.0];
-const FRAME_MID: [f32; 4] = [15.0, 16.0, 34.0, 26.0];
-const FRAME_FRONT: [f32; 4] = [6.0, 26.0, 34.0, 28.0];
-const FRAME_RADIUS: f32 = 6.0;
-/// The play triangle on the front frame, local space.
-const TRIANGLE: [[f32; 2]; 3] = [[18.0, 34.0], [18.0, 46.0], [29.0, 40.0]];
-/// Local-space point that maps to the middle of the tile.
-const GROUP_CENTER: [f32; 2] = [32.0, 30.0];
-
-/// How the frames are drawn.
-struct FrameStyle {
-    /// Local units to tile units.
-    scale: f32,
-    back: Rgb,
-    mid: Rgb,
-    front_top: Rgb,
-    front_bottom: Rgb,
-    triangle: Rgb,
-    /// Grows the triangle around its middle (bolder at small sizes).
-    triangle_scale: f32,
-    shadow_opacity: f32,
-}
-
-const FRAMES_COLOR: FrameStyle = FrameStyle {
-    scale: 0.7,
-    back: hex(0x5d616a),
-    mid: hex(0x9a9ea7),
-    front_top: hex(0xf4f5f7),
-    front_bottom: hex(0xa3a7af),
-    triangle: hex(0x1e2024),
-    triangle_scale: 1.0,
-    shadow_opacity: 0.45,
+const LOGO: Mark = Mark {
+    size: (20, 18),
+    frames: [[8, 0, 12, 9], [4, 4, 12, 9], [0, 8, 12, 10]],
+    triangle: &[[4, 10, 1, 6], [5, 11, 2, 4], [7, 12, 1, 2]],
+};
+const MEDIUM: Mark = Mark {
+    size: (14, 14),
+    frames: [[4, 0, 10, 8], [2, 3, 10, 8], [0, 6, 10, 8]],
+    triangle: &[[4, 7, 1, 6], [5, 8, 1, 4], [6, 9, 1, 2]],
+};
+const SMALL: Mark = Mark {
+    size: (12, 12),
+    frames: [[4, 0, 8, 6], [2, 3, 8, 6], [0, 6, 8, 6]],
+    triangle: &[[3, 7, 1, 4], [4, 8, 1, 2]],
 };
 
-const FRAMES_TRAY: FrameStyle = FrameStyle {
-    scale: 0.8,
-    back: hex(0x8d919b),
-    mid: hex(0xc2c5cc),
-    front_top: hex(0xffffff),
-    front_bottom: hex(0xe3e5e9),
-    triangle: hex(0x16171a),
-    triangle_scale: 1.2,
-    shadow_opacity: 0.35,
-};
-
-/// Samples per pixel along each axis: small icons get more, since they're
-/// drawn once and every pixel matters.
-fn supersample(size: u32) -> u32 {
-    if size <= 64 { 8 } else { 4 }
+/// How far the tile's corners are cut, row by row.
+fn corner(n: usize) -> &'static [usize] {
+    match n {
+        0..20 => &[2, 1],
+        20..24 => &[3, 1, 1],
+        24..28 => &[4, 2, 1, 1],
+        _ => &[5, 3, 2, 1, 1],
+    }
 }
 
-/// `f32::round` needs std; values here are never negative.
-fn round(x: f32) -> f32 {
-    (x + 0.5) as i64 as f32
+/// Cells per side, and pixels per cell, of an icon `size` pixels wide.
+fn grid(size: usize) -> (usize, usize) {
+    let scale = match size {
+        0..32 => 1,
+        32..48 => 2,
+        _ => (size + 14) / 28,
+    };
+    ((size / scale).min(32), scale)
+}
+
+/// Threshold of the 8x8 Bayer dither at a cell, strictly inside 0..1.
+fn bay(x: usize, y: usize) -> f32 {
+    let (mut v, mut bit) = (0, 4);
+    // The finest pattern counts most: interleave x^y and y, lowest bit first.
+    for i in 0..3 {
+        let (x, y) = (x >> i & 1, y >> i & 1);
+        v += ((x ^ y) * 2 + y) * bit * bit;
+        bit /= 2;
+    }
+    (v as f32 + 0.5) / 64.0
 }
 
 /// `f32::sqrt` needs std: bit-trick estimate plus Newton steps.
@@ -98,200 +95,130 @@ fn sqrt(x: f32) -> f32 {
     g
 }
 
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
-}
-
-fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
-    [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)]
-}
-
-/// Source-over of a straight-alpha colour onto a premultiplied one.
-fn over(dst: Color, rgb: Rgb, alpha: f32) -> Color {
-    let k = 1.0 - alpha;
-    [rgb[0] * alpha + dst[0] * k, rgb[1] * alpha + dst[1] * k, rgb[2] * alpha + dst[2] * k, alpha + dst[3] * k]
-}
-
-/// Signed distance to a rounded rectangle (negative inside).
-fn rrect(u: f32, v: f32, [x, y, w, h]: [f32; 4], r: f32) -> f32 {
-    let (hx, hy) = (w / 2.0, h / 2.0);
-    let qx = (u - (x + hx)).abs() - (hx - r);
-    let qy = (v - (y + hy)).abs() - (hy - r);
-    let (ox, oy) = (qx.max(0.0), qy.max(0.0));
-    sqrt(ox * ox + oy * oy) + qx.max(qy).min(0.0) - r
-}
-
-fn in_triangle(p: [f32; 2], t: &[[f32; 2]; 3]) -> bool {
-    let side = |a: [f32; 2], b: [f32; 2]| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
-    let (d1, d2, d3) = (side(t[0], t[1]), side(t[1], t[2]), side(t[2], t[0]));
-    !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
-}
-
-/// Smooth 0..1 step, a good stand-in for the gaussian edge of a blur.
-fn smoothstep(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-/// The three frames with their drop shadow and the play triangle, drawn onto
-/// `c` at tile-space point (u, v).
-fn frames(mut c: Color, u: f32, v: f32, s: &FrameStyle) -> Color {
-    // Into the group's local space.
-    let lx = (u - 32.0) / s.scale + GROUP_CENTER[0];
-    let ly = (v - 32.0) / s.scale + GROUP_CENTER[1];
-    let dist = |x: f32, y: f32| {
-        rrect(x, y, FRAME_BACK, FRAME_RADIUS)
-            .min(rrect(x, y, FRAME_MID, FRAME_RADIUS))
-            .min(rrect(x, y, FRAME_FRONT, FRAME_RADIUS))
+/// The tile with the mark on it, `n` x `n` cells.
+fn cells(n: usize) -> Vec<Cell> {
+    let mut g = vec![None; n * n];
+    let cut = |y: usize| corner(n).get(y.min(n - 1 - y)).copied().unwrap_or(0);
+    let inside = |x: usize, y: usize| x < n && y < n && x >= cut(y) && x < n - cut(y);
+    let tile = |x: usize, y: usize| {
+        // Wrapping makes "left of 0" land outside too.
+        let rim = [(1, 0), (usize::MAX, 0), (0, 1), (0, usize::MAX)]
+            .iter()
+            .any(|&(dx, dy)| !inside(x.wrapping_add(dx), y.wrapping_add(dy)));
+        if rim {
+            return RIM;
+        }
+        // Brightest just outside the bottom left corner. Dots only where one
+        // tone turns into the next.
+        let (u, v) = (x as f32 / (n - 1) as f32 - 0.05, y as f32 / (n - 1) as f32 - 1.05);
+        let glow = 1.12 - 1.05 * sqrt(u * u + v * v) - 0.26 * (bay(x, y) - 0.5);
+        if glow > 0.80 {
+            GLOW
+        } else if glow > 0.46 {
+            GLOW_FAR
+        } else {
+            TILE
+        }
     };
-
-    // Shadow: the frames' outline, moved down 2.5 and blurred with sigma 2.2.
-    let edge = dist(lx, ly - 2.5);
-    let shadow = 1.0 - smoothstep((edge + 4.4) / 8.8);
-    c = over(c, BLACK, shadow * s.shadow_opacity);
-
-    if rrect(lx, ly, FRAME_BACK, FRAME_RADIUS) <= 0.0 {
-        c = over(c, s.back, 1.0);
-    }
-    if rrect(lx, ly, FRAME_MID, FRAME_RADIUS) <= 0.0 {
-        c = over(c, s.mid, 1.0);
-    }
-    if rrect(lx, ly, FRAME_FRONT, FRAME_RADIUS) <= 0.0 {
-        let t = (ly - FRAME_FRONT[1]) / FRAME_FRONT[3];
-        c = over(c, mix(s.front_top, s.front_bottom, t), 1.0);
-        // Triangle, grown around its middle.
-        let mid = [(18.0 + 18.0 + 29.0) / 3.0, (34.0 + 46.0 + 40.0) / 3.0];
-        let tri = TRIANGLE.map(|p| [mid[0] + (p[0] - mid[0]) * s.triangle_scale, mid[1] + (p[1] - mid[1]) * s.triangle_scale]);
-        if in_triangle([lx, ly], &tri) {
-            c = over(c, s.triangle, 1.0);
+    for y in 0..n {
+        for x in 0..n {
+            if inside(x, y) {
+                g[y * n + x] = Some(tile(x, y));
+            }
         }
     }
-    c
-}
 
-/// A radial glow like the SVG's `radialGradient` (centre and radius as
-/// fractions of the 60-unit square starting at (2, 2)).
-fn glow(c: Color, u: f32, v: f32, rgb: Rgb, centre: [f32; 2], radius: f32, opacity: f32) -> Color {
-    let (dx, dy) = ((u - 2.0) / 60.0 - centre[0], (v - 2.0) / 60.0 - centre[1]);
-    let t = sqrt(dx * dx + dy * dy) / radius;
-    if t >= 1.0 { c } else { over(c, rgb, opacity * (1.0 - t)) }
-}
-
-/// y of the gloss shape's lower edge (a cubic from (62,23) to (2,23)) at x.
-fn gloss_edge(x: f32) -> f32 {
-    let bx = |t: f32| {
-        let k = 1.0 - t;
-        k * k * k * 62.0 + 3.0 * k * k * t * 46.0 + 3.0 * k * t * t * 18.0 + t * t * t * 2.0
+    let mark = match n {
+        0..20 => SMALL,
+        20..24 => MEDIUM,
+        _ => LOGO,
     };
-    // x falls from 62 to 2 as t goes 0 -> 1.
-    let (mut lo, mut hi) = (0.0f32, 1.0f32);
-    for _ in 0..14 {
-        let mid = (lo + hi) / 2.0;
-        if bx(mid) > x { lo = mid } else { hi = mid }
-    }
-    let t = (lo + hi) / 2.0;
-    let k = 1.0 - t;
-    k * k * k * 23.0 + 3.0 * k * k * t * 30.0 + 3.0 * k * t * t * 30.0 + t * t * t * 23.0
-}
-
-/// Bottom of the gloss shape (its lowest point, at the middle).
-const GLOSS_BOTTOM: f32 = 28.25;
-
-/// Supersample `scene` over a `size` x `size` image covering the 64-unit
-/// space. Returns straight-alpha RGBA8.
-fn render(size: u32, scene: impl Fn(f32, f32) -> Color) -> Vec<u8> {
-    let mut out = Vec::with_capacity((size * size * 4) as usize);
-    let ss = supersample(size);
-    let n = (ss * ss) as f32;
-    for y in 0..size {
-        for x in 0..size {
-            let mut acc = [0.0f32; 4];
-            for sy in 0..ss {
-                for sx in 0..ss {
-                    let fx = x as f32 + (sx as f32 + 0.5) / ss as f32;
-                    let fy = y as f32 + (sy as f32 + 0.5) / ss as f32;
-                    let c = scene(fx / size as f32 * 64.0, fy / size as f32 * 64.0);
-                    for i in 0..4 {
-                        acc[i] += c[i];
-                    }
+    let (ox, oy) = ((n - mark.size.0) / 2, (n - mark.size.1) / 2);
+    for (depth, [a, b, w, h]) in mark.frames.into_iter().enumerate() {
+        // Back to bare tile first, one cell further out.
+        if depth > 0 {
+            for y in b - 1..(b + h + 1).min(mark.size.1) {
+                for x in a.saturating_sub(1)..(a + w + 1).min(mark.size.0) {
+                    g[(oy + y) * n + ox + x] = Some(tile(ox + x, oy + y));
                 }
             }
-            let a = acc[3] / n;
-            let unpremul = |v: f32| if a > 0.0 { round(v / n / a * 255.0).clamp(0.0, 255.0) as u8 } else { 0 };
-            out.extend_from_slice(&[unpremul(acc[0]), unpremul(acc[1]), unpremul(acc[2]), round(a * 255.0) as u8]);
+        }
+        for j in 0..h {
+            for i in 0..w {
+                if (i == 0 || i == w - 1) && (j == 0 || j == h - 1) {
+                    continue;
+                }
+                let (x, y) = (a + i, b + j);
+                g[(oy + y) * n + ox + x] = Some(match depth {
+                    0 => BACK,
+                    1 if (i as f32 / w as f32 + j as f32 / h as f32) / 2.0 > 0.36 + 0.4 * bay(x, y) => MID,
+                    1 => MID_LIGHT,
+                    _ => FRONT,
+                });
+            }
+        }
+    }
+    for &[a, b, w, h] in mark.triangle {
+        for y in b..b + h {
+            for x in a..a + w {
+                g[(oy + y) * n + ox + x] = Some(PLAY);
+            }
+        }
+    }
+    g
+}
+
+/// Straight-alpha RGBA8, `size` x `size`, with any pixels left over as margin.
+fn paint(size: u32, opacity: f32, edit: impl Fn(&mut [Cell], usize)) -> Vec<u8> {
+    let size = size.max(16) as usize;
+    let (n, scale) = grid(size);
+    let mut g = cells(n);
+    edit(&mut g, n);
+    let margin = (size - n * scale) / 2;
+    let mut out = vec![0; size * size * 4];
+    for (i, px) in out.chunks_exact_mut(4).enumerate() {
+        let (x, y) = (i % size, i / size);
+        if x < margin || y < margin {
+            continue;
+        }
+        let (x, y) = ((x - margin) / scale, (y - margin) / scale);
+        if x < n && y < n {
+            if let Some(c) = g[y * n + x] {
+                px.copy_from_slice(&[(c >> 16) as u8, (c >> 8) as u8, c as u8, (255.0 * opacity) as u8]);
+            }
         }
     }
     out
 }
 
-/// The full-colour app icon (for the exe and anywhere it's shown large).
+/// The app icon.
 pub fn tile(size: u32) -> Vec<u8> {
-    render(size, |u, v| {
-        // Base tile, a diagonal gradient.
-        if rrect(u, v, [1.5, 1.5, 61.0, 61.0], TILE_RADIUS) > 0.0 {
-            return [0.0; 4];
-        }
-        let t = ((u - 1.5) + (v - 1.5)) / 122.0;
-        let mut c = over([0.0; 4], mix(TILE_TOP_LEFT, TILE_BOTTOM_RIGHT, t.clamp(0.0, 1.0)), 1.0);
-
-        // Soft colour glows, inset by half a unit like the artwork.
-        let inner = rrect(u, v, [2.0, 2.0, 60.0, 60.0], TILE_RADIUS) <= 0.0;
-        if inner {
-            c = glow(c, u, v, GLOW_GREEN, [0.25, 0.95], 0.75, 0.55);
-            c = glow(c, u, v, GLOW_VIOLET, [0.9, 0.05], 0.7, 0.45);
-        }
-
-        c = frames(c, u, v, &FRAMES_COLOR);
-
-        // Top gloss.
-        if inner && v < GLOSS_BOTTOM && v < gloss_edge(u) {
-            c = over(c, WHITE, 0.16 * (1.0 - (v - 2.0) / (GLOSS_BOTTOM - 2.0)));
-        }
-
-        // Thin rim: bright on top, dark at the bottom.
-        if rrect(u, v, [2.0, 2.0, 60.0, 60.0], TILE_RADIUS).abs() <= 0.6 {
-            let t = ((v - 2.0) / 60.0).clamp(0.0, 1.0);
-            c = if t < 0.5 {
-                over(c, WHITE, lerp(0.35, 0.04, t / 0.5))
-            } else {
-                let k = (t - 0.5) / 0.5;
-                over(c, mix(WHITE, BLACK, k), lerp(0.04, 0.3, k))
-            };
-        }
-        c
-    })
-}
-
-/// The tray scene: a plain gray tile and bolder frames. No glows, so nothing
-/// turns to mud at 16 px.
-fn tray_scene(u: f32, v: f32) -> Color {
-    let bounds = [0.5, 0.5, 63.0, 63.0];
-    if rrect(u, v, bounds, TILE_RADIUS) > 0.0 {
-        return [0.0; 4];
-    }
-    let t = ((v - 0.5) / 63.0).clamp(0.0, 1.0);
-    let mut c = over([0.0; 4], mix(hex(0x52555d), hex(0x34363c), t), 1.0);
-    c = frames(c, u, v, &FRAMES_TRAY);
-    // A thin light rim keeps the tile visible on dark taskbars.
-    if rrect(u, v, bounds, TILE_RADIUS) >= -1.2 {
-        c = over(c, WHITE, 0.22);
-    }
-    c
+    paint(size, 1.0, |_, _| {})
 }
 
 /// The tray icon. `opacity` below 1.0 fades it (used when there's an error).
 pub fn tray(size: u32, opacity: f32) -> Vec<u8> {
-    render(size, |u, v| tray_scene(u, v).map(|x| x * opacity))
+    paint(size, opacity, |_, _| {})
 }
 
 /// The tray icon with a red dot in the corner, shown while recording.
 pub fn tray_recording(size: u32) -> Vec<u8> {
-    render(size, |u, v| {
-        let (dx, dy) = (u - 47.0, v - 47.0);
-        let d2 = dx * dx + dy * dy;
-        // A clear ring around the dot keeps it apart from the frames.
-        let c = if d2 <= 15.5 * 15.5 { [0.0; 4] } else { tray_scene(u, v) };
-        if d2 <= 12.0 * 12.0 { over(c, RED, 1.0) } else { c }
+    paint(size, 1.0, |g, n| {
+        // In half cells, so the dot is an even number of cells wide.
+        let r = (n * 3 / 8) as i32;
+        let middle = 2 * n as i32 - r;
+        for y in 0..n {
+            for x in 0..n {
+                let (dx, dy) = (2 * x as i32 + 1 - middle, 2 * y as i32 + 1 - middle);
+                let d2 = dx * dx + dy * dy;
+                if d2 <= r * r {
+                    g[y * n + x] = Some(RECORDING);
+                } else if d2 <= (r + 2) * (r + 2) {
+                    // A clear ring keeps it apart from the frames.
+                    g[y * n + x] = None;
+                }
+            }
+        }
     })
 }
 
@@ -304,46 +231,55 @@ mod tests {
         [img[i], img[i + 1], img[i + 2], img[i + 3]]
     }
 
+    fn count(img: &[u8], colour: u32) -> usize {
+        let want = [(colour >> 16) as u8, (colour >> 8) as u8, colour as u8];
+        img.chunks_exact(4).filter(|p| p[3] == 255 && p[..3] == want).count()
+    }
+
     #[test]
-    fn tile_is_a_rounded_square() {
-        for size in [16, 32, 48, 128] {
+    fn every_size_shows_the_whole_mark() {
+        for size in 16..=256 {
             let img = tile(size);
             assert_eq!(img.len(), (size * size * 4) as usize);
             assert_eq!(px(&img, size, 0, 0)[3], 0, "corner is transparent at {size}");
             assert_eq!(px(&img, size, size / 2, size / 2)[3], 255, "centre is opaque at {size}");
+            // Nearly fills the image, and nothing is cut off or left out.
+            let (n, scale) = grid(size as usize);
+            assert!(n * scale + 1 + size as usize / 10 >= size as usize, "{n} x {scale} at {size}");
+            let area = (size * size) as usize;
+            assert!(count(&img, FRONT) * 12 > area, "front frame at {size}");
+            for colour in [PLAY, MID, MID_LIGHT, BACK, RIM, GLOW, GLOW_FAR, TILE] {
+                assert!(count(&img, colour) > 0, "{colour:06x} at {size}");
+            }
         }
     }
 
     #[test]
-    fn tile_shows_the_glows() {
-        let size = 128;
-        let img = tile(size);
-        // Bottom-left is green-tinted, top-right violet-tinted.
-        let [r, g, b, _] = px(&img, size, size / 8, size * 7 / 8);
-        assert!(g > r && g > b, "green glow: {r} {g} {b}");
-        let [r, g, b, _] = px(&img, size, size * 7 / 8, size / 8);
-        assert!(b > r && b > g, "violet glow: {r} {g} {b}");
+    fn dither_is_the_classic_order() {
+        let row = |y| -> Vec<u32> { (0..8).map(|x| (bay(x, y) * 64.0 - 0.5) as u32).collect() };
+        assert_eq!(row(0), [0, 32, 8, 40, 2, 34, 10, 42]);
+        assert_eq!(row(1), [48, 16, 56, 24, 50, 18, 58, 26]);
+        assert_eq!(row(7), [63, 31, 55, 23, 61, 29, 53, 21]);
     }
 
     #[test]
-    fn tray_icons_are_plain_and_readable() {
+    fn errors_fade_the_tray_icon() {
         for size in [16, 20, 24, 32] {
-            let img = tray(size, 1.0);
-            assert_eq!(px(&img, size, 0, 0)[3], 0);
-            // The front frame is near white, the tile around it gray.
-            let [r, g, b, a] = px(&img, size, size / 4, size * 5 / 8);
-            assert!(a == 255 && r > 200 && g > 200 && b > 200, "front frame at {size}: {r} {g} {b} {a}");
-            let faded = tray(size, 0.4);
-            assert_eq!(px(&faded, size, size / 2, size / 2)[3] as u32, px(&img, size, size / 2, size / 2)[3] as u32 * 2 / 5);
+            assert_eq!(tray(size, 1.0), tile(size));
+            assert_eq!(px(&tray(size, 0.4), size, size / 2, size / 2)[3], 102);
         }
     }
 
     #[test]
     fn recording_tray_has_a_red_dot() {
-        let size = 32;
-        let img = tray_recording(size);
-        let [r, g, b, a] = px(&img, size, size * 47 / 64, size * 47 / 64);
-        assert!(a == 255 && r > 200 && g < 90 && b < 90, "dot: {r} {g} {b} {a}");
+        for size in [16, 20, 24, 32, 40] {
+            let img = tray_recording(size);
+            let at = size * 13 / 16;
+            assert_eq!(px(&img, size, at, at), [0xff, 0x32, 0x42, 255], "{size}");
+            // Still recognisable, with a clear ring in between.
+            assert!(count(&img, FRONT) * 10 > (size * size) as usize, "{size}");
+            assert!(img.chunks_exact(4).filter(|p| p[3] == 0).count() > (size * size / 16) as usize);
+        }
     }
 
     #[test]
@@ -366,9 +302,8 @@ mod tests {
             data.extend_from_slice(&rgba);
             std::fs::write(dir.join(name), data).unwrap();
         };
-        for size in [16, 32, 48, 256] {
+        for size in [16, 20, 24, 32, 40, 48, 64, 256] {
             write(std::format!("tile-{size}.pam"), size, tile(size));
-            write(std::format!("tray-{size}.pam"), size, tray(size, 1.0));
             write(std::format!("tray-faded-{size}.pam"), size, tray(size, 0.4));
             write(std::format!("tray-rec-{size}.pam"), size, tray_recording(size));
         }

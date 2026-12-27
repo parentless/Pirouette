@@ -290,7 +290,7 @@ impl PirouetteApp {
     }
 
     /// Demo only: jump straight to a screen so it can be screenshotted
-    /// (`PIROUETTE_DEMO_STATE=settings|menu|editor|play|compress|search|hero`).
+    /// (`PIROUETTE_DEMO_STATE=settings|menu|editor|trim|play|compress|search|hero`).
     fn demo_state(&mut self, cx: &mut Context<Self>) {
         let Ok(state) = std::env::var("PIROUETTE_DEMO_STATE") else { return };
         cx.spawn(async move |this, cx| {
@@ -301,6 +301,23 @@ impl PirouetteApp {
                     ("settings", _) => app.tab = Tab::Settings,
                     ("menu", Some(p)) => app.open_menu(p, gpui::point(gpui::px(260.), gpui::px(330.)), true, cx),
                     ("editor", Some(p)) => app.open_editor(&p, cx),
+                    ("trim", _) => {
+                        // The sixth clip, cut down to about half.
+                        let Some(p) = app.clips.get(5).map(|c| c.path.clone()) else { return };
+                        app.open_editor(&p, cx);
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(Duration::from_millis(600)).await;
+                            let _ = this.update(cx, |app, cx| {
+                                if let Some(e) = app.editor.as_mut() {
+                                    e.set_start(e.duration * 0.3);
+                                    e.set_end(e.duration * 0.8);
+                                    e.seek(e.duration * 0.52);
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
                     ("play", Some(p)) => {
                         app.open_editor(&p, cx);
                         cx.spawn(async move |this, cx| {

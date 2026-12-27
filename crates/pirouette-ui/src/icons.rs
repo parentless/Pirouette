@@ -155,7 +155,8 @@ pub fn icon(i: Icon, size: u32, color: u32) -> Rgba {
     resample(&grid, GRID, GRID, size, size)
 }
 
-/// The logo mark: three frames, dithering from red to cream.
+/// The logo mark: three frames, the middle one dithering from pink to red.
+/// The app icon (src/icon.rs) draws the same one.
 fn logo_grid() -> Vec<[u8; 4]> {
     let mut g = vec![[0u8; 4]; (LOGO_W * LOGO_H) as usize];
     let at = |x: i32, y: i32| (y * LOGO_W + x) as usize;
@@ -180,7 +181,7 @@ fn logo_grid() -> Vec<[u8; 4]> {
     frame(&mut g, 8, 0, 12, 9, &|_, _, _, _| 0xb23340);
     clear(&mut g, 3, 3, 14, 11);
     frame(&mut g, 4, 4, 12, 9, &|u, v, x, y| {
-        if (u + v) / 2.0 > bay(x as u32, y as u32) * 0.9 + 0.12 { 0xf14d58 } else { 0xf7b9b8 }
+        if (u + v) / 2.0 > bay(x as u32, y as u32) * 0.4 + 0.36 { 0xf14d58 } else { 0xf7b9b8 }
     });
     clear(&mut g, 0, 7, 13, 11);
     frame(&mut g, 0, 8, 12, 10, &|_, _, _, _| 0xfff6f3);

@@ -66,7 +66,7 @@ struct TrayIcons {
 }
 
 impl TrayIcons {
-    /// A gray tile that reads on light and dark taskbars alike. Errors fade
+    /// A dark tile that reads on light and dark taskbars alike. Errors fade
     /// it; recording adds a red dot.
     fn new() -> Self {
         let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32;

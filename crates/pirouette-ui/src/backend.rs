@@ -139,14 +139,14 @@ pub fn compress(job: &CompressJob, progress: &dyn Fn(f32), cancel: &AtomicBool) 
 /// Frame source for the editor (lives on one worker thread).
 pub enum PreviewHandle {
     Real(pirouette_media::Preview),
-    Demo { duration: f64, next: f64, w: u32 },
+    Demo { path: PathBuf, duration: f64, next: f64, w: u32 },
 }
 
 impl PreviewHandle {
     pub fn open(path: &Path, max_width: u32) -> Result<Self, String> {
         if is_demo() {
             let d = demo::probe(path).map_err(|e| e.to_string())?.duration_secs;
-            return Ok(Self::Demo { duration: d, next: 0.0, w: max_width });
+            return Ok(Self::Demo { path: path.into(), duration: d, next: 0.0, w: max_width });
         }
         pirouette_media::Preview::open(path, max_width).map(Self::Real)
     }
@@ -154,10 +154,10 @@ impl PreviewHandle {
     pub fn frame_at(&mut self, secs: f64) -> Result<Rgba, String> {
         match self {
             Self::Real(p) => p.frame_at(secs),
-            Self::Demo { duration, next, w } => {
+            Self::Demo { path, duration, next, w } => {
                 std::thread::sleep(Duration::from_millis(15));
                 *next = secs + 1.0 / 60.0;
-                Ok(demo::frame(secs, *duration, *w))
+                Ok(demo::frame(path, secs, *duration, *w))
             }
         }
     }
@@ -165,13 +165,13 @@ impl PreviewHandle {
     pub fn next_frame(&mut self, want: impl FnOnce(f64) -> bool) -> Result<Option<(f64, Option<Rgba>)>, String> {
         match self {
             Self::Real(p) => p.next_frame(want),
-            Self::Demo { duration, next, w } => {
+            Self::Demo { path, duration, next, w } => {
                 if *next >= *duration {
                     return Ok(None);
                 }
                 let t = *next;
                 *next += 1.0 / 60.0;
-                Ok(Some((t, want(t).then(|| demo::frame(t, *duration, *w)))))
+                Ok(Some((t, want(t).then(|| demo::frame(path, t, *duration, *w)))))
             }
         }
     }
@@ -313,11 +313,27 @@ mod demo {
         [(r.min(1.0) * 255.0) as u8, (gr.min(1.0) * 255.0) as u8, (b.min(1.0) * 255.0) as u8, 255]
     }
 
+    /// A picture from the folder in `PIROUETTE_DEMO_ART`: `<clip name>.png`, or
+    /// `<clip name>-00.png` and up for one that changes over the clip.
+    fn art(path: &Path, at: f64, max_w: u32) -> Option<Rgba> {
+        let (dir, stem) = (PathBuf::from(std::env::var_os("PIROUETTE_DEMO_ART")?), stem(path));
+        let numbered = |i: usize| dir.join(format!("{stem}-{i:02}.png"));
+        let n = (0..).take_while(|&i| numbered(i).exists()).count();
+        let file = if n > 0 { numbered(((at * n as f64) as usize).min(n - 1)) } else { dir.join(format!("{stem}.png")) };
+        let img = image::open(file).ok()?;
+        let w = max_w.clamp(16, img.width());
+        let img = img.resize_exact(w, w * 9 / 16, image::imageops::FilterType::Triangle).into_rgba8();
+        Some(Rgba { width: img.width(), height: img.height(), pixels: img.into_raw() })
+    }
+
     /// Demo clips aren't real files, so none have a thumbnail, unless
-    /// `PIROUETTE_DEMO_ART=1` asks for gradients to see the pictures with.
+    /// `PIROUETTE_DEMO_ART` is a folder of pictures, or 1 for gradients.
     pub fn thumbnail(path: &Path, max_w: u32) -> pirouette_media::Result<Rgba> {
         let h = hash(&stem(path));
         std::thread::sleep(Duration::from_millis(40 + (h % 200) as u64));
+        if let Some(img) = art(path, 0.0, max_w) {
+            return Ok(img);
+        }
         if std::env::var_os("PIROUETTE_DEMO_ART").is_none_or(|v| v != "1") {
             return Err("demo: no thumbnail".into());
         }
@@ -333,7 +349,10 @@ mod demo {
     }
 
     /// A gradient that drifts with time (demo only; real clips show real frames).
-    pub fn frame(t: f64, dur: f64, max_w: u32) -> Rgba {
+    pub fn frame(path: &Path, t: f64, dur: f64, max_w: u32) -> Rgba {
+        if let Some(img) = art(path, t / dur.max(1.0), max_w) {
+            return img;
+        }
         let (w, h) = (max_w.min(480), max_w.min(480) * 9 / 16);
         let shift = (t / dur.max(1.0)) as f32;
         let mut px = Vec::with_capacity((w * h * 4) as usize);

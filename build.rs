@@ -6,10 +6,9 @@ mod icon;
 
 use std::path::{Path, PathBuf};
 
-/// Sizes embedded for Explorer. The app's own windows render the icon at
-/// runtime at the exact size they need, so only the common sizes live here
-/// (large Explorer views scale up from 48).
-const ICON_SIZES: [u32; 3] = [16, 32, 48];
+/// Sizes embedded for Explorer and the taskbar, at every common display scale:
+/// a pixel icon looks bad scaled. They're tiny as PNGs.
+const ICON_SIZES: [u32; 8] = [16, 20, 24, 32, 40, 48, 64, 256];
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
 /// Resource id of the icon group (Explorer uses the first group).
