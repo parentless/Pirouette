@@ -33,9 +33,15 @@ const VIDEO_TRACK: u32 = 1;
 fn nal_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut starts = Vec::new();
     let mut i = 0;
+    // Look at the third byte first: unless it's 0 or 1, no start code begins at
+    // any of these three positions, so most of the data is skipped.
     while i + 3 <= data.len() {
-        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            starts.push(i + 3);
+        if data[i + 2] > 1 {
+            i += 3;
+        } else if data[i + 2] == 1 {
+            if data[i] == 0 && data[i + 1] == 0 {
+                starts.push(i + 3);
+            }
             i += 3;
         } else {
             i += 1;
@@ -740,6 +746,50 @@ mod tests {
         let nals: Vec<&[u8]> = nal_units(&data).collect();
         assert_eq!(nals, vec![&[0x67, 1, 2][..], &[0x68, 3][..], &[0x65, 4, 5][..]]);
         assert_eq!(avcc_size(&data), 4 + 3);
+    }
+
+    /// The straightforward byte-by-byte split, to check the skipping one.
+    fn naive_nals(data: &[u8]) -> Vec<&[u8]> {
+        let starts: Vec<usize> =
+            (0..data.len().saturating_sub(2)).filter(|&i| data[i..i + 3] == [0, 0, 1]).map(|i| i + 3).collect();
+        starts
+            .iter()
+            .enumerate()
+            .map(|(n, &s)| {
+                let mut e = starts.get(n + 1).map_or(data.len(), |&next| next - 3);
+                while e > s && data[e - 1] == 0 {
+                    e -= 1;
+                }
+                &data[s..e]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn skipping_scan_matches_the_naive_one() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut random = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        const PIECES: [&[u8]; 8] =
+            [&[0, 0, 1], &[0, 0, 0, 1], &[0], &[0, 0], &[1], &[2], &[0x65, 0x88], &[0xff, 0x00, 0xff]];
+        for round in 0..20_000 {
+            let mut data: Vec<u8> = Vec::new();
+            // Start codes right at the start and end in some rounds.
+            if round % 3 == 0 {
+                data.extend_from_slice(PIECES[round % 2]);
+            }
+            for _ in 0..random(40) {
+                data.extend_from_slice(PIECES[random(8) as usize]);
+            }
+            if round % 5 == 0 {
+                data.extend_from_slice(PIECES[round % 2]);
+            }
+            assert_eq!(nal_units(&data).collect::<Vec<_>>(), naive_nals(&data), "{data:?}");
+        }
     }
 
     // Writing real files, read back with the window's own MP4 reader.

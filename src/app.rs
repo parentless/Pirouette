@@ -42,6 +42,10 @@ pub fn reload_config_message() -> u32 {
 
 /// The window's exe, next to this one.
 
+/// How long after the key press a clip is collected from the buffer. Audio is
+/// mixed about 100 ms behind, plus polling and encoding.
+const SAVE_DELAY_MS: u32 = 250;
+
 const HOTKEY_SAVE: i32 = 1;
 const HOTKEY_RECORD: i32 = 2;
 const TIMER_STATUS: usize = 1;
@@ -386,26 +390,39 @@ impl App {
     }
 
     fn save_clip(&mut self) {
-        let Some(clip) = self.ring.lock().snapshot(self.cfg.replay_seconds) else {
+        // The clip ends at the key press.
+        let end = clock::now();
+        if !self.ring.lock().has_video() {
             util::play_error_sound();
             self.notify("Nothing to save yet", "The replay buffer is still empty.");
             return;
-        };
+        }
         let folder = self.cfg.save_folder.clone();
         let stem = format!("{} {}", util::foreground_app_name(), util::timestamp());
         let hwnd = self.hwnd.0 as usize;
+        let (ring, seconds) = (self.ring.clone(), self.cfg.replay_seconds);
         rt::thread::spawn("save", move || {
+            // The sound up to the press is still on its way through the mixer
+            // and encoder.
+            rt::thread::sleep_ms(SAVE_DELAY_MS);
             let start = clock::now();
-            let result = fs::create_dir_all(&folder)
-                .and_then(|_| {
-                    // Two saves within the same second shouldn't overwrite each other.
-                    let path = record::unused_path(&folder, &stem);
-                    mux::write_mp4(&path, &clip)
-                        // Don't leave a broken file behind.
-                        .inspect_err(|_| fs::remove(&path))
-                        .map(|size| (path, size))
-                })
-                .map_err(|e| e.to_string());
+            let clip = ring.lock().snapshot(seconds, end);
+            // Only now, so the lock isn't held by a thread that can be starved.
+            rt::thread::lower_priority();
+            let result = clip
+                .ok_or_else(|| "The replay buffer was cleared before it could be saved.".to_string())
+                .and_then(|clip| {
+                    fs::create_dir_all(&folder)
+                        .and_then(|_| {
+                            // Two saves within the same second shouldn't overwrite each other.
+                            let path = record::unused_path(&folder, &stem);
+                            mux::write_mp4(&path, &clip)
+                                // Don't leave a broken file behind.
+                                .inspect_err(|_| fs::remove(&path))
+                                .map(|size| (path, size))
+                        })
+                        .map_err(|e| e.to_string())
+                });
             match &result {
                 Ok((p, size)) => log!("saved {p} ({size} bytes) in {} ms", (clock::now() - start) / 10_000),
                 Err(e) => log!("save failed: {e}"),

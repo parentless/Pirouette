@@ -17,7 +17,7 @@ use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Threading::{
     AcquireSRWLockExclusive, CreateThread, INFINITE, ReleaseSRWLockExclusive, SRWLOCK, Sleep, THREAD_CREATION_FLAGS,
-    WaitForSingleObject,
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, WaitForSingleObject,
 };
 use windows::core::PCWSTR;
 
@@ -166,6 +166,13 @@ pub mod thread {
 
     pub fn sleep_ms(ms: u32) {
         unsafe { Sleep(ms) };
+    }
+
+    /// Let the game (and our capture threads) go first: for writing files.
+    pub fn lower_priority() {
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
     }
 }
 

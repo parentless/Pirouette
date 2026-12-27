@@ -237,23 +237,27 @@ impl Ring {
         }
     }
 
-    /// Grab the last `seconds` of footage, starting at the closest keyframe at
-    /// or before the requested start.
-    pub fn snapshot(&self, seconds: u32) -> Option<Clip> {
+    /// Whether there's anything a clip could start from.
+    pub fn has_video(&self) -> bool {
+        self.keys > 0
+    }
+
+    /// Grab the `seconds` of footage up to `end`, starting at the closest
+    /// keyframe at or before the requested start.
+    pub fn snapshot(&self, seconds: u32, end: i64) -> Option<Clip> {
         let format = self.format.clone()?;
-        let newest = self.video.back()?.pts;
-        let start = newest - seconds as i64 * SECOND;
-        let first = self
-            .video
-            .iter()
-            .rposition(|p| p.key && p.pts <= start)
-            .or_else(|| self.video.iter().position(|p| p.key))?;
-        let video: Vec<_> = self.video.iter().skip(first).cloned().collect();
+        let last = self.video.iter().rposition(|p| p.pts <= end)?;
+        let start = self.video[last].pts - seconds as i64 * SECOND;
+        let wanted = || self.video.iter().take(last + 1);
+        let first = wanted().rposition(|p| p.key && p.pts <= start).or_else(|| wanted().position(|p| p.key))?;
+        let video: Vec<_> = wanted().skip(first).cloned().collect();
         let t0 = video[0].pts;
         let audio = self
             .audio
             .iter()
-            .map(|a| a.iter().filter(|p| p.pts >= t0 && p.pts <= newest).cloned().collect())
+            // Sound runs right up to `end`, even if the picture last changed
+            // a little before it.
+            .map(|a| a.iter().filter(|p| p.pts >= t0 && p.pts <= end).cloned().collect())
             .collect();
         Some(Clip { format, video, audio, audio_names: self.audio_names.clone() })
     }
@@ -377,7 +381,7 @@ mod tests {
         // The next session starts without a header again.
         ring.set_format(format(1920, Vec::new()));
         assert_eq!(ring.seconds(), 8);
-        assert_eq!(ring.snapshot(60).unwrap().format.seq_header, header(40));
+        assert_eq!(ring.snapshot(60, i64::MAX).unwrap().format.seq_header, header(40));
         ring.update_seq_header(Vec::new());
         ring.update_seq_header(header(40));
         fill_stream(&mut ring, 9, 3, &header(40));
@@ -465,6 +469,31 @@ mod tests {
         // And it recovers once keyframes come back.
         fill(&mut ring, 600, 3);
         assert_eq!(ring.seconds(), 2);
+    }
+
+    #[test]
+    fn a_snapshot_ends_where_it_was_asked_to() {
+        let mut ring = ring(60);
+        ring.set_format(format(1920, Vec::new()));
+        assert!(!ring.has_video());
+        fill(&mut ring, 0, 20);
+        assert!(ring.has_video());
+        // Pressed just after the frame at 12.5 s.
+        let end = 125 * SECOND / 10 + 1;
+        let clip = ring.snapshot(5, end).unwrap();
+        assert_eq!(clip.video.first().unwrap().pts, 7 * SECOND);
+        assert_eq!(clip.video.last().unwrap().pts, 125 * SECOND / 10);
+        assert_eq!(clip.audio[0].first().unwrap().pts, 7 * SECOND);
+        assert_eq!(clip.audio[0].last().unwrap().pts, 125 * SECOND / 10);
+        // Sound goes on to the end even when the last picture is older.
+        ring.push_audio(0, Packet { pts: 199 * SECOND / 10 + SECOND / 20, key: true, data: vec![0; 10] });
+        let clip = ring.snapshot(5, 20 * SECOND).unwrap();
+        assert_eq!(clip.video.last().unwrap().pts, 199 * SECOND / 10);
+        assert_eq!(clip.audio[0].last().unwrap().pts, 199 * SECOND / 10 + SECOND / 20);
+        // Nothing from before the buffer, say after it was cleared.
+        ring.clear();
+        fill(&mut ring, 30, 2);
+        assert!(ring.snapshot(5, 25 * SECOND).is_none());
     }
 
     #[test]

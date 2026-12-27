@@ -44,6 +44,7 @@ impl Recording {
         let thread = {
             let stop = stop.clone();
             thread::spawn("record", move || {
+                thread::lower_priority();
                 let outcome = write(&ring, &path, &stop);
                 ring.lock().stop_recording();
                 match &outcome {
