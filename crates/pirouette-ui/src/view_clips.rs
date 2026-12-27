@@ -311,6 +311,7 @@ impl PirouetteApp {
             thumb = thumb.child(
                 div()
                     .id(("cancel", pos))
+                    .cursor_pointer()
                     .absolute()
                     .top(px(6.))
                     .right(px(6.))
@@ -348,6 +349,7 @@ impl PirouetteApp {
         let (p_click, p_menu) = (path.clone(), path.clone());
         let mut card = div()
             .id(("card", pos))
+            .cursor_pointer()
             .group(group)
             .relative()
             .flex_none()

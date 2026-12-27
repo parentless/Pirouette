@@ -123,8 +123,10 @@ pub fn action(id: &'static str, label: impl Into<SharedString>, icon: Option<Ico
     // Positioned, so it paints above the texture.
     b = b.child(div().relative().child(label.into()));
     if !enabled {
-        b.opacity(0.45)
-    } else if go {
+        return b.opacity(0.45).cursor_not_allowed();
+    }
+    let b = b.cursor_pointer();
+    if go {
         b
     } else {
         b.hover(move |s| s.bg(c(hover))).active(move |s| s.bg(c(press)))
@@ -146,6 +148,7 @@ pub fn toggle(id: &'static str, v: f32) -> Stateful<Div> {
         .h(px(22.))
         .rounded(px(7.))
         .bg(c(BTN))
+        .cursor_pointer()
         .child(div().absolute().top_0().left_0().size_full().opacity(v).child(gfx::fill(Kind::Switch, 7.).size_full()))
         .child(div().absolute().top(px(3.)).left(px(3. + 18. * v)).size(px(16.)).rounded(px(5.)).bg(c(knob)))
 }
@@ -185,6 +188,7 @@ pub fn segment_option(id: impl Into<ElementId>, label: &'static str, on: bool) -
         .text_size(px(12.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(c(if on { TEXT } else { DIM }))
+        .cursor_pointer()
         .hover(|s| s.text_color(c(TEXT)))
         .child(label)
 }

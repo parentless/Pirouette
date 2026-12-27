@@ -260,9 +260,10 @@ impl PirouetteApp {
                     .text_color(c(TEXT))
                     .child(label)
                     .child(kbd(cap))
-                    .when(!on, |d| d.opacity(0.45))
+                    .when(!on, |d| d.opacity(0.45).cursor_not_allowed())
                     .when(on, |d| {
-                        d.hover(|s| s.bg(ca(0xffffff, 0x0b)))
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(ca(0xffffff, 0x0b)))
                             .on_click(cx.listener(move |this, _, _, cx| this.run_act(act, path.clone(), cx)))
                     })
             };
@@ -471,11 +472,12 @@ impl PirouetteApp {
                     d.child(div().flex_none().text_size(px(11.5)).text_color(c(DIM)).child(it.kbd))
                 });
             let row = if enabled {
-                row.when(sel == Some(i), |d| d.bg(c(SEL)))
+                row.cursor_pointer()
+                    .when(sel == Some(i), |d| d.bg(c(SEL)))
                     .hover(|s| s.bg(c(SEL)))
                     .on_click(cx.listener(move |this, _, _, cx| this.run_act(act, p.clone(), cx)))
             } else {
-                row.opacity(0.45)
+                row.opacity(0.45).cursor_not_allowed()
             };
             panel = panel.child(row);
         }

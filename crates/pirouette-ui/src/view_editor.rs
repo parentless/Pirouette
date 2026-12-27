@@ -165,6 +165,7 @@ impl PirouetteApp {
             .rounded(px(8.))
             .overflow_hidden()
             .bg(c(if e.frame.is_some() { 0x000000 } else { FIELD }))
+            .when(ready, |d| d.cursor_pointer())
             .on_click(cx.listener(|this, _, _, cx| this.toggle_editor_play(cx)));
         match e.frame.clone() {
             None => view = view.child(crate::widgets::missing_media(44.)),
@@ -191,6 +192,7 @@ impl PirouetteApp {
             .child(
                 div()
                     .id("ed-play")
+                    .cursor_pointer()
                     .flex_none()
                     .size(px(34.))
                     .flex()
@@ -282,11 +284,14 @@ impl PirouetteApp {
             .child(handle(ef, false, dragging(Grab::End)));
         // The grab zones reach a little past the strip's ends, so the clickable
         // area is wider than the strip; margin and padding cancel out.
+        // A trim handle keeps its cursor while dragged, wherever the pointer goes.
+        let trimming = matches!(e.drag, Some((Grab::Start | Grab::End, _)));
         let timeline_el = div()
             .id("timeline")
             .flex_none()
             .mx(px(-8.))
             .px(px(8.))
+            .when(ready, |d| d.cursor(if trimming { CursorStyle::ResizeLeftRight } else { CursorStyle::PointingHand }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -336,6 +341,7 @@ impl PirouetteApp {
         let back = div()
             .id("ed-close")
             .occlude()
+            .cursor_pointer()
             .flex_none()
             .flex()
             .items_center()
@@ -353,6 +359,7 @@ impl PirouetteApp {
 
         div()
             .id("editor")
+            .when(trimming, |d| d.cursor(CursorStyle::ResizeLeftRight))
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.editor_scroll)

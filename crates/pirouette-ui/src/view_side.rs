@@ -280,6 +280,7 @@ fn nav_row(
         .pl(px(if narrow { 8. } else { 6. }))
         .pr(px(if narrow { 8. } else { 10. }))
         .rounded(px(7.))
+        .cursor_pointer()
         .text_color(c(if on { TEXT } else { SOFT }))
         .when(!on, |d| d.hover(|s| s.text_color(c(TEXT)).bg(ca(0xffffff, 0x08))))
         .child(tile(icon))
