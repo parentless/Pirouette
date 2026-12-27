@@ -35,3 +35,14 @@ pub fn show_recorder_settings() -> bool {
 }
 
 pub const HAS_RECYCLE_BIN: bool = false;
+
+/// Updating swaps in a Windows exe; here the check works but installing doesn't.
+pub const CAN_UPDATE: bool = false;
+
+pub fn curl() -> Command {
+    Command::new("curl")
+}
+
+pub fn restart(_exe: &Path) -> Result<(), String> {
+    Err("Installing updates only works on Windows".into())
+}

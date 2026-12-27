@@ -24,6 +24,10 @@ pub struct Finished {
 pub enum Msg {
     Scanned { folder: PathBuf, clips: Vec<ClipInfo> },
     Status(Option<RecorderStatus>),
+    UpdateChecked(Result<Option<String>, String>),
+    UpdateInstalled(Result<PathBuf, String>),
+    /// The new version is running (or why it couldn't be started).
+    Restarted(Result<(), String>),
     Thumb { path: PathBuf, img: Option<Arc<RenderImage>> },
     Toast { text: String, error: bool },
     Progress { key: PathBuf, p: f32, note: Option<String> },

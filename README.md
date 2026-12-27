@@ -39,11 +39,12 @@ The window never opens by itself: Pirouette starts silently in the tray, also wh
 - Game-impact options: **GPU priority** (low / normal / high) and **Low-impact mode**. They exist to keep capture from competing with your game. They have not been benchmarked yet, so measure with PresentMon if input latency matters to you.
 
 **Window**
-- Clip library with thumbnails, size and length badges, and filter chips per game.
+- Clip library with thumbnails and length badges, a sidebar that filters by game, and search (Ctrl+F). Your latest clip sits large at the top.
 - Right-click a clip: Play, Edit, Show in folder, **Compress for Discord**, Copy file, Delete (to the Recycle Bin).
 - Trim editor: preview, timeline with draggable start/end handles, live size estimate. Save over the original or **Save as copy**. The start snaps back to the previous whole-second keyframe, which is what makes trimming lossless and instant.
 - **Compress for Discord (50 MB):** copies the file as-is if it already fits; otherwise re-encodes at the best quality that fits and verifies the size. Shrinking a video to a size budget is not lossless, and the app says so.
 - Performance settings, and a button to open the full native settings (hotkeys, audio routing, folders).
+- **Updates:** Settings → Check for updates. It downloads the newest release, swaps the exe and restarts. It only looks when you press the button.
 
 Settings and logs live in `%APPDATA%\pirouette\`. Settings from the older `bufferless` folder are copied on first run.
 
@@ -68,3 +69,5 @@ The window is built with [GPUI](https://crates.io/crates/gpui). On macOS you can
 ## Credits and license
 
 Pirouette is built on [Bufferless](https://github.com/veyzyn/bufferless) by veyzyn (MIT): the capture, encoding, audio and MP4 writer come from there. [MIT](LICENSE).
+
+The window uses the [Inter](https://github.com/rsms/inter) typeface under the SIL Open Font License ([OFL.txt](crates/pirouette-ui/assets/fonts/OFL.txt)).

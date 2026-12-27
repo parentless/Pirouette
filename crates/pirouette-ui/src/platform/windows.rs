@@ -3,6 +3,7 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -17,14 +18,17 @@ use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
 };
 use windows::Win32::System::Ole::CF_HDROP;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+};
 use windows::Win32::UI::Shell::{
     DROPFILES, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
     SHFILEOPSTRUCTW, SHFileOperationW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, PostMessageW, RegisterWindowMessageW, SPI_GETCLIENTAREAANIMATION,
-    SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    FindWindowW, GetWindowThreadProcessId, PostMessageW, RegisterWindowMessageW,
+    SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SystemParametersInfoW, WM_CLOSE,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -184,4 +188,52 @@ pub fn notify_reload() {
 /// False when the recorder couldn't be reached.
 pub fn show_recorder_settings() -> bool {
     post_recorder("Pirouette.ShowSettings")
+}
+
+pub const CAN_UPDATE: bool = true;
+
+/// Windows' own curl, by full path: a bare name would look beside the exe
+/// (often the Downloads folder) first.
+pub fn curl() -> Command {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let mut c = Command::new(PathBuf::from(root).join(r"System32\curl.exe"));
+    c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash.
+    c
+}
+
+/// Ask a running recorder to quit, as closing it from the tray would (a
+/// recording in progress is finished first), and wait until it has.
+/// Ok(true) = there was one.
+fn close_recorder() -> Result<bool, String> {
+    const STUCK: &str = "Quit Pirouette from the tray and start it again to finish";
+    unsafe {
+        let Ok(hwnd) = FindWindowW(w!("Pirouette.Recorder"), None) else {
+            return Ok(false);
+        };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, false, pid).map_err(|_| STUCK)?;
+        let asked = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok();
+        // WAIT_OBJECT_0: the process is gone, and its single-instance mutex with it.
+        let gone = asked && WaitForSingleObject(process, 30_000).0 == 0;
+        let _ = CloseHandle(process);
+        if gone { Ok(true) } else { Err(STUCK.into()) }
+    }
+}
+
+/// Start the freshly installed `exe` in place of what is running now. The
+/// caller quits this window afterwards.
+pub fn restart(exe: &Path) -> Result<(), String> {
+    let had_recorder = close_recorder()?;
+    let start = |args: &[&str]| Command::new(exe).args(args).spawn().map(|_| ()).map_err(|e| e.to_string());
+    if had_recorder {
+        start(&[])?;
+    }
+    // Let go of the one-window mutex, or the new window would refuse to open.
+    if let Some(&handle) = INSTANCE_MUTEX.get() {
+        unsafe {
+            let _ = CloseHandle(HANDLE(handle as *mut c_void));
+        }
+    }
+    start(&["--ui"])
 }

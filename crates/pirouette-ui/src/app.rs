@@ -26,6 +26,7 @@ use crate::library;
 use crate::msg::{Finished, Msg, SaveKind};
 use crate::platform;
 use crate::search::SearchField;
+use crate::update;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -95,6 +96,9 @@ pub struct PirouetteApp {
     pub tab: Tab,
     pub config: Config,
     pub status: Option<RecorderStatus>,
+    pub update: update::State,
+    /// The installed exe, waiting for a restart.
+    update_exe: Option<PathBuf>,
     pub clips: Vec<ClipInfo>,
     pub loaded: bool,
     pub filter: String,
@@ -187,6 +191,8 @@ impl PirouetteApp {
             tab: Tab::Clips,
             config,
             status: None,
+            update: update::State::Idle,
+            update_exe: None,
             clips: Vec::new(),
             loaded: false,
             filter: library::ALL.into(),
@@ -399,6 +405,25 @@ impl PirouetteApp {
                     self.evict_thumbs(cx);
                 }
             }
+            Msg::UpdateChecked(result) => {
+                self.update = match result {
+                    Ok(Some(version)) => update::State::Available(version),
+                    Ok(None) => update::State::UpToDate,
+                    Err(e) => update::State::Failed(e),
+                };
+            }
+            Msg::UpdateInstalled(result) => match result {
+                Ok(exe) => {
+                    self.update_exe = Some(exe);
+                    self.update = update::State::Ready;
+                    self.restart_to_update(cx);
+                }
+                Err(e) => self.update = update::State::Failed(e),
+            },
+            Msg::Restarted(result) => match result {
+                Ok(()) => cx.quit(),
+                Err(e) => self.update = update::State::Failed(e),
+            },
             Msg::Toast { text, error } => self.say(text, error, cx),
             Msg::Progress { key, p, note } => {
                 if let Some(j) = self.jobs.get_mut(&key) {
@@ -912,6 +937,36 @@ impl PirouetteApp {
             Ok(()) => platform::notify_reload(),
             Err(e) => jobs::toast(tx, format!("Couldn't save settings: {e}"), true),
         });
+    }
+
+    pub fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        self.update = update::State::Checking;
+        jobs::spawn(&self.tx, "update-check", |tx| {
+            let _ = tx.send(Msg::UpdateChecked(update::check()));
+        });
+        cx.notify();
+    }
+
+    pub fn install_update(&mut self, cx: &mut Context<Self>) {
+        let update::State::Available(version) = self.update.clone() else { return };
+        self.update = update::State::Installing(version.clone());
+        jobs::spawn(&self.tx, "update-install", move |tx| {
+            let _ = tx.send(Msg::UpdateInstalled(update::install(&version)));
+        });
+        cx.notify();
+    }
+
+    /// Restarting would cut off a compression or a save, so those finish first.
+    pub fn restart_to_update(&mut self, cx: &mut Context<Self>) {
+        if !self.jobs.is_empty() || self.editor.as_ref().is_some_and(|e| e.busy.is_some()) {
+            return;
+        }
+        let Some(exe) = self.update_exe.clone() else { return };
+        self.update = update::State::Restarting;
+        jobs::spawn(&self.tx, "update-restart", move |tx| {
+            let _ = tx.send(Msg::Restarted(platform::restart(&exe)));
+        });
+        cx.notify();
     }
 
     pub fn open_full_settings(&mut self, cx: &mut Context<Self>) {

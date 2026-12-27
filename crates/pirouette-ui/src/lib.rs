@@ -20,6 +20,7 @@ mod squeeze;
 mod theme;
 mod timeline;
 mod trace;
+mod update;
 mod view;
 mod view_clips;
 mod view_editor;
@@ -52,6 +53,7 @@ pub fn run() {
     if !platform::single_instance() {
         return;
     }
+    update::clean_up();
     backend::init();
     trace::init();
     anim::set_reduced_motion(platform::reduced_motion());

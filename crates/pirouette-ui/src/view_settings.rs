@@ -6,10 +6,11 @@ use gpui::{Context, Div, FontWeight, Window, div, px};
 
 use crate::app::PirouetteApp;
 use crate::theme::*;
+use crate::update;
 use crate::widgets::{Look, Tnum, action, segment_option, segmented, toggle};
 
 /// A label with its explanation, and a control on the right.
-pub fn option(title: &'static str, note: impl Into<gpui::SharedString>, narrow: bool) -> Div {
+pub fn option(title: impl Into<gpui::SharedString>, note: impl Into<gpui::SharedString>, narrow: bool) -> Div {
     div()
         .flex_none()
         .flex()
@@ -24,7 +25,7 @@ pub fn option(title: &'static str, note: impl Into<gpui::SharedString>, narrow: 
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                .child(div().font_weight(FontWeight::MEDIUM).child(title.into()))
                 .child(div().mt(px(1.)).text_size(px(12.5)).text_color(c(DIM)).child(note.into())),
         )
 }
@@ -134,5 +135,45 @@ impl PirouetteApp {
                             .child("Hotkeys, audio and folders live there."),
                     ),
             )
+            .child(group("Updates"))
+            .child(self.render_update(narrow, cx))
+    }
+
+    fn render_update(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
+        use update::State;
+        let title = match update::VERSION {
+            Some(v) => format!("Version {v}"),
+            None => "Development build".to_string(),
+        };
+        let note: gpui::SharedString = match &self.update {
+            State::Idle => "See whether a newer Pirouette is out.".into(),
+            State::Checking => "Checking…".into(),
+            State::UpToDate => "You're on the newest version.".into(),
+            State::Available(v) => {
+                format!("Version {v} is out. Installing restarts Pirouette, so the replay buffer starts over.").into()
+            }
+            State::Installing(v) => format!("Downloading {v}…").into(),
+            State::Ready => "Installed. Restart once the current job is done.".into(),
+            State::Restarting => "Restarting…".into(),
+            State::Failed(why) => format!("Update failed: {why}").into(),
+        };
+        let (label, enabled) = match &self.update {
+            State::Idle | State::UpToDate | State::Failed(_) => ("Check for updates", true),
+            State::Checking => ("Checking…", false),
+            State::Available(_) => ("Install and restart", true),
+            State::Installing(_) => ("Installing…", false),
+            State::Ready => ("Restart now", true),
+            State::Restarting => ("Restarting…", false),
+        };
+        option(title, note, narrow).child(
+            action("update", label, None, Look::Mid, enabled, false).on_click(cx.listener(|this, _, _, cx| {
+                match this.update {
+                    State::Idle | State::UpToDate | State::Failed(_) => this.check_for_updates(cx),
+                    State::Available(_) => this.install_update(cx),
+                    State::Ready => this.restart_to_update(cx),
+                    State::Checking | State::Installing(_) | State::Restarting => {}
+                }
+            })),
+        )
     }
 }
