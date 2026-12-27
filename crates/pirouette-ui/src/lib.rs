@@ -16,6 +16,7 @@ mod library;
 mod msg;
 mod platform;
 mod playclock;
+mod player;
 mod search;
 mod squeeze;
 mod theme;

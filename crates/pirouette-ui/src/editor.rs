@@ -4,14 +4,16 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::time::Instant;
 
 use pirouette_core::clips::ClipInfo;
 use pirouette_core::discord;
 use pirouette_core::mp4::{Probe, TrimRange};
 use gpui::{Bounds, Pixels, RenderImage};
 
-use crate::jobs::{self, PreviewCmd, Tx};
+use crate::jobs::{self, Tx};
 use crate::msg::SaveKind;
+use crate::player::{Player, Tick};
 use crate::timeline::{self, Grab};
 
 pub const STRIP_CELLS: usize = 12;
@@ -35,7 +37,10 @@ pub struct Editor {
     pub bounds: Rc<Cell<Bounds<Pixels>>>,
     tx: Tx,
     stop: Arc<AtomicBool>,
-    prev_tx: Sender<PreviewCmd>,
+    player: Player,
+    opened: Instant,
+    /// A refresh callback is on its way (see `follow_playback`).
+    pub following: bool,
     est_tx: Sender<(f64, f64)>,
 }
 
@@ -49,11 +54,11 @@ impl Editor {
     pub fn open(tx: &Tx, ver: u64, clip: ClipInfo) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let duration = clip.duration_secs.max(0.0);
-        let prev_tx = jobs::spawn_preview(tx, ver, clip.path.clone(), stop.clone());
+        let mut player = Player::open(tx, ver, clip.path.clone());
         crate::trace::watchdog(stop.clone());
         let est_tx = jobs::spawn_estimator(tx, ver, clip.path.clone());
         jobs::probe(tx, ver, clip.path.clone());
-        let _ = prev_tx.send(PreviewCmd::Seek(0.0));
+        player.seek(0.0);
         Self {
             ver,
             probe: None,
@@ -70,7 +75,9 @@ impl Editor {
             bounds: Rc::new(Cell::new(Bounds::default())),
             tx: tx.clone(),
             stop,
-            prev_tx,
+            player,
+            opened: Instant::now(),
+            following: false,
             est_tx,
             clip,
         }
@@ -128,41 +135,43 @@ impl Editor {
     pub fn seek(&mut self, t: f64) {
         self.playhead = timeline::within(t, self.start, self.end);
         self.playing = false;
-        let _ = self.prev_tx.send(PreviewCmd::Seek(self.playhead));
+        self.player.seek(self.playhead);
     }
 
     pub fn toggle_play(&mut self) {
         if self.playing {
             self.playing = false;
-            let _ = self.prev_tx.send(PreviewCmd::Pause);
+            return;
+        }
+        if self.player.broken() {
             return;
         }
         if self.playhead < self.start || self.playhead >= self.end - 0.05 {
             self.playhead = self.start;
         }
         self.playing = true;
-        let _ = self.prev_tx.send(PreviewCmd::Play(self.playhead));
+        self.player.play(self.playhead);
     }
 
-    /// A decoded frame arrived. While playing it moves the playhead and loops
-    /// at the end handle.
-    pub fn on_frame(&mut self, t: f64, img: Arc<RenderImage>) -> Option<Arc<RenderImage>> {
-        let old = self.frame.replace(img);
-        if self.playing {
-            self.playhead = t;
-            if t >= self.end {
-                self.playhead = self.start;
-                let _ = self.prev_tx.send(PreviewCmd::Play(self.start));
+    /// The picture for a seek arrived. Returns the one to free.
+    pub fn on_frame(&mut self, img: Arc<RenderImage>) -> Option<Arc<RenderImage>> {
+        // A late one: playback has begun meanwhile.
+        if self.playing { Some(img) } else { self.frame.replace(img) }
+    }
+
+    /// The monitor refreshes: show the frame that's due, and loop at the end
+    /// handle. Returns whether anything changed, and the picture to free.
+    pub fn on_refresh(&mut self) -> (bool, Option<Arc<RenderImage>>) {
+        let (t, old) = match self.player.tick(self.opened.elapsed().as_secs_f64()) {
+            Tick::Same => return (false, None),
+            Tick::Show(t, img) if t < self.end => (t, self.frame.replace(img)),
+            Tick::Show(..) | Tick::Ended => {
+                self.player.play(self.start);
+                (self.start, None)
             }
-        }
-        old
-    }
-
-    pub fn on_ended(&mut self) {
-        if self.playing {
-            self.playhead = self.start;
-            let _ = self.prev_tx.send(PreviewCmd::Play(self.start));
-        }
+        };
+        self.playhead = t;
+        (true, old)
     }
 
     pub fn set_start(&mut self, t: f64) {
@@ -188,7 +197,7 @@ impl Editor {
         match timeline::hit_test(x, sx, ex) {
             Grab::Start => {
                 self.drag = Some((Grab::Start, t - self.start));
-                let _ = self.prev_tx.send(PreviewCmd::Seek(self.start));
+                self.player.seek(self.start);
                 self.playing = false;
             }
             Grab::End => {

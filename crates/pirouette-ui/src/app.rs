@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering, Ordering::Relaxed};
 use async_channel::Receiver;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,7 @@ use crate::library;
 use crate::msg::{Finished, Msg, SaveKind};
 use crate::platform;
 use crate::search::SearchField;
+use crate::trace;
 use crate::update;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -332,13 +333,11 @@ impl PirouetteApp {
     /// True while something on screen is animating and needs a frame every tick.
     pub fn busy(&self) -> bool {
         !self.jobs.is_empty()
-            || self.editor.as_ref().is_some_and(|e| e.playing || e.drag.is_some() || e.busy.is_some())
+            || self.editor.as_ref().is_some_and(|e| e.drag.is_some() || e.busy.is_some())
     }
 
     /// Handle messages, advance progress bars. Returns true while animating.
     fn tick(&mut self, rx: &Receiver<Msg>, first: Option<Msg>, cx: &mut Context<Self>) -> bool {
-        crate::trace::HEARTBEAT.store(crate::trace::now_ms(), std::sync::atomic::Ordering::Relaxed);
-        crate::trace::PLAYING.store(self.editor.as_ref().is_some_and(|e| e.playing), std::sync::atomic::Ordering::Relaxed);
         let mut dirty = false;
         for m in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
             dirty |= self.handle(m, cx);
@@ -447,23 +446,18 @@ impl PirouetteApp {
                     }
                 }
             }
-            Msg::EditorFrame { ver, t, img } => {
-                crate::trace::HANDLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // Only this thread decrements, so check-then-subtract can't underflow.
-                if crate::trace::IN_FLIGHT.load(std::sync::atomic::Ordering::Relaxed) > 0 {
-                    crate::trace::IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                if let Some(e) = self.editor.as_mut().filter(|e| e.ver == ver) {
-                    if let Some(old) = e.on_frame(t, img) {
-                        gfx::retire(old, cx);
-                    }
-                } else {
-                    gfx::retire(img, cx);
+            Msg::EditorFrame { ver, img } => {
+                let old = match self.editor.as_mut().filter(|e| e.ver == ver) {
+                    Some(e) => e.on_frame(img),
+                    None => Some(img),
+                };
+                if let Some(old) = old {
+                    gfx::retire(old, cx);
                 }
             }
-            Msg::EditorEnded { ver } => {
+            Msg::EditorFailed { ver } => {
                 if let Some(e) = self.editor.as_mut().filter(|e| e.ver == ver) {
-                    e.on_ended();
+                    e.playing = false;
                 }
             }
             Msg::EditorStrip { ver, i, img } => {
@@ -833,6 +827,36 @@ impl PirouetteApp {
         self.editor_scroll.set_offset(Default::default());
         self.editor = Some(Editor::open(&self.tx, ver, clip));
         cx.notify();
+    }
+
+    /// While a clip plays, look for the next picture at every monitor refresh,
+    /// and render only when there is one. Called from every render.
+    pub fn follow_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let playing = self.editor.as_ref().is_some_and(|e| e.playing);
+        trace::HEARTBEAT.store(trace::now_ms(), Relaxed);
+        trace::PLAYING.store(playing, Relaxed);
+        let Some(e) = self.editor.as_mut().filter(|e| e.playing && !e.following) else { return };
+        e.following = true;
+        let ver = e.ver;
+        let this = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = this.update(cx, |app, cx| app.on_refresh(ver, window, cx));
+        });
+    }
+
+    fn on_refresh(&mut self, ver: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(e) = self.editor.as_mut().filter(|e| e.ver == ver) else { return };
+        e.following = false;
+        if e.playing {
+            let (changed, old) = e.on_refresh();
+            if let Some(old) = old {
+                gfx::retire(old, cx);
+            }
+            if changed {
+                cx.notify();
+            }
+        }
+        self.follow_playback(window, cx);
     }
 
     pub fn close_editor(&mut self, cx: &mut Context<Self>) {

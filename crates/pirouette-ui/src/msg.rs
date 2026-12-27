@@ -36,8 +36,9 @@ pub enum Msg {
     /// A new hero picture; the `steps` frames of its dissolve follow one by one.
     Hero { ver: u64, missing: bool, steps: u32, frames: Receiver<crate::hero::HeroFrame> },
     EditorProbe { ver: u64, result: Result<Probe, String> },
-    EditorFrame { ver: u64, t: f64, img: Arc<RenderImage> },
-    EditorEnded { ver: u64 },
+    EditorFrame { ver: u64, img: Arc<RenderImage> },
+    /// The preview can't go on; a toast says why.
+    EditorFailed { ver: u64 },
     EditorStrip { ver: u64, i: usize, img: Arc<RenderImage> },
     EditorEstimate { ver: u64, start: f64, end: f64, size: u64 },
     EditorSaved { ver: u64, kind: SaveKind, result: Result<PathBuf, String> },

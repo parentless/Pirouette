@@ -1,13 +1,13 @@
-//! Background work: thumbnails, the editor's preview/strip/estimate threads,
+//! Background work: thumbnails, the editor's strip/estimate threads,
 //! trimming and the compress-for-Discord flow. Every thread reports back with
 //! a `Msg`; panics and errors become toasts instead of taking the window down.
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::SystemTime;
 
 use pirouette_core::discord::LIMIT_BYTES;
 use pirouette_core::mp4::TrimRange;
@@ -17,7 +17,6 @@ use image::{Frame, RgbaImage};
 use crate::backend::{self, CompressJob, PreviewHandle, Rgba};
 use crate::msg::{Finished, Msg, SaveKind};
 use crate::platform;
-use crate::playclock::PlayClock;
 use crate::squeeze;
 
 /// Sends messages to the window. Unbounded and async-aware on the receiving
@@ -228,104 +227,6 @@ fn compress_flow(tx: &Tx, req: &CompressReq, cancel: &AtomicBool) -> Result<Fini
 
 // ----------------------------------------------------------------- editor
 
-#[derive(Clone, Copy, Debug)]
-pub enum PreviewCmd {
-    Seek(f64),
-    Play(f64),
-    Pause,
-}
-
-/// Owns the editor's Preview. Seeks are coalesced; playing is real time.
-pub fn spawn_preview(tx: &Tx, ver: u64, path: PathBuf, stop: Arc<AtomicBool>) -> Sender<PreviewCmd> {
-    let (ctx, rx) = channel::<PreviewCmd>();
-    spawn(tx, "preview", move |tx| preview_loop(tx, ver, &path, rx, &stop));
-    ctx
-}
-
-fn send_frame(tx: &Tx, ver: u64, t: f64, rgba: Rgba) {
-    use std::sync::atomic::Ordering::Relaxed;
-    if let Some(img) = to_image(rgba) {
-        crate::trace::IN_FLIGHT.fetch_add(1, Relaxed);
-        crate::trace::SENT.fetch_add(1, Relaxed);
-        let _ = tx.send(Msg::EditorFrame { ver, t, img });
-    }
-}
-
-/// If the window is this many pictures behind, skip frames instead of piling up.
-const MAX_IN_FLIGHT: usize = 2;
-
-fn preview_loop(tx: &Tx, ver: u64, path: &Path, rx: Receiver<PreviewCmd>, stop: &AtomicBool) {
-    let mut pv = match PreviewHandle::open(path, 720) {
-        Ok(p) => p,
-        Err(e) => return toast(tx, format!("Can't preview this clip: {e}"), true),
-    };
-    let epoch = Instant::now();
-    let now = || epoch.elapsed().as_secs_f64();
-    let mut playing: Option<PlayClock> = None;
-    // A command that came in while waiting to show a frame.
-    let mut early: Option<PreviewCmd> = None;
-    while !stop.load(Ordering::Relaxed) {
-        let mut cmd = early.take();
-        if playing.is_none() && cmd.is_none() {
-            match rx.recv() {
-                Ok(c) => cmd = Some(c),
-                Err(_) => return,
-            }
-        }
-        while let Ok(c) = rx.try_recv() {
-            cmd = Some(c);
-        }
-        match cmd {
-            Some(PreviewCmd::Seek(t)) => {
-                playing = None;
-                match pv.frame_at(t) {
-                    Ok(f) => send_frame(tx, ver, t, f),
-                    Err(e) => toast(tx, format!("Preview failed: {e}"), true),
-                }
-            }
-            Some(PreviewCmd::Play(t)) => match pv.frame_at(t) {
-                Ok(f) => {
-                    send_frame(tx, ver, t, f);
-                    playing = Some(PlayClock::start(now(), t));
-                }
-                Err(e) => toast(tx, format!("Preview failed: {e}"), true),
-            },
-            Some(PreviewCmd::Pause) => playing = None,
-            None => {}
-        }
-        let Some(clock) = playing.as_mut() else { continue };
-        let started = Instant::now();
-        let next = pv.next_frame(|t| clock.wants(now(), t));
-        crate::trace::MAX_DECODE_MS.fetch_max(started.elapsed().as_millis() as u64, Ordering::Relaxed);
-        crate::trace::SLIPS.fetch_add(std::mem::take(&mut clock.slips), Ordering::Relaxed);
-        match next {
-            Ok(Some((_, None))) => {} // not needed
-            Ok(Some((t, Some(f)))) => {
-                match rx.recv_timeout(Duration::from_secs_f64(clock.wait(now(), t))) {
-                    Ok(c) => {
-                        early = Some(c);
-                        continue;
-                    }
-                    Err(RecvTimeoutError::Disconnected) => return,
-                    Err(RecvTimeoutError::Timeout) => {}
-                }
-                if crate::trace::IN_FLIGHT.load(Ordering::Relaxed) < MAX_IN_FLIGHT {
-                    send_frame(tx, ver, t, f);
-                }
-            }
-            Ok(None) => {
-                playing = None;
-                let _ = tx.send(Msg::EditorEnded { ver });
-            }
-            Err(e) => {
-                playing = None;
-                toast(tx, format!("Playback stopped: {e}"), true);
-                let _ = tx.send(Msg::EditorEnded { ver });
-            }
-        }
-    }
-}
-
 /// Fills the timeline strip with evenly spaced frames, left to right.
 pub fn spawn_strip(tx: &Tx, ver: u64, path: PathBuf, duration: f64, n: usize, stop: Arc<AtomicBool>) {
     spawn(tx, "strip", move |tx| {
@@ -416,54 +317,4 @@ pub fn trim_then_compress(tx: &Tx, path: PathBuf, range: TrimRange, cancel: Arc<
             }
         }
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::Ordering::Relaxed;
-
-    #[test]
-    fn plays_pauses_and_skips() {
-        backend::use_demo();
-        let (tx, rx) = Tx::channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        // The demo player only needs a file that exists.
-        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-        let cmd = spawn_preview(&tx, 1, file, stop.clone());
-        // Take what arrives for `ms`, like the window does.
-        let watch = |ms: u64| {
-            let until = Instant::now() + Duration::from_millis(ms);
-            let mut times = vec![];
-            while Instant::now() < until {
-                while let Ok(m) = rx.try_recv() {
-                    match m {
-                        Msg::EditorFrame { t, .. } => {
-                            crate::trace::IN_FLIGHT.fetch_sub(1, Relaxed);
-                            times.push(t);
-                        }
-                        Msg::Toast { text, .. } => panic!("{text}"),
-                        _ => {}
-                    }
-                }
-                thread::sleep(Duration::from_millis(4));
-            }
-            times
-        };
-        cmd.send(PreviewCmd::Play(2.0)).unwrap();
-        let first = watch(1000);
-        assert!(first.len() >= 8, "{} pictures in a second", first.len());
-        assert!(first.windows(2).all(|w| w[1] > w[0]), "{first:?}");
-        assert!(watch(500).len() >= 4, "it stopped");
-        cmd.send(PreviewCmd::Pause).unwrap();
-        watch(200);
-        assert_eq!(watch(300), Vec::<f64>::new());
-        // Skip somewhere else and play on from there.
-        cmd.send(PreviewCmd::Seek(5.0)).unwrap();
-        assert_eq!(watch(1000), [5.0]);
-        cmd.send(PreviewCmd::Play(5.0)).unwrap();
-        let again = watch(1000);
-        assert!(again.len() >= 8 && again.iter().all(|t| (5.0..6.5).contains(t)), "{again:?}");
-        stop.store(true, Relaxed);
-    }
 }

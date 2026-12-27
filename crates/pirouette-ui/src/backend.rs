@@ -156,7 +156,7 @@ impl PreviewHandle {
             Self::Real(p) => p.frame_at(secs),
             Self::Demo { duration, next, w } => {
                 std::thread::sleep(Duration::from_millis(15));
-                *next = secs + 1.0 / 30.0;
+                *next = secs + 1.0 / 60.0;
                 Ok(demo::frame(secs, *duration, *w))
             }
         }
@@ -170,7 +170,7 @@ impl PreviewHandle {
                     return Ok(None);
                 }
                 let t = *next;
-                *next += 1.0 / 30.0;
+                *next += 1.0 / 60.0;
                 Ok(Some((t, want(t).then(|| demo::frame(t, *duration, *w)))))
             }
         }

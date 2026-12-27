@@ -163,7 +163,9 @@ fn step_menu(from: Option<usize>, dir: i32, enabled: impl Fn(usize) -> bool) -> 
 
 impl Render for PirouetteApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::gfx::begin_frame(window, cx);
+        let playing = self.editor.as_ref().is_some_and(|e| e.playing);
+        crate::gfx::begin_frame(playing, window, cx);
+        self.follow_playback(window, cx);
         self.count_render();
         let w = f32::from(window.viewport_size().width);
         self.view_h = f32::from(window.viewport_size().height);

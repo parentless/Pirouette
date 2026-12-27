@@ -3,18 +3,17 @@
 //! opens, so it costs nothing the rest of the time.
 use std::io::Write;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 static START: OnceLock<Instant> = OnceLock::new();
 
-/// Milliseconds (since start) of the last time the UI loop ran.
+/// Milliseconds (since start) of the last refresh of the playing window.
 pub static HEARTBEAT: AtomicU64 = AtomicU64::new(0);
 pub static PLAYING: AtomicBool = AtomicBool::new(false);
-/// Preview frames sent to the window but not yet handled by it.
-pub static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
-pub static SENT: AtomicU64 = AtomicU64::new(0);
-pub static HANDLED: AtomicU64 = AtomicU64::new(0);
+/// Pictures put on screen, and ones that were ready but came too late.
+pub static SHOWN: AtomicU64 = AtomicU64::new(0);
+pub static SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// Slowest decode+convert of a frame since the last log line, ms.
 pub static MAX_DECODE_MS: AtomicU64 = AtomicU64::new(0);
 /// Times playback slowed down because decoding couldn't keep up.
@@ -39,7 +38,7 @@ pub fn init() {
 }
 
 /// Runs while an editor is open. While a clip plays it logs a line a second
-/// and reports if the UI loop stops answering.
+/// and reports if the window stops refreshing.
 pub fn watchdog(stop: std::sync::Arc<AtomicBool>) {
     let _ = std::thread::Builder::new().name("watchdog".into()).spawn(move || {
         let mut stalled = false;
@@ -53,18 +52,17 @@ pub fn watchdog(stop: std::sync::Arc<AtomicBool>) {
             let quiet = now_ms().saturating_sub(HEARTBEAT.load(Relaxed));
             if quiet > 1500 && !stalled {
                 stalled = true;
-                log(&format!("UI loop has not run for {quiet} ms while playing (frames in flight: {})", IN_FLIGHT.load(Relaxed)));
+                log(&format!("window has not refreshed for {quiet} ms while playing"));
             } else if quiet <= 1500 && stalled {
                 stalled = false;
-                log("UI loop is running again");
+                log("window is refreshing again");
             }
             if last_line.elapsed() >= Duration::from_secs(1) {
                 last_line = Instant::now();
                 log(&format!(
-                    "playing: sent {} handled {} in-flight {} slowest decode {} ms, waited for the decoder {} times",
-                    SENT.load(Relaxed),
-                    HANDLED.load(Relaxed),
-                    IN_FLIGHT.load(Relaxed),
+                    "playing: shown {} skipped {}, slowest decode {} ms, waited for the decoder {} times",
+                    SHOWN.swap(0, Relaxed),
+                    SKIPPED.swap(0, Relaxed),
                     MAX_DECODE_MS.swap(0, Relaxed),
                     SLIPS.swap(0, Relaxed)
                 ));

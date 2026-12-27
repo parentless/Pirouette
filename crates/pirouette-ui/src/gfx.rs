@@ -87,8 +87,9 @@ pub fn retire(img: Arc<RenderImage>, cx: &mut App) {
 }
 
 /// Call first thing in every render: frees what is old enough, and asks for
-/// more renders while something is still waiting.
-pub fn begin_frame(window: &mut Window, cx: &mut App) {
+/// more renders while something is still waiting (not while a clip is
+/// `playing`: that renders again soon enough by itself).
+pub fn begin_frame(playing: bool, window: &mut Window, cx: &mut App) {
     let g = cx.default_global::<Gfx>();
     g.frame += 1;
     let free = std::mem::take(&mut g.waiting);
@@ -97,7 +98,7 @@ pub fn begin_frame(window: &mut Window, cx: &mut App) {
     for img in free {
         cx.drop_image(img, Some(window));
     }
-    if pending {
+    if pending && !playing {
         window.request_animation_frame();
     }
 }
