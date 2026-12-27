@@ -38,6 +38,8 @@ pub struct Config {
     pub gpu_priority: String,
     /// Skip duplicate frames and lower capture thread priority.
     pub low_impact: bool,
+    /// Start the recorder (just the tray icon) when the user signs in.
+    pub start_with_windows: bool,
     /// Open this window whenever the recorder starts (default: no, it starts in the tray).
     pub open_window_on_start: bool,
 }
@@ -50,6 +52,7 @@ fn default_config(home: Option<String>) -> Config {
         replay_seconds: 60,
         gpu_priority: "normal".into(),
         low_impact: false,
+        start_with_windows: false,
         open_window_on_start: false,
     }
 }
@@ -92,6 +95,11 @@ fn parse_config(cfg: &mut Config, text: &str) {
                     cfg.replay_seconds = n.clamp(5, 30 * 60);
                 }
             }
+            "start_with_windows" => match value {
+                "true" => cfg.start_with_windows = true,
+                "false" => cfg.start_with_windows = false,
+                _ => {}
+            },
             "open_window_on_start" => match value {
                 "true" => cfg.open_window_on_start = true,
                 "false" => cfg.open_window_on_start = false,
@@ -256,6 +264,18 @@ mod tests {
         let c = load_config(&d);
         assert_eq!(c.save_folder, PathBuf::from(r"C:\Users\you\Videos"));
         assert_eq!((c.theme.as_str(), c.replay_seconds, c.gpu_priority.as_str(), c.low_impact), ("system", 1800, "low", false));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn starting_with_windows_and_opening_the_window_are_separate() {
+        let d = tmp("startup");
+        let both = |c: Config| (c.start_with_windows, c.open_window_on_start);
+        assert_eq!(both(load_config(&d)), (false, false));
+        save_keys(&d, &[("start_with_windows", "true".into())]).unwrap();
+        assert_eq!(both(load_config(&d)), (true, false));
+        save_keys(&d, &[("start_with_windows", "false".into()), ("open_window_on_start", "true".into())]).unwrap();
+        assert_eq!(both(load_config(&d)), (false, true));
         let _ = std::fs::remove_dir_all(&d);
     }
 

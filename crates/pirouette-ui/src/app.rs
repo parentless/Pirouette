@@ -131,6 +131,7 @@ pub struct PirouetteApp {
     /// Hover progress of the red buttons.
     pub go_hover: HashMap<&'static str, Tween>,
     pub switch_low: Tween,
+    pub switch_boot: Tween,
     pub switch_open: Tween,
     pub segment: Tween,
     pub entrance: Entrance,
@@ -168,6 +169,7 @@ impl PirouetteApp {
         let subs = vec![
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
+                    this.reload_config();
                     this.rescan();
                     if !this.search.read(cx).focus.is_focused(window) {
                         window.focus(&this.focus);
@@ -185,6 +187,7 @@ impl PirouetteApp {
         let hero = HeroState::start(tx.clone(), backend::config_dir().join("thumbs"));
         let on = |v: bool| Tween::at(if v { 1.0 } else { 0.0 });
         let switch_low = on(config.low_impact);
+        let switch_boot = on(config.start_with_windows);
         let switch_open = on(config.open_window_on_start);
         let segment = Tween::at(priority_index(&config.gpu_priority));
         let mut app = Self {
@@ -222,6 +225,7 @@ impl PirouetteApp {
             hero,
             go_hover: HashMap::new(),
             switch_low,
+            switch_boot,
             switch_open,
             segment,
             entrance: Entrance { first_at: None, epoch: 0, epoch_at: None },
@@ -977,6 +981,36 @@ impl PirouetteApp {
         self.switch_low.retarget(Instant::now(), to, Duration::from_millis(200));
         self.save_setting("low_impact", self.config.low_impact.to_string());
         cx.notify();
+    }
+
+    pub fn toggle_start_with_windows(&mut self, cx: &mut Context<Self>) {
+        let on = !self.config.start_with_windows;
+        if !backend::set_autostart(on) {
+            self.say("Windows didn't let Pirouette change its startup entry", true, cx);
+            return;
+        }
+        self.config.start_with_windows = on;
+        self.switch_boot.retarget(Instant::now(), if on { 1.0 } else { 0.0 }, Duration::from_millis(200));
+        self.save_setting("start_with_windows", on.to_string());
+        cx.notify();
+    }
+
+    /// The recorder's own settings dialog may have changed things while this
+    /// window was in the background.
+    fn reload_config(&mut self) {
+        if backend::is_demo() {
+            return; // nothing is saved there
+        }
+        let new = backend::load_config();
+        if new == self.config {
+            return;
+        }
+        let at = |v: bool| Tween::at(if v { 1.0 } else { 0.0 });
+        self.switch_low = at(new.low_impact);
+        self.switch_boot = at(new.start_with_windows);
+        self.switch_open = at(new.open_window_on_start);
+        self.segment = Tween::at(priority_index(&new.gpu_priority));
+        self.config = new;
     }
 
     pub fn toggle_open_on_start(&mut self, cx: &mut Context<Self>) {

@@ -78,10 +78,11 @@ Nothing is re-encoded, so a trim is quick and looks exactly like the original. I
 ## Made to stay out of the way
 
 <p align="center">
-  <img src="docs/settings.webp" alt="Settings: GPU priority, low-impact mode, open on start, replay length and updates" width="860">
+  <img src="docs/settings.webp" alt="Settings: GPU priority, low-impact mode, startup switches, replay length and updates" width="860">
 </p>
 
 - **The window is optional.** It's the same exe, started a second time as its own process. Close it and it's gone from memory, while the recorder carries on. It never opens by itself unless you turn on **Open this window on start**.
+- **Starts with your PC, if you like.** **Start with Windows** puts Pirouette in the tray when you sign in, without opening the window.
 - **No hooks, no overlay.** The screen is captured with Windows Desktop Duplication and encoded on the graphics card. Nothing is injected into your game.
 - **You decide who goes first.** **GPU priority** and **Low-impact mode** set how much the recorder gives way to your game.
 - **Updates only when you ask.** **Check for updates** downloads the newest release, swaps the exe and restarts. Pirouette doesn't go online otherwise.

@@ -640,4 +640,21 @@ mod window_tests {
         cx.simulate_click(point(px(90.), px(TOP_H + 16.)), Default::default());
         assert_eq!(focus(cx), (false, true));
     }
+
+    #[gpui::test]
+    fn start_with_windows_leaves_opening_the_window_alone(cx: &mut TestAppContext) {
+        crate::backend::use_demo();
+        let (app, cx) = cx.add_window_view(|window, cx| PirouetteApp::new(window, cx));
+        let mut flip = || {
+            app.update(cx, |app, cx| {
+                let before = app.config.clone();
+                app.toggle_start_with_windows(cx);
+                assert_eq!(app.config.open_window_on_start, before.open_window_on_start);
+                assert_ne!(app.config.start_with_windows, before.start_with_windows);
+                assert_eq!(app.switch_boot.target() == 1.0, app.config.start_with_windows);
+            })
+        };
+        flip();
+        flip();
+    }
 }

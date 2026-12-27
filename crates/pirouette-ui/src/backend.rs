@@ -16,8 +16,10 @@ use pirouette_core::settings::{Config, RecorderStatus};
 pub use pirouette_media::{CompressJob, Rgba};
 
 static DEMO: OnceLock<bool> = OnceLock::new();
+static SET_AUTOSTART: OnceLock<fn(bool) -> bool> = OnceLock::new();
 
-pub fn init() {
+pub fn init(set_autostart: fn(bool) -> bool) {
+    let _ = SET_AUTOSTART.set(set_autostart);
     let on = std::env::var("PIROUETTE_DEMO").map(|v| !v.is_empty() && v != "0").unwrap_or(false);
     let _ = DEMO.set(on);
     if on {
@@ -47,6 +49,7 @@ pub fn load_config() -> Config {
             replay_seconds: 60,
             gpu_priority: "low".into(),
             low_impact: true,
+            start_with_windows: true,
             open_window_on_start: false,
         };
     }
@@ -58,6 +61,11 @@ pub fn save_keys(updates: &[(&str, String)]) -> io::Result<()> {
         return Ok(());
     }
     pirouette_core::settings::save_keys(&config_dir(), updates)
+}
+
+/// Start the recorder with Windows, or stop doing so.
+pub fn set_autostart(on: bool) -> bool {
+    is_demo() || SET_AUTOSTART.get().is_some_and(|set| set(on))
 }
 
 pub fn read_status() -> Option<RecorderStatus> {

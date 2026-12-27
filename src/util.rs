@@ -4,7 +4,7 @@ use crate::prelude::*;
 
 use crate::rt::OnceLock;
 
-use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, HWND};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_FILENAME, SND_MEMORY, SND_NODEFAULT};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -306,23 +306,33 @@ fn autostart_command(exe: &str) -> String {
     format!("\"{exe}\" {AUTOSTART_FLAG}")
 }
 
-pub fn set_autostart(enable: bool) {
-    let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+/// Points the startup entry at this exe. Returns whether that worked.
+pub fn write_autostart() -> bool {
+    let value = wide(&autostart_command(&crate::rt::path::current_exe()));
     unsafe {
-        if enable {
-            let value = wide(&autostart_command(&crate::rt::path::current_exe()));
-            let _ = RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                key,
-                w!("Pirouette"),
-                REG_SZ.0,
-                Some(value.as_ptr() as _),
-                (value.len() * 2) as u32,
-            );
-        } else {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, key, w!("Pirouette"));
-        }
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            w!("Pirouette"),
+            REG_SZ.0,
+            Some(value.as_ptr() as _),
+            (value.len() * 2) as u32,
+        )
+        .is_ok()
     }
+}
+
+/// The user switched "Start with Windows" on or off. Returns whether that worked.
+pub fn set_autostart(enable: bool) -> bool {
+    let delete = |key| match unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key, w!("Pirouette")) } {
+        ERROR_FILE_NOT_FOUND => true,
+        r => r.is_ok(),
+    };
+    if !enable {
+        return delete(w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"));
+    }
+    // Task Manager's "Disabled" is kept apart from the entry and would win.
+    delete(w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run")) && write_autostart()
 }
 
 #[cfg(test)]

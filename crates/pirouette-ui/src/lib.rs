@@ -50,13 +50,15 @@ pub(crate) fn has_inter() -> bool {
     HAS_INTER.load(Ordering::Relaxed)
 }
 
-/// Runs the window until it is closed.
-pub fn run() {
+/// Runs the window until it is closed. `set_autostart` adds or removes the
+/// Windows startup entry and says whether that worked; it's the recorder's own,
+/// so the switch also works while the recorder isn't running.
+pub fn run(set_autostart: fn(bool) -> bool) {
     if !platform::single_instance() {
         return;
     }
     update::clean_up();
-    backend::init();
+    backend::init(set_autostart);
     trace::init();
     anim::set_reduced_motion(platform::reduced_motion());
 

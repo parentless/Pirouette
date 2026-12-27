@@ -44,7 +44,7 @@ fn group(name: &'static str) -> Div {
 impl PirouetteApp {
     pub fn render_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
-        if !(self.segment.done(now) && self.switch_low.done(now) && self.switch_open.done(now)) {
+        if !(self.segment.done(now) && self.switch_low.done(now) && self.switch_boot.done(now) && self.switch_open.done(now)) {
             window.request_animation_frame();
         }
         let narrow = self.narrow;
@@ -97,8 +97,19 @@ impl PirouetteApp {
             .child(group("Startup"))
             .child(
                 option(
+                    "Start with Windows",
+                    "Starts in the tray when you sign in, without opening this window.",
+                    narrow,
+                )
+                .child(
+                    toggle("start-with-windows", self.switch_boot.value(now))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_start_with_windows(cx))),
+                ),
+            )
+            .child(
+                option(
                     "Open this window on start",
-                    "Off: Pirouette starts quietly in the tray and records. On: this window opens every time it starts.",
+                    "Also opens this window every time Pirouette starts, instead of only the tray icon.",
                     narrow,
                 )
                 .child(

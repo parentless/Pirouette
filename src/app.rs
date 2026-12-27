@@ -160,7 +160,7 @@ pub fn run(first_run: bool) {
         if cfg.start_with_windows {
             // Re-point the startup entry at this exe in case it was moved or
             // replaced by a newer build somewhere else.
-            util::set_autostart(true);
+            util::write_autostart();
         }
         if first_run {
             let _ = cfg.save();
@@ -565,8 +565,8 @@ impl App {
         if hotkeys(&old) != hotkeys(&self.cfg) || !self.hotkey_ok || !self.record_hotkey_ok {
             self.register_hotkeys();
         }
-        if old.start_with_windows != self.cfg.start_with_windows {
-            util::set_autostart(self.cfg.start_with_windows);
+        if old.start_with_windows != self.cfg.start_with_windows && !util::set_autostart(self.cfg.start_with_windows) {
+            log!("couldn't change the Windows startup entry");
         }
         if old.theme != self.cfg.theme {
             theme::set_menu_theme(theme::is_dark(self.cfg.theme));

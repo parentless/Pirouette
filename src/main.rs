@@ -53,7 +53,7 @@ fn main() {
     // recorder stays tiny while the window is closed.
     #[cfg(all(feature = "window", not(feature = "nostd")))]
     if std::env::args().any(|a| a == "--ui") {
-        pirouette_ui::run();
+        pirouette_ui::run(util::set_autostart);
         return;
     }
     unsafe {
