@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use pirouette_core::clips::ClipInfo;
 
 pub const ALL: &str = "All";
-pub const CARD_MIN_W: f32 = 148.0;
+pub const CARD_MIN_W: f32 = 190.0;
 pub const GAP_X: f32 = 14.0;
 pub const GAP_Y: f32 = 18.0;
 /// Everything under a card's picture: gap, bar, gap, title, details.
@@ -26,7 +26,7 @@ pub fn visible(clips: &[ClipInfo], filter: &str, query: &str) -> Vec<usize> {
         .collect()
 }
 
-/// CSS `repeat(auto-fill, minmax(148px, 1fr))`: how many columns fit.
+/// How many columns fit with the usual clip names ("valorant 2026-12-26 20-31-44") uncut.
 pub fn columns(avail_w: f32) -> usize {
     (((avail_w + GAP_X) / (CARD_MIN_W + GAP_X)).floor() as usize).max(1)
 }
@@ -110,9 +110,10 @@ mod tests {
     #[test]
     fn grid_columns() {
         // The default window leaves 626 px of grid.
+        // A new window (1120 wide), and the 860 it used to be.
+        assert_eq!(columns(886.0), 4);
         assert_eq!(columns(626.0), 3);
         assert_eq!(columns(100.0), 1);
-        assert_eq!(columns(634.0), 4);
         let w = card_width(626.0, 3);
         assert!((w - 199.333).abs() < 0.01);
         assert_eq!(card_height(240.0), 135.0 + META_H);

@@ -53,7 +53,7 @@ Nothing is re-encoded, so a trim is quick and looks exactly like the original. I
 ## Right-click, done
 
 <p align="center">
-  <img src="docs/menu.webp" alt="Right-click menu on a clip: Play, Edit, Show in folder, Compress for Discord, Copy file, Delete" width="678">
+  <img src="docs/menu.webp" alt="Right-click menu on a clip: Play, Edit, Show in folder, Compress for Discord, Copy file, Delete" width="720">
 </p>
 
 **Compress for Discord** gets a clip under 50 MB. If it already fits, it's copied as it is. If not, it's re-encoded at the best quality that fits. That does cost some quality, and more so for long clips. Trimming first helps, and the editor can do both in one go.

@@ -67,7 +67,10 @@ pub fn run(set_autostart: fn(bool) -> bool) {
             Ok(()) => HAS_INTER.store(true, Ordering::Relaxed),
             Err(e) => trace::log(&format!("couldn't load the Inter font: {e}")),
         }
-        let mut bounds = Bounds::centered(None, size(px(860.), px(760.)), cx);
+        // Wide enough for four clips in a row, but never larger than the screen.
+        let screen = cx.primary_display().map_or(size(px(1920.), px(1080.)), |d| d.bounds().size);
+        let room = size(screen.width - px(40.), screen.height - px(80.));
+        let mut bounds = Bounds::centered(None, size(px(1120.), px(760.)).min(&room), cx);
         // Demo only: park the window at x,y so a stray pointer doesn't hover it while screenshotting.
         if let Some((x, y)) = std::env::var("PIROUETTE_DEMO_POS").ok().and_then(|v| {
             let (a, b) = v.split_once(',')?;
