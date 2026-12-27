@@ -28,6 +28,7 @@ pub enum Msg {
     Toast { text: String, error: bool },
     Progress { key: PathBuf, p: f32, note: Option<String> },
     CompressDone { key: PathBuf, result: Result<Finished, String> },
+    Hero { ver: u64, missing: bool, frames: Vec<crate::hero::HeroFrame> },
     EditorProbe { ver: u64, result: Result<Probe, String> },
     EditorFrame { ver: u64, t: f64, img: Arc<RenderImage> },
     EditorEnded { ver: u64 },

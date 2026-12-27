@@ -213,13 +213,13 @@ mod tests {
     #[test]
     fn whole_scales_are_exact_and_others_keep_the_size() {
         let one = icon(Icon::Play, 15, 0xffffff);
-        assert!(one.pixels.chunks_exact(4).all(|p| p[3] == 0 || p[3] == 255));
+        assert!(one.pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 0 || p[3] == 255));
         let two = icon(Icon::Play, 30, 0xffffff);
-        assert!(two.pixels.chunks_exact(4).all(|p| p[3] == 0 || p[3] == 255));
+        assert!(two.pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 0 || p[3] == 255));
         let odd = icon(Icon::Play, 19, 0xffffff);
         assert_eq!((odd.width, odd.height, odd.pixels.len()), (19, 19, 19 * 19 * 4));
         // Coverage is preserved.
-        let ink = |b: &Rgba| b.pixels.chunks_exact(4).map(|p| p[3] as f32).sum::<f32>() / (b.width * b.height) as f32;
+        let ink = |b: &Rgba| b.pixels.as_chunks::<4>().0.iter().map(|p| p[3] as f32).sum::<f32>() / (b.width * b.height) as f32;
         assert!((ink(&one) - ink(&odd)).abs() < 2.0);
         assert_eq!(logo(20, 18).pixels.len(), 20 * 18 * 4);
         assert_eq!(logo(25, 23).pixels.len(), 25 * 23 * 4);

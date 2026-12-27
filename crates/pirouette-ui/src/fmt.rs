@@ -38,6 +38,19 @@ pub fn stamp(s: Option<pirouette_core::clips::Stamp>) -> String {
     }
 }
 
+/// A game's name for display. Clips are named after the program, which is
+/// usually all lower case.
+pub fn game(name: &str) -> String {
+    if name.eq_ignore_ascii_case("cs2") {
+        return "CS2".into();
+    }
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 /// File name without the ".mp4".
 pub fn stem(file_name: &str) -> &str {
     file_name.strip_suffix(".mp4").unwrap_or(file_name)
@@ -53,6 +66,15 @@ mod tests {
         assert_eq!(time_tenths(41.5), "0:41.5");
         assert_eq!(time_tenths(61.26), "1:01.3");
         assert_eq!(time_whole(59.9), "0:59");
+    }
+
+    #[test]
+    fn game_names() {
+        assert_eq!(game("cs2"), "CS2");
+        assert_eq!(game("valorant"), "Valorant");
+        assert_eq!(game("Apex Legends"), "Apex Legends");
+        assert_eq!(game("éon"), "Éon");
+        assert_eq!(game(""), "");
     }
 
     #[test]

@@ -5,27 +5,34 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use pirouette_core::clips::ClipInfo;
 
 pub const ALL: &str = "All";
-pub const CARD_MIN_W: f32 = 190.0;
-pub const GAP: f32 = 10.0;
-pub const META_H: f32 = 48.0;
+pub const CARD_MIN_W: f32 = 148.0;
+pub const GAP_X: f32 = 14.0;
+pub const GAP_Y: f32 = 18.0;
+/// Everything under a card's picture: gap, bar, gap, title, details.
+pub const META_H: f32 = 51.0;
 
-/// Indices of the clips shown for `filter` ("All" or a game, case-insensitive).
-pub fn visible(clips: &[ClipInfo], filter: &str) -> Vec<usize> {
+/// Indices of the clips shown for `filter` ("All" or a game, case-insensitive)
+/// whose file name or game contains `query`.
+pub fn visible(clips: &[ClipInfo], filter: &str, query: &str) -> Vec<usize> {
+    let q = query.to_lowercase();
     clips
         .iter()
         .enumerate()
         .filter(|(_, c)| filter == ALL || c.game.eq_ignore_ascii_case(filter))
+        .filter(|(_, c)| {
+            q.is_empty() || format!("{} {}", crate::fmt::stem(&c.file_name), c.game).to_lowercase().contains(&q)
+        })
         .map(|(i, _)| i)
         .collect()
 }
 
-/// CSS `repeat(auto-fill, minmax(190px, 1fr))`: how many columns fit.
+/// CSS `repeat(auto-fill, minmax(148px, 1fr))`: how many columns fit.
 pub fn columns(avail_w: f32) -> usize {
-    (((avail_w + GAP) / (CARD_MIN_W + GAP)).floor() as usize).max(1)
+    (((avail_w + GAP_X) / (CARD_MIN_W + GAP_X)).floor() as usize).max(1)
 }
 
 pub fn card_width(avail_w: f32, cols: usize) -> f32 {
-    ((avail_w - GAP * (cols as f32 - 1.0)) / cols as f32).max(1.0)
+    ((avail_w - GAP_X * (cols as f32 - 1.0)) / cols as f32).max(1.0)
 }
 
 /// Height of one card: 16:9 picture + caption.
@@ -83,18 +90,31 @@ mod tests {
     #[test]
     fn filter_is_case_insensitive() {
         let v = [clip("cs2"), clip("Valorant"), clip("CS2")];
-        assert_eq!(visible(&v, ALL), vec![0, 1, 2]);
-        assert_eq!(visible(&v, "CS2"), vec![0, 2]);
-        assert!(visible(&v, "apex").is_empty());
+        assert_eq!(visible(&v, ALL, ""), vec![0, 1, 2]);
+        assert_eq!(visible(&v, "CS2", ""), vec![0, 2]);
+        assert!(visible(&v, "apex", "").is_empty());
+    }
+
+    #[test]
+    fn search_matches_name_and_game_within_the_filter() {
+        let mut v = [clip("cs2"), clip("Valorant"), clip("CS2")];
+        v[2].file_name = "Ace on B site.mp4".into();
+        assert_eq!(visible(&v, ALL, "ACE"), vec![2]);
+        assert_eq!(visible(&v, ALL, "valo"), vec![1]);
+        assert_eq!(visible(&v, ALL, "cs2"), vec![0, 2]);
+        assert_eq!(visible(&v, "Valorant", "ace"), Vec::<usize>::new());
+        // The extension is not part of the name.
+        assert!(visible(&v, ALL, "mp4").is_empty());
     }
 
     #[test]
     fn grid_columns() {
-        assert_eq!(columns(732.0), 3);
+        // The default window leaves 626 px of grid.
+        assert_eq!(columns(626.0), 3);
         assert_eq!(columns(100.0), 1);
-        assert_eq!(columns(790.0), 4);
-        let w = card_width(732.0, 3);
-        assert!((w - 237.333).abs() < 0.01);
+        assert_eq!(columns(634.0), 4);
+        let w = card_width(626.0, 3);
+        assert!((w - 199.333).abs() < 0.01);
         assert_eq!(card_height(240.0), 135.0 + META_H);
     }
 

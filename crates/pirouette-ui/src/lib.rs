@@ -5,18 +5,17 @@
 mod anim;
 mod app;
 mod backend;
-#[allow(dead_code)]
 mod dither;
 mod editor;
 mod fmt;
-#[allow(dead_code)]
 mod gfx;
-#[allow(dead_code)]
+mod hero;
 mod icons;
 mod jobs;
 mod library;
 mod msg;
 mod platform;
+mod search;
 mod squeeze;
 mod theme;
 mod timeline;
@@ -25,10 +24,28 @@ mod view;
 mod view_clips;
 mod view_editor;
 mod view_settings;
-#[allow(dead_code)]
+mod view_side;
 mod widgets;
 
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use gpui::{App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
+
+/// Inter (OFL, see assets/fonts/OFL.txt), subset to the scripts clip names use.
+static FONTS: [&[u8]; 4] = [
+    include_bytes!("../assets/fonts/Inter-Regular.ttf"),
+    include_bytes!("../assets/fonts/Inter-Medium.ttf"),
+    include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/Inter-Bold.ttf"),
+];
+
+static HAS_INTER: AtomicBool = AtomicBool::new(false);
+
+/// False if the bundled font could not be loaded; then the system font is used.
+pub(crate) fn has_inter() -> bool {
+    HAS_INTER.load(Ordering::Relaxed)
+}
 
 /// Runs the window until it is closed.
 pub fn run() {
@@ -40,7 +57,11 @@ pub fn run() {
     anim::set_reduced_motion(platform::reduced_motion());
 
     Application::new().run(|cx: &mut App| {
-        let mut bounds = Bounds::centered(None, size(px(760.), px(740.)), cx);
+        match cx.text_system().add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect()) {
+            Ok(()) => HAS_INTER.store(true, Ordering::Relaxed),
+            Err(e) => trace::log(&format!("couldn't load the Inter font: {e}")),
+        }
+        let mut bounds = Bounds::centered(None, size(px(860.), px(760.)), cx);
         // Demo only: park the window at x,y so a stray pointer doesn't hover it while screenshotting.
         if let Some((x, y)) = std::env::var("PIROUETTE_DEMO_POS").ok().and_then(|v| {
             let (a, b) = v.split_once(',')?;
@@ -56,7 +77,7 @@ pub fn run() {
                     appears_transparent: true,
                     traffic_light_position: Some(gpui::point(px(-200.), px(-200.))),
                 }),
-                window_min_size: Some(size(px(520.), px(480.))),
+                window_min_size: Some(size(px(520.), px(520.))),
                 app_id: Some("pirouette-ui".into()),
                 ..Default::default()
             },

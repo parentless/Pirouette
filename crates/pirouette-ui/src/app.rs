@@ -12,16 +12,20 @@ use pirouette_core::clips::ClipInfo;
 use pirouette_core::discord;
 use pirouette_core::settings::{Config, RecorderStatus};
 use gpui::{
-    Bounds, Context, FocusHandle, Pixels, Point, RenderImage, Subscription, UniformListScrollHandle,
-    Window,
+    AppContext, Bounds, Context, Entity, FocusHandle, ListAlignment, ListState, Pixels, Point, RenderImage,
+    ScrollHandle, Subscription, Window, px,
 };
 
+use crate::anim::Tween;
 use crate::backend;
 use crate::editor::Editor;
+use crate::gfx;
+use crate::hero::HeroState;
 use crate::jobs::{self, CompressReq, ThumbPool, Tx};
 use crate::library;
 use crate::msg::{Finished, Msg, SaveKind};
 use crate::platform;
+use crate::search::SearchField;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -107,16 +111,37 @@ pub struct PirouetteApp {
     pub menu: Option<Menu>,
     pub toast: Option<Toast>,
     pub editor: Option<Editor>,
-    pub list_scroll: UniformListScrollHandle,
+    pub list: ListState,
+    /// What the list's items were built for; `None` starts again from the top.
+    pub list_shape: Option<(usize, usize, u32)>,
+    /// The list is at the very top (read before it renders).
+    pub list_still: bool,
+    /// A clip to scroll to once the list is up to date (`true` = jump there).
+    pub reveal: Option<(PathBuf, bool)>,
+    pub search: Entity<SearchField>,
+    pub query: String,
+    pub hero: HeroState,
+    /// Hover progress of the red buttons.
+    pub go_hover: HashMap<&'static str, Tween>,
+    pub switch_low: Tween,
+    pub switch_open: Tween,
+    pub segment: Tween,
     pub entrance: Entrance,
     pub cols: usize,
-    pub avail_w: f32,
+    /// Width of everything right of the sidebar, and the window's height.
+    pub main_w: f32,
     pub view_h: f32,
+    pub narrow: bool,
+    /// The filter highlight's row, its dots spreading, and the Settings row's.
+    pub nav_pill: Tween,
+    pub pill_spread: Tween,
+    pub settings_fade: Tween,
+    pub settings_scroll: ScrollHandle,
+    pub editor_scroll: ScrollHandle,
+    renders: u64,
+    /// What the sidebar last showed, so an unchanged status redraws nothing.
+    shown_status: (bool, String, String),
     pub sel_bounds: Rc<Cell<Bounds<Pixels>>>,
-    pub toggles: usize,
-    pub toggled_at: Option<Instant>,
-    /// Which switch was flipped last, so only that one replays its slide.
-    pub toggled_id: &'static str,
     counter: u64,
     scanning: bool,
     last_scan: Instant,
@@ -132,13 +157,29 @@ impl PirouetteApp {
         let pool = ThumbPool::start(tx.clone(), backend::config_dir().join("thumbs"));
         let focus = cx.focus_handle();
         window.focus(&focus);
-        let subs = vec![cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
-                this.rescan();
-                window.focus(&this.focus);
-                cx.notify();
-            }
-        })];
+        let search = cx.new(|cx| SearchField::new(focus.clone(), cx));
+        let subs = vec![
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.rescan();
+                    if !this.search.read(cx).focus.is_focused(window) {
+                        window.focus(&this.focus);
+                    }
+                    cx.notify();
+                }
+            }),
+            cx.observe(&search, |this, field, cx| {
+                let q = field.read(cx).text.clone();
+                if q != this.query {
+                    this.apply_query(q, cx);
+                }
+            }),
+        ];
+        let hero = HeroState::start(tx.clone(), backend::config_dir().join("thumbs"));
+        let on = |v: bool| Tween::at(if v { 1.0 } else { 0.0 });
+        let switch_low = on(config.low_impact);
+        let switch_open = on(config.open_window_on_start);
+        let segment = Tween::at(priority_index(&config.gpu_priority));
         let mut app = Self {
             tx,
             rx: Some(rx),
@@ -162,15 +203,30 @@ impl PirouetteApp {
             menu: None,
             toast: None,
             editor: None,
-            list_scroll: UniformListScrollHandle::new(),
+            list: ListState::new(0, ListAlignment::Top, px(300.)),
+            list_shape: None,
+            list_still: true,
+            reveal: None,
+            search,
+            query: String::new(),
+            hero,
+            go_hover: HashMap::new(),
+            switch_low,
+            switch_open,
+            segment,
             entrance: Entrance { first_at: None, epoch: 0, epoch_at: None },
             cols: 3,
-            avail_w: 732.0,
+            main_w: 678.0,
             view_h: 600.0,
+            narrow: false,
+            nav_pill: Tween::at(0.0),
+            pill_spread: Tween::at(1.0),
+            settings_fade: Tween::at(0.0),
+            settings_scroll: ScrollHandle::new(),
+            editor_scroll: ScrollHandle::new(),
+            renders: 0,
+            shown_status: (false, String::new(), String::new()),
             sel_bounds: Rc::new(Cell::new(Bounds::default())),
-            toggles: 0,
-            toggled_at: None,
-            toggled_id: "",
             counter: 0,
             scanning: false,
             last_scan: Instant::now(),
@@ -224,7 +280,7 @@ impl PirouetteApp {
     }
 
     /// Demo only: jump straight to a screen so it can be screenshotted
-    /// (`PIROUETTE_DEMO_STATE=settings|menu|editor|compress`).
+    /// (`PIROUETTE_DEMO_STATE=settings|menu|editor|play|compress|search|hero`).
     fn demo_state(&mut self, cx: &mut Context<Self>) {
         let Ok(state) = std::env::var("PIROUETTE_DEMO_STATE") else { return };
         cx.spawn(async move |this, cx| {
@@ -249,6 +305,8 @@ impl PirouetteApp {
                         .detach();
                     }
                     ("compress", Some(p)) => app.compress_clip(&p, cx),
+                    ("search", _) => app.search.update(cx, |s, cx| s.set_text("val", cx)),
+                    ("hero", _) => app.selected = app.clips.get(2).map(|c| c.path.clone()),
                     _ => {}
                 }
                 cx.notify();
@@ -266,7 +324,6 @@ impl PirouetteApp {
     pub fn busy(&self) -> bool {
         !self.jobs.is_empty()
             || self.editor.as_ref().is_some_and(|e| e.playing || e.drag.is_some() || e.busy.is_some())
-            || self.entrance.first_at.is_some_and(|t| t.elapsed() < Duration::from_millis(900))
     }
 
     /// Handle messages, advance progress bars. Returns true while animating.
@@ -275,8 +332,7 @@ impl PirouetteApp {
         crate::trace::PLAYING.store(self.editor.as_ref().is_some_and(|e| e.playing), std::sync::atomic::Ordering::Relaxed);
         let mut dirty = false;
         for m in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
-            self.handle(m, cx);
-            dirty = true;
+            dirty |= self.handle(m, cx);
         }
         for j in self.jobs.values_mut() {
             let d = j.target - j.shown;
@@ -317,15 +373,20 @@ impl PirouetteApp {
         jobs::refresh(&self.tx, self.config.save_folder.clone());
     }
 
-    fn handle(&mut self, m: Msg, cx: &mut Context<Self>) {
+    /// Returns false when nothing on screen changed.
+    fn handle(&mut self, m: Msg, cx: &mut Context<Self>) -> bool {
         match m {
             Msg::Scanned { folder, clips } => {
                 self.scanning = false;
-                if folder == self.config.save_folder {
-                    self.apply_scan(clips, cx);
-                }
+                return folder == self.config.save_folder && self.apply_scan(clips, cx);
             }
-            Msg::Status(s) => self.status = s,
+            Msg::Status(s) => {
+                self.status = s;
+                let line = self.status_line();
+                let changed = line != self.shown_status;
+                self.shown_status = line;
+                return changed;
+            }
             Msg::Thumb { path, img } => {
                 if let Some(t) = self.thumbs.get_mut(&path) {
                     t.state = match img {
@@ -346,6 +407,7 @@ impl PirouetteApp {
                 }
             }
             Msg::CompressDone { key, result } => self.compress_done(key, result, cx),
+            Msg::Hero { ver, missing, frames } => return self.on_hero(ver, missing, frames),
             Msg::EditorProbe { ver, result } => {
                 if let Some(e) = self.editor.as_mut().filter(|e| e.ver == ver) {
                     match result {
@@ -365,10 +427,10 @@ impl PirouetteApp {
                 }
                 if let Some(e) = self.editor.as_mut().filter(|e| e.ver == ver) {
                     if let Some(old) = e.on_frame(t, img) {
-                        cx.drop_image(old, None);
+                        gfx::retire(old, cx);
                     }
                 } else {
-                    cx.drop_image(img, None);
+                    gfx::retire(img, cx);
                 }
             }
             Msg::EditorEnded { ver } => {
@@ -390,11 +452,12 @@ impl PirouetteApp {
             }
             Msg::EditorSaved { ver, kind, result } => self.saved(ver, kind, result, cx),
         }
+        true
     }
 
     // ------------------------------------------------------------- listing
 
-    fn apply_scan(&mut self, clips: Vec<ClipInfo>, cx: &mut Context<Self>) {
+    fn apply_scan(&mut self, clips: Vec<ClipInfo>, cx: &mut Context<Self>) -> bool {
         let same = self.loaded
             && self.clips.len() == clips.len()
             && self.clips.iter().zip(&clips).all(|(a, b)| a.path == b.path && a.size == b.size && a.modified == b.modified);
@@ -422,29 +485,56 @@ impl PirouetteApp {
             self.games = backend::games(&self.clips);
             if self.filter != library::ALL && !self.games.iter().any(|(g, _)| g.eq_ignore_ascii_case(&self.filter)) {
                 self.filter = library::ALL.into();
+                self.list_shape = None;
             }
             self.refilter();
             if self.selected.as_ref().is_some_and(|s| !self.clips.iter().any(|c| &c.path == s)) {
                 self.selected = None;
             }
         }
+        let mut changed = !same;
         if !self.loaded {
+            changed = true;
             self.loaded = true;
             self.entrance.first_at = Some(Instant::now());
         }
         if let Some(p) = self.pending_select.take() {
             if self.clips.iter().any(|c| c.path == p) {
                 self.selected = Some(p.clone());
-                self.scroll_to(&p);
+                self.reveal = Some((p, true));
+                changed = true;
             } else {
                 self.pending_select = Some(p); // not listed yet; try next scan
             }
         }
-        cx.notify();
+        changed
+    }
+
+    /// Counts redraws for `PIROUETTE_TRACE`: idle must not add any.
+    pub fn count_render(&mut self) {
+        self.renders += 1;
+        if std::env::var_os("PIROUETTE_TRACE").is_some() {
+            eprintln!("trace: render {}", self.renders);
+        }
     }
 
     pub fn refilter(&mut self) {
-        self.visible = library::visible(&self.clips, &self.filter);
+        self.visible = library::visible(&self.clips, &self.filter, &self.query);
+    }
+
+    fn apply_query(&mut self, query: String, cx: &mut Context<Self>) {
+        self.query = query;
+        if self.editor.as_ref().is_none_or(|e| e.busy.is_none()) {
+            self.close_editor(cx);
+            self.tab = Tab::Clips;
+        }
+        self.close_menu(false, cx);
+        self.refilter();
+        // No motion for typing, and back to the top.
+        self.entrance.epoch_at = None;
+        self.list_shape = None;
+        self.hero.next_dur = Some(Duration::from_millis(200));
+        cx.notify();
     }
 
     pub fn set_filter(&mut self, game: &str, cx: &mut Context<Self>) {
@@ -456,29 +546,8 @@ impl PirouetteApp {
         self.refilter();
         self.entrance.epoch += 1;
         self.entrance.epoch_at = Some(Instant::now());
-        self.list_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+        self.list_shape = None;
         cx.notify();
-    }
-
-    fn scroll_to(&self, path: &Path) {
-        if let Some(pos) = self.visible.iter().position(|&i| self.clips[i].path == path) {
-            self.list_scroll
-                .scroll_to_item(pos / self.cols.max(1), gpui::ScrollStrategy::Center);
-        }
-    }
-
-    /// Scroll just enough to bring `row` into view.
-    fn keep_row_visible(&self, row: usize) {
-        let cw = library::card_width(self.avail_w, self.cols.max(1));
-        let row_h = library::card_height(cw) + library::GAP;
-        let rows_visible = (((self.view_h - 150.0) / row_h).floor() as usize).max(1);
-        let off = -f32::from(self.list_scroll.0.borrow().base_handle.offset().y);
-        let top = (off / row_h).floor().max(0.0) as usize;
-        if row < top {
-            self.list_scroll.scroll_to_item(row, gpui::ScrollStrategy::Top);
-        } else if row >= top + rows_visible {
-            self.list_scroll.scroll_to_item(row, gpui::ScrollStrategy::Bottom);
-        }
     }
 
     pub fn focused_pos(&self) -> Option<usize> {
@@ -490,7 +559,8 @@ impl PirouetteApp {
         let n = self.visible.len();
         if let Some(j) = library::move_focus(self.focused_pos(), n, self.cols, dx, dy) {
             let p = self.clips[self.visible[j]].path.clone();
-            self.keep_row_visible(j / self.cols.max(1));
+            self.reveal = Some((p.clone(), false));
+            self.hero.next_dur = Some(Duration::from_millis(120));
             self.selected = Some(p);
             cx.notify();
         }
@@ -516,7 +586,7 @@ impl PirouetteApp {
 
     fn drop_thumb(&mut self, path: &Path, cx: &mut Context<Self>) {
         if let Some(Thumb { state: ThumbState::Ready(img), .. }) = self.thumbs.remove(path) {
-            cx.drop_image(img, None);
+            gfx::retire(img, cx);
         }
         self.thumb_order.retain(|p| p != path);
     }
@@ -526,7 +596,7 @@ impl PirouetteApp {
         while self.thumb_order.len() > 90 {
             if let Some(p) = self.thumb_order.pop_front() {
                 if let Some(Thumb { state: ThumbState::Ready(img), .. }) = self.thumbs.remove(&p) {
-                    cx.drop_image(img, None);
+                    gfx::retire(img, cx);
                 }
             }
         }
@@ -726,17 +796,20 @@ impl PirouetteApp {
         }
         let ver = self.next_id();
         self.close_menu(false, cx);
+        self.go_hover.clear();
+        self.editor_scroll.set_offset(Default::default());
         self.editor = Some(Editor::open(&self.tx, ver, clip));
         cx.notify();
     }
 
     pub fn close_editor(&mut self, cx: &mut Context<Self>) {
+        self.go_hover.clear();
         if let Some(e) = self.editor.take() {
             if let Some(img) = e.frame.clone() {
-                cx.drop_image(img, None);
+                gfx::retire(img, cx);
             }
             for img in e.strip.iter().flatten() {
-                cx.drop_image(img.clone(), None);
+                gfx::retire(img.clone(), cx);
             }
         }
         cx.notify();
@@ -813,24 +886,23 @@ impl PirouetteApp {
             return;
         }
         self.config.gpu_priority = level.into();
+        self.segment.retarget(Instant::now(), priority_index(level), Duration::from_millis(220));
         self.save_setting("gpu_priority", format!("\"{level}\""));
         cx.notify();
     }
 
     pub fn toggle_low_impact(&mut self, cx: &mut Context<Self>) {
         self.config.low_impact = !self.config.low_impact;
-        self.toggles += 1;
-        self.toggled_at = Some(Instant::now());
-        self.toggled_id = "low-impact";
+        let to = if self.config.low_impact { 1.0 } else { 0.0 };
+        self.switch_low.retarget(Instant::now(), to, Duration::from_millis(200));
         self.save_setting("low_impact", self.config.low_impact.to_string());
         cx.notify();
     }
 
     pub fn toggle_open_on_start(&mut self, cx: &mut Context<Self>) {
         self.config.open_window_on_start = !self.config.open_window_on_start;
-        self.toggles += 1;
-        self.toggled_at = Some(Instant::now());
-        self.toggled_id = "open-on-start";
+        let to = if self.config.open_window_on_start { 1.0 } else { 0.0 };
+        self.switch_open.retarget(Instant::now(), to, Duration::from_millis(200));
         self.save_setting("open_window_on_start", self.config.open_window_on_start.to_string());
         cx.notify();
     }
@@ -846,5 +918,14 @@ impl PirouetteApp {
         if !platform::show_recorder_settings() {
             self.say("The recorder isn't running", true, cx);
         }
+    }
+}
+
+/// The segmented control's position for a `gpu_priority` value.
+fn priority_index(level: &str) -> f32 {
+    match level {
+        "normal" => 1.0,
+        "high" => 2.0,
+        _ => 0.0,
     }
 }

@@ -1,45 +1,61 @@
-//! The Settings tab: the recorder knobs that matter for performance.
+//! Settings: the recorder knobs that matter for performance.
+use std::time::Instant;
+
 use gpui::prelude::*;
-use gpui::{Context, FontWeight, div, px};
+use gpui::{Context, Div, FontWeight, Window, div, px};
 
 use crate::app::PirouetteApp;
 use crate::theme::*;
-use crate::widgets::{self, Kind, button, caption, segment, switch};
+use crate::widgets::{Look, Tnum, action, segment_option, segmented, toggle};
+
+/// A label with its explanation, and a control on the right.
+pub fn option(title: &'static str, note: impl Into<gpui::SharedString>, narrow: bool) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(if narrow { 12. } else { 22. }))
+        .py(px(13.))
+        .border_b_1()
+        .border_color(c(LINE))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                .child(div().mt(px(1.)).text_size(px(12.5)).text_color(c(DIM)).child(note.into())),
+        )
+}
+
+fn group(name: &'static str) -> Div {
+    div()
+        .flex_none()
+        .mt(px(20.))
+        .mb(px(4.))
+        .text_size(px(15.5))
+        .line_height(px(22.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(name)
+}
 
 impl PirouetteApp {
-    pub fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let row = |title: &str, note: &str, control: gpui::AnyElement| {
-            div()
-                .flex()
-                .justify_between()
-                .items_center()
-                .gap(px(24.))
-                .py(px(10.))
-                .border_b_1()
-                .border_color(c(LINE))
-                .child(div().flex().flex_col().flex_1().min_w_0().child(title.to_string()).child(caption(note)))
-                .child(div().flex_none().child(control))
-        };
+    pub fn render_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        if !(self.segment.done(now) && self.switch_low.done(now) && self.switch_open.done(now)) {
+            window.request_animation_frame();
+        }
+        let narrow = self.narrow;
 
         let level = self.config.gpu_priority.as_str();
-        let mut seg = div().flex().gap(px(2.)).p(px(3.)).rounded(px(8.)).bg(c(PANEL)).border_1().border_color(c(LINE));
+        let mut seg = segmented(self.segment.value(now));
         for (i, (key, label)) in [("low", "Low"), ("normal", "Normal"), ("high", "High")].into_iter().enumerate() {
             seg = seg.child(
-                segment(("gpu", i), label, level == key)
+                segment_option(("gpu", i), label, level == key)
                     .on_click(cx.listener(move |this, _, _, cx| this.set_gpu_priority(key, cx))),
             );
         }
-        let animate = self.toggled_at.is_some_and(|t| t.elapsed().as_millis() < 300);
-        let sw = switch("low-impact", self.config.low_impact, self.toggles, animate && self.toggled_id == "low-impact")
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_low_impact(cx)));
-        let open_sw = switch(
-            "open-on-start",
-            self.config.open_window_on_start,
-            self.toggles,
-            animate && self.toggled_id == "open-on-start",
-        )
-        .on_click(cx.listener(|this, _, _, cx| this.toggle_open_on_start(cx)));
-
         let gpu_note = if self.config.low_impact {
             "Low-impact mode is on, so the recorder is using Low whatever you pick here."
         } else {
@@ -47,50 +63,76 @@ impl PirouetteApp {
         };
 
         div()
-            .flex_1()
-            .min_h_0()
+            .id("settings")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.settings_scroll)
             .flex()
             .flex_col()
-            .px(px(14.))
-            .pt(px(14.))
+            .px(px(26.))
             .child(
                 div()
+                    .flex_none()
+                    .mt(px(44.))
                     .mb(px(4.))
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(DIM))
-                    .child("PERFORMANCE"),
+                    .text_size(px(27.))
+                    .line_height(px(34.))
+                    .font_weight(FontWeight::BOLD)
+                    .child("Settings"),
             )
-            .child(row("GPU priority", gpu_note, seg.into_any_element()))
-            .child(row(
-                "Low-impact mode",
-                "Skips repeated frames and lowers the capture thread's priority. Lighter on your PC; recordings of still scenes can look less smooth.",
-                sw.into_any_element(),
-            ))
-            .child(row(
-                "Open this window on start",
-                "Off: Pirouette starts quietly in the tray and records. On: this window opens every time it starts.",
-                open_sw.into_any_element(),
-            ))
-            .child(row(
-                "Replay length",
-                "How much footage a save keeps. Change it in the full settings.",
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("{} s", self.config.replay_seconds))
-                    .into_any_element(),
-            ))
+            .child(group("Performance"))
+            .child(option("GPU priority", gpu_note, narrow).child(seg))
+            .child(
+                option(
+                    "Low-impact mode",
+                    "Skips repeated frames and lowers the capture thread's priority. Lighter on your PC; recordings of still scenes can look less smooth.",
+                    narrow,
+                )
+                .child(
+                    toggle("low-impact", self.switch_low.value(now))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_low_impact(cx))),
+                ),
+            )
+            .child(group("Startup"))
+            .child(
+                option(
+                    "Open this window on start",
+                    "Off: Pirouette starts quietly in the tray and records. On: this window opens every time it starts.",
+                    narrow,
+                )
+                .child(
+                    toggle("open-on-start", self.switch_open.value(now))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_open_on_start(cx))),
+                ),
+            )
+            .child(group("Recording"))
+            .child(
+                option("Replay length", "How much footage a save keeps. Change it in the full settings.", narrow).child(
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::MEDIUM)
+                        .tnum()
+                        .child(format!("{} s", self.config.replay_seconds)),
+                ),
+            )
             .child(
                 div()
-                    .mt(px(14.))
+                    .flex_none()
+                    .my(px(18.))
                     .flex()
                     .items_center()
                     .gap(px(12.))
                     .child(
-                        button("full-settings", "Open full settings", Kind::Normal, true)
+                        action("full-settings", "Open full settings", None, Look::Mid, true, false)
                             .on_click(cx.listener(|this, _, _, cx| this.open_full_settings(cx))),
                     )
-                    .child(widgets::caption("Hotkeys, audio and folders live there.")),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(12.5))
+                            .text_color(c(DIM))
+                            .child("Hotkeys, audio and folders live there."),
+                    ),
             )
     }
 }

@@ -56,15 +56,21 @@ pub enum Grab {
     Playhead,
 }
 
-/// Handles are 14 px wide: the start handle sits left of its edge, the end
-/// handle right of its edge. Closest wins when they overlap.
+/// Width of a handle. It sits inside the selection: the start handle right of
+/// its edge, the end handle left of its edge.
+pub const HANDLE_W: f32 = 9.0;
+/// How far a handle can be grabbed outside and inside its edge.
+pub const GRAB_OUT: f32 = 6.0;
+pub const GRAB_IN: f32 = 15.0;
+
+/// What a press at `x` grabs. When both handles are within reach, the half
+/// of the selection that was pressed decides.
 pub fn hit_test(x: f32, start_x: f32, end_x: f32) -> Grab {
-    const W: f32 = 14.0;
-    let in_start = x >= start_x - W - 2.0 && x <= start_x + 2.0;
-    let in_end = x >= end_x - 2.0 && x <= end_x + W + 2.0;
+    let in_start = x >= start_x - GRAB_OUT && x <= start_x + GRAB_IN;
+    let in_end = x >= end_x - GRAB_IN && x <= end_x + GRAB_OUT;
     match (in_start, in_end) {
         (true, true) => {
-            if (x - start_x).abs() <= (x - end_x).abs() { Grab::Start } else { Grab::End }
+            if x < (start_x + end_x) / 2.0 { Grab::Start } else { Grab::End }
         }
         (true, false) => Grab::Start,
         (false, true) => Grab::End,
@@ -131,12 +137,34 @@ mod tests {
     #[test]
     fn hit_testing() {
         // start edge at 100, end edge at 300
-        assert_eq!(hit_test(95.0, 100.0, 300.0), Grab::Start);
-        assert_eq!(hit_test(305.0, 100.0, 300.0), Grab::End);
+        assert_eq!(hit_test(104.0, 100.0, 300.0), Grab::Start);
+        assert_eq!(hit_test(296.0, 100.0, 300.0), Grab::End);
         assert_eq!(hit_test(200.0, 100.0, 300.0), Grab::Playhead);
-        // overlapping handles: closest edge wins
-        assert_eq!(hit_test(101.0, 100.0, 101.0), Grab::End);
-        assert_eq!(hit_test(99.0, 100.0, 101.0), Grab::Start);
+        assert_eq!(hit_test(120.0, 100.0, 300.0), Grab::Playhead);
+        assert_eq!(hit_test(280.0, 100.0, 300.0), Grab::Playhead);
+    }
+
+    #[test]
+    fn handles_can_be_grabbed_at_the_ends() {
+        // Selection covering a whole 626 px strip.
+        for x in [-6.0, 0.0, 4.0, 9.0, 15.0] {
+            assert_eq!(hit_test(x, 0.0, 626.0), Grab::Start, "{x}");
+        }
+        for x in [611.0, 617.0, 626.0, 632.0] {
+            assert_eq!(hit_test(x, 0.0, 626.0), Grab::End, "{x}");
+        }
+    }
+
+    #[test]
+    fn close_handles_split_at_the_middle() {
+        // One second of a long clip: 10 px between the edges.
+        assert_eq!(hit_test(101.0, 100.0, 110.0), Grab::Start);
+        assert_eq!(hit_test(109.0, 100.0, 110.0), Grab::End);
+        assert_eq!(hit_test(96.0, 100.0, 110.0), Grab::Start);
+        assert_eq!(hit_test(114.0, 100.0, 110.0), Grab::End);
+        // Even on top of each other both can be had.
+        assert_eq!(hit_test(98.0, 100.0, 100.0), Grab::Start);
+        assert_eq!(hit_test(102.0, 100.0, 100.0), Grab::End);
     }
 
     #[test]

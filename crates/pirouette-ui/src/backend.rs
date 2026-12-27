@@ -303,10 +303,23 @@ mod demo {
         [(r.min(1.0) * 255.0) as u8, (gr.min(1.0) * 255.0) as u8, (b.min(1.0) * 255.0) as u8, 255]
     }
 
-    /// Demo clips aren't real files, so none have a thumbnail.
-    pub fn thumbnail(path: &Path, _max_w: u32) -> pirouette_media::Result<Rgba> {
-        std::thread::sleep(Duration::from_millis(40 + (hash(&stem(path)) % 200) as u64));
-        Err("demo: no thumbnail".into())
+    /// Demo clips aren't real files, so none have a thumbnail, unless
+    /// `PIROUETTE_DEMO_ART=1` asks for gradients to see the pictures with.
+    pub fn thumbnail(path: &Path, max_w: u32) -> pirouette_media::Result<Rgba> {
+        let h = hash(&stem(path));
+        std::thread::sleep(Duration::from_millis(40 + (h % 200) as u64));
+        if std::env::var_os("PIROUETTE_DEMO_ART").is_none_or(|v| v != "1") {
+            return Err("demo: no thumbnail".into());
+        }
+        let (w, height) = (max_w.clamp(16, 960), max_w.clamp(16, 960) * 9 / 16);
+        let shift = (h % 100) as f32 / 100.0;
+        let mut px = Vec::with_capacity((w * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..w {
+                px.extend_from_slice(&rgb_at(h, x as f32 / w as f32, y as f32 / height as f32, shift));
+            }
+        }
+        Ok(Rgba { width: w, height, pixels: px })
     }
 
     /// A gradient that drifts with time (demo only; real clips show real frames).

@@ -56,28 +56,3 @@ pub fn c(v: u32) -> Rgba {
 pub fn ca(v: u32, alpha: u8) -> Rgba {
     rgba((v << 8) | alpha as u32)
 }
-
-// Legacy palette, still used by the views that have not been redrawn yet.
-pub const BG: u32 = MAIN;
-pub const PANEL: u32 = SIDE;
-pub const RAISE: u32 = MENU;
-pub const FRAME: u32 = EDGE;
-pub const BOX: u32 = FIELD;
-pub const BOX_EDGE: u32 = EDGE;
-pub const CARD: u32 = SIDE;
-pub const CARD_EDGE: u32 = EDGE;
-pub const HOVER_EDGE: u32 = MENU_EDGE;
-pub const MENU_LINE: u32 = MENU_EDGE;
-pub const GREEN: u32 = GO;
-pub const SEL_TOP: u32 = BTN;
-pub const SEL_BOTTOM: u32 = BTN2;
-pub const SEL_PRESS: u32 = BTN2_PRESS;
-pub const SEL_EDGE: u32 = TILE_EDGE;
-pub const SELECTED_EDGE: u32 = RED;
-pub const TRIM_EDGE: u32 = RED;
-pub const TRIM_HANDLE: u32 = RED;
-pub const TRIM_HANDLE_HI: u32 = RED;
-pub const GREEN_HI: u32 = RED;
-pub const OK: u32 = RED;
-pub const PLACEHOLDER: u32 = FIELD;
-pub const SWITCH_OFF: u32 = BTN;

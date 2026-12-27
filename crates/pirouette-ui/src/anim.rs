@@ -121,11 +121,6 @@ impl Tween {
     }
 }
 
-/// Stagger between neighbouring cards on first show (inside the 30-80 ms band).
-pub const STAGGER_MS: u64 = 40;
-/// Cards past this index just appear with the rest.
-pub const STAGGER_MAX: usize = 8;
-
 /// Fade + rise (px) with an optional delay. `id` must change for a replay.
 pub fn enter<E>(
     el: E,

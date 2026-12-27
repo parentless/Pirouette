@@ -1,47 +1,91 @@
-//! Root view: header, tabs, context menu, toast and keyboard handling.
-use std::sync::{Arc, OnceLock};
-
+//! Root view: the window's layout, window buttons, footer, context menu,
+//! toast and keyboard handling.
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, BoxShadow, Context, FontWeight, Image, ImageFormat, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, Window, WindowControlArea, div,
-    img, point, px,
+    AnyElement, BoxShadow, Context, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathBuilder, Render, Window, WindowControlArea, canvas, div, point, px,
 };
 
 use crate::anim;
+use pirouette_core::discord;
 use crate::app::{Act, PirouetteApp, Tab};
-use crate::library;
-use crate::theme::*;
+use crate::icons::Icon;
+use crate::theme::{MENU as MENU_BG, *};
+use crate::view_side::{NARROW_BELOW, SIDE_NARROW_W, SIDE_W, double_click_zooms};
+use crate::widgets::{Tnum, kbd};
 
-pub const TITLEBAR_H: f32 = 40.0;
+/// Height of the drag strip along the top of the main area, and of the
+/// editor's top row.
+pub const TOP_H: f32 = 46.0;
+pub const FOOT_H: f32 = 46.0;
 
-pub fn titlebar_left_pad(_window: &Window) -> Pixels {
-    px(14.)
+#[derive(Clone, Copy)]
+enum Glyph {
+    Min,
+    Max,
+    Restore,
+    Close,
 }
 
-/// Window controls rendered inline on the far right of the header bar.
-pub fn window_controls(window: &Window) -> Option<AnyElement> {
-    let btn = |id: &'static str, label: &'static str, area: WindowControlArea, close: bool| {
+/// The window button's picture, drawn on a 10 x 10 grid.
+fn glyph(g: Glyph) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |b, _, window, _| {
+            let col = c(0xe9dfdd);
+            let o = crate::gfx::snap(b.origin, window.scale_factor());
+            let at = |x: f32, y: f32| point(o.x + px(x), o.y + px(y));
+            let mut rect = |x: f32, y: f32, w: f32, h: f32| {
+                window.paint_quad(gpui::fill(gpui::Bounds::new(at(x, y), gpui::size(px(w), px(h))), col));
+            };
+            match g {
+                Glyph::Min => rect(0., 5., 10., 1.),
+                Glyph::Max => {
+                    rect(0., 0., 10., 1.);
+                    rect(0., 9., 10., 1.);
+                    rect(0., 1., 1., 8.);
+                    rect(9., 1., 1., 8.);
+                }
+                Glyph::Restore => {
+                    // Front square, then the two visible edges of the back one.
+                    rect(0., 2., 8., 1.);
+                    rect(0., 9., 8., 1.);
+                    rect(0., 3., 1., 6.);
+                    rect(7., 3., 1., 6.);
+                    rect(2., 0., 8., 1.);
+                    rect(9., 1., 1., 7.);
+                }
+                Glyph::Close => {
+                    for (a, z) in [((0.5, 0.5), (9.5, 9.5)), ((9.5, 0.5), (0.5, 9.5))] {
+                        let mut p = PathBuilder::stroke(px(1.1));
+                        p.move_to(at(a.0, a.1));
+                        p.line_to(at(z.0, z.1));
+                        if let Ok(path) = p.build() {
+                            window.paint_path(path, col);
+                        }
+                    }
+                }
+            }
+        },
+    )
+    .size(px(10.))
+}
+
+/// Minimise, maximise and close, over the top right of the content.
+fn window_controls(window: &Window) -> AnyElement {
+    let btn = |id: &'static str, g: Glyph, area: WindowControlArea, close: bool| {
         let mut el = div()
             .id(id)
             .flex_none()
-            .w(px(40.))
-            .h_full()
+            .w(px(44.))
+            .h(px(32.))
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(12.))
-            .text_color(c(DIM))
-            .cursor_pointer()
+            .occlude()
             .window_control_area(area)
-            .hover(move |s| {
-                if close {
-                    s.bg(c(0xc42b1c)).text_color(c(0xffffff))
-                } else {
-                    s.bg(ca(0xffffff, 0x14)).text_color(c(TEXT))
-                }
-            })
-            .child(label);
+            .hover(move |s| if close { s.bg(c(0xc42b3a)) } else { s.bg(ca(0xffffff, 0x1c)) })
+            .child(glyph(g));
         if !cfg!(target_os = "windows") {
             el = el
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -54,71 +98,122 @@ pub fn window_controls(window: &Window) -> Option<AnyElement> {
         }
         el
     };
-    let max_glyph = if window.is_maximized() { "❐" } else { "□" };
-    Some(
-        div()
-            .flex_none()
-            .h_full()
-            .flex()
-            .items_center()
-            .child(btn("win-min", "—", WindowControlArea::Min, false))
-            .child(btn("win-max", max_glyph, WindowControlArea::Max, false))
-            .child(btn("win-close", "✕", WindowControlArea::Close, true))
-            .into_any_element(),
-    )
-}
-
-static ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
-
-fn icon() -> Arc<Image> {
-    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
-    ICON.get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, ICON_PNG.to_vec()))).clone()
+    let max = if window.is_maximized() { Glyph::Restore } else { Glyph::Max };
+    div()
+        .absolute()
+        .top_0()
+        .right_0()
+        .flex()
+        .child(btn("win-min", Glyph::Min, WindowControlArea::Min, false))
+        .child(btn("win-max", max, WindowControlArea::Max, false))
+        .child(btn("win-close", Glyph::Close, WindowControlArea::Close, true))
+        .into_any_element()
 }
 
 pub struct MenuItem {
     pub act: Act,
     pub label: &'static str,
+    pub icon: Icon,
     pub kbd: &'static str,
-    pub sub: &'static str,
     pub sep_before: bool,
 }
 
+const fn item(act: Act, label: &'static str, icon: Icon, kbd: &'static str) -> MenuItem {
+    MenuItem { act, label, icon, kbd, sep_before: false }
+}
+
 pub const MENU: [MenuItem; 6] = [
-    MenuItem { act: Act::Play, label: "Play", kbd: "", sub: "", sep_before: false },
-    MenuItem { act: Act::Edit, label: "Edit", kbd: "Enter", sub: "", sep_before: false },
-    MenuItem { act: Act::Show, label: "Show in folder", kbd: "", sub: "", sep_before: false },
-    MenuItem {
-        act: Act::Compress,
-        label: "Compress for Discord",
-        kbd: "≤ 50 MB",
-        sub: "Fits 50 MB · best quality that fits",
-        sep_before: true,
-    },
-    MenuItem { act: Act::Copy, label: "Copy file", kbd: "Ctrl+C", sub: "", sep_before: false },
-    MenuItem { act: Act::Delete, label: "Delete", kbd: "Del", sub: "", sep_before: true },
+    item(Act::Play, "Play", Icon::Play, "↵"),
+    item(Act::Edit, "Edit", Icon::Cut, "E"),
+    item(Act::Show, "Show in folder", Icon::Folder, ""),
+    item(Act::Compress, "Compress for Discord", Icon::Shrink, ""),
+    item(Act::Copy, "Copy file", Icon::Copy, "Ctrl C"),
+    MenuItem { act: Act::Delete, label: "Delete", icon: Icon::Trash, kbd: "Del", sep_before: true },
 ];
+
+const MENU_W: f32 = 236.0;
+const ITEM_H: f32 = 32.0;
+/// The item with a line of explanation under its name.
+const ITEM2_H: f32 = 45.0;
+const SEP_H: f32 = 11.0;
+const MENU_PAD: f32 = 5.0;
+
+fn item_height(it: &MenuItem) -> f32 {
+    let h = if it.act == Act::Compress { ITEM2_H } else { ITEM_H };
+    if it.sep_before { h + SEP_H } else { h }
+}
+
+/// The menu's real height, so it can be kept inside the window.
+fn menu_height() -> f32 {
+    MENU.iter().map(item_height).sum::<f32>() + 2.0 * MENU_PAD
+}
+
+/// The next item that can be chosen, going `dir` from `from`.
+fn step_menu(from: Option<usize>, dir: i32, enabled: impl Fn(usize) -> bool) -> Option<usize> {
+    let n = MENU.len() as i32;
+    let mut i = from.map_or(if dir > 0 { -1 } else { n }, |s| s as i32);
+    for _ in 0..n {
+        i = (i + dir).rem_euclid(n);
+        if enabled(i as usize) {
+            return Some(i as usize);
+        }
+    }
+    None
+}
 
 impl Render for PirouetteApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::gfx::begin_frame(window, cx);
+        self.count_render();
         let w = f32::from(window.viewport_size().width);
         self.view_h = f32::from(window.viewport_size().height);
-        self.avail_w = (w - 28.0).max(library::CARD_MIN_W);
-        self.cols = library::columns(self.avail_w);
+        self.narrow = w < NARROW_BELOW;
+        self.main_w = (w - if self.narrow { SIDE_NARROW_W } else { SIDE_W }).max(100.0);
 
-        let body: AnyElement = if self.editor.is_some() {
-            self.render_editor(window, cx).into_any_element()
+        let settings = self.editor.is_none() && self.tab == Tab::Settings;
+        let (body, at_top): (AnyElement, bool) = if self.editor.is_some() {
+            let at_top = self.editor_scroll.offset().y >= px(-1.);
+            (self.render_editor(window, cx).into_any_element(), at_top)
+        } else if settings {
+            let at_top = self.settings_scroll.offset().y >= px(-1.);
+            (self.render_settings(window, cx).into_any_element(), at_top)
         } else {
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .child(self.render_header(window, cx))
-                .child(match self.tab {
-                    Tab::Clips => self.render_clips(cx).into_any_element(),
-                    Tab::Settings => self.render_settings(cx).into_any_element(),
-                })
-                .into_any_element()
+            let at_top = self.clips_at_top();
+            (self.render_clips(window, cx).into_any_element(), at_top)
         };
+        let footer: Option<AnyElement> = if self.editor.is_some() {
+            Some(self.render_editor_footer(window, cx).into_any_element())
+        } else if settings {
+            None
+        } else {
+            Some(self.render_clips_footer(cx).into_any_element())
+        };
+
+        let main = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            // The drag strip lies *behind* the content, so anything that
+            // blocks the mouse (Back, the window buttons) wins over it. Once
+            // scrolled it goes away, or it would swallow clicks on clips.
+            .when(at_top, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(TOP_H))
+                        .window_control_area(WindowControlArea::Drag)
+                        .on_mouse_down(MouseButton::Left, double_click_zooms),
+                )
+            })
+            .child(div().relative().flex_1().min_h_0().flex().flex_col().child(body))
+            .children(footer)
+            .child(window_controls(window));
 
         div()
             .id("root")
@@ -129,18 +224,59 @@ impl Render for PirouetteApp {
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| this.on_up(cx)))
             .relative()
             .size_full()
-            .bg(c(BG))
+            .flex()
+            .bg(c(MAIN))
             .text_color(c(TEXT))
             .text_size(px(13.))
-            .child(body)
+            .line_height(px(18.))
+            .when(crate::has_inter(), |d| d.font_family("Inter"))
+            .child(self.render_sidebar(window, cx))
+            .child(main)
             .children(self.render_menu(window, cx))
             .children(self.render_toast())
             // Outer frame, drawn last so it sits on top of everything.
-            .child(div().absolute().top_0().left_0().size_full().border_1().border_color(c(FRAME)))
+            .child(div().absolute().top_0().left_0().size_full().border_1().border_color(c(EDGE)))
     }
 }
 
 impl PirouetteApp {
+    /// `name · game` and the three main actions with their keys.
+    fn render_clips_footer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let clip = self.hero_clip().cloned();
+        let label = clip.as_ref().map(|c| format!("{}  ·  {}", crate::fmt::stem(&c.file_name), crate::fmt::game(&c.game)));
+        let mut f = foot().child(div().flex_1().min_w_0().truncate().tnum().children(label));
+        if let Some(clip) = clip {
+            let key = |id: &'static str, label: &'static str, cap: &'static str, act: Act, on: bool| {
+                let path = clip.path.clone();
+                div()
+                    .id(id)
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(30.))
+                    .px(px(6.))
+                    .rounded(px(6.))
+                    .text_color(c(TEXT))
+                    .child(label)
+                    .child(kbd(cap))
+                    .when(!on, |d| d.opacity(0.45))
+                    .when(on, |d| {
+                        d.hover(|s| s.bg(ca(0xffffff, 0x0b)))
+                            .on_click(cx.listener(move |this, _, _, cx| this.run_act(act, path.clone(), cx)))
+                    })
+            };
+            let can = !self.jobs.contains_key(&clip.path) && !pirouette_core::discord::fits(clip.size);
+            if !self.narrow {
+                f = f.child(key("foot-compress", "Compress", "Ctrl D", Act::Compress, can));
+            }
+            f = f
+                .child(key("foot-edit", "Edit", "E", Act::Edit, true))
+                .child(key("foot-play", "Play", "↵", Act::Play, true));
+        }
+        f
+    }
+
     fn on_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
         if let Some(e) = self.editor.as_mut() {
             if e.drag.is_some() {
@@ -172,40 +308,64 @@ impl PirouetteApp {
             window.focus(&self.focus);
             return;
         }
+        // While typing in the search box, none of the clip keys apply.
+        if self.search.read(cx).focus.is_focused(window) {
+            return;
+        }
+        if k == "f" && m.secondary() {
+            if self.editor.as_ref().is_none_or(|e| e.busy.is_none()) {
+                let focus = self.search.read(cx).focus.clone();
+                window.focus(&focus);
+                self.search.update(cx, |s, cx| s.select_all(cx));
+                cx.notify();
+            }
+            return;
+        }
         if self.editor.is_some() {
             self.editor_key(k, m.shift, cx);
             return;
         }
         if self.tab != Tab::Clips {
+            if k == "escape" {
+                self.tab = Tab::Clips;
+                cx.notify();
+            }
             return;
         }
-        match k {
-            "enter" => {
-                if let Some(p) = self.selected.clone() {
-                    self.run_act(Act::Edit, p, cx);
-                }
-            }
-            "delete" => self.act_selected(Act::Delete, cx),
-            "backspace" if cfg!(target_os = "macos") => self.act_selected(Act::Delete, cx),
-            "c" if m.secondary() => self.act_selected(Act::Copy, cx),
-            "left" => self.move_focus(-1, 0, cx),
-            "right" => self.move_focus(1, 0, cx),
-            "up" => self.move_focus(0, -1, cx),
-            "down" => self.move_focus(0, 1, cx),
-            "menu" => self.menu_from_keyboard(cx),
-            "f10" if m.shift => self.menu_from_keyboard(cx),
-            _ => {}
-        }
-    }
-
-    fn act_selected(&mut self, act: Act, cx: &mut Context<Self>) {
-        if let Some(p) = self.selected.clone() {
+        // Everything but Delete acts on the clip the hero shows.
+        let shown = self.hero_clip().map(|c| c.path.clone());
+        let act = match k {
+            "enter" => Some(Act::Play),
+            "e" if !m.secondary() => Some(Act::Edit),
+            "d" if m.secondary() => Some(Act::Compress),
+            "c" if m.secondary() => Some(Act::Copy),
+            "delete" => return self.delete_selected(cx),
+            "backspace" if cfg!(target_os = "macos") => return self.delete_selected(cx),
+            "left" => return self.move_focus(-1, 0, cx),
+            "right" => return self.move_focus(1, 0, cx),
+            "up" => return self.move_focus(0, -1, cx),
+            "down" => return self.move_focus(0, 1, cx),
+            "menu" => return self.menu_from_keyboard(cx),
+            "f10" if m.shift => return self.menu_from_keyboard(cx),
+            _ => None,
+        };
+        if let (Some(act), Some(p)) = (act, shown) {
             self.run_act(act, p, cx);
         }
     }
 
+    /// Delete needs a clip the user picked, and that is still listed.
+    fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        if self.focused_pos().is_some()
+            && let Some(p) = self.selected.clone()
+        {
+            self.run_act(Act::Delete, p, cx);
+        }
+    }
+
     fn menu_from_keyboard(&mut self, cx: &mut Context<Self>) {
-        if self.selected.is_none() {
+        if self.focused_pos().is_none() {
+            self.selected = None;
             self.move_focus(0, 0, cx);
         }
         if let Some(p) = self.selected.clone() {
@@ -215,183 +375,87 @@ impl PirouetteApp {
         }
     }
 
+    /// Whether a menu item can be used on `path`.
+    fn menu_enabled(&self, path: &std::path::Path, i: usize) -> bool {
+        MENU[i].act != Act::Compress
+            || self.clip(path).is_some_and(|c| !discord::fits(c.size) && !self.jobs.contains_key(path))
+    }
+
     fn menu_key(&mut self, k: &str, cx: &mut Context<Self>) {
-        let n = MENU.len();
-        let Some(m) = self.menu.as_mut() else { return };
+        let Some(m) = self.menu.as_ref() else { return };
+        let (sel, path) = (m.sel, m.path.clone());
         match k {
             "escape" => self.close_menu(true, cx),
-            "down" => {
-                m.sel = Some(m.sel.map_or(0, |s| (s + 1) % n));
-                cx.notify();
-            }
-            "up" => {
-                m.sel = Some(m.sel.map_or(n - 1, |s| (s + n - 1) % n));
+            "down" | "up" => {
+                let next = step_menu(sel, if k == "down" { 1 } else { -1 }, |i| self.menu_enabled(&path, i));
+                if let Some(m) = self.menu.as_mut() {
+                    m.sel = next;
+                }
                 cx.notify();
             }
             "enter" => {
-                if let Some(s) = m.sel {
-                    let (act, path) = (MENU[s].act, m.path.clone());
-                    self.run_act(act, path, cx);
+                if let Some(s) = sel.filter(|&s| self.menu_enabled(&path, s)) {
+                    self.run_act(MENU[s].act, path, cx);
                 }
             }
             _ => {}
         }
     }
 
-    fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (dot, text, problem) = self.status_line();
-        let double_click = |ev: &MouseDownEvent, window: &mut Window, _: &mut App| {
-            if cfg!(target_os = "macos") && ev.click_count == 2 {
-                window.titlebar_double_click();
-            }
-        };
-        // Logo + name: part of the drag area.
-        let brand = div()
-            .flex_none()
-            .h_full()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .pl(titlebar_left_pad(window))
-            .pr(px(14.))
-            .font_weight(FontWeight::BOLD)
-            .window_control_area(WindowControlArea::Drag)
-            .on_mouse_down(MouseButton::Left, double_click)
-            .child(img(icon()).size(px(22.)))
-            .child("Pirouette");
-        // Everything right of the tabs is drag area too, with the status on the right.
-        let drag = div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .items_center()
-            .justify_end()
-            .gap(px(12.))
-            .pl(px(14.))
-            .pr(px(14.))
-            .window_control_area(WindowControlArea::Drag)
-            .on_mouse_down(MouseButton::Left, double_click)
-            .when(!problem.is_empty(), |d| {
-                d.child(div().min_w_0().truncate().text_size(px(11.)).text_color(c(WARN)).child(problem.clone()))
-            })
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(7.))
-                    .text_size(px(12.))
-                    .text_color(c(DIM))
-                    .child(div().flex_none().size(px(7.)).rounded_full().bg(c(dot)))
-                    .child(text),
-            );
-        div()
-            .h(px(TITLEBAR_H))
-            .flex_none()
-            .flex()
-            .items_center()
-            .border_b_1()
-            .border_color(c(LINE))
-            .child(brand)
-            .child(self.render_tabs(cx))
-            .child(drag)
-            .children(window_controls(window))
-    }
-
-    /// (dot colour, text, audio problem)
-    fn status_line(&self) -> (u32, String, String) {
-        let now = crate::backend::now_unix();
-        match &self.status {
-            Some(s) if now.saturating_sub(s.updated_unix) <= 10 => {
-                (OK, format!("Buffering · {} s", s.replay_seconds), s.audio_problem.clone())
-            }
-            _ => (0x5c574f, "Recorder not running".into(), String::new()),
-        }
-    }
-
-    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tab = |id: &'static str, label: &'static str, t: Tab| {
-            let on = self.tab == t;
-            // Flat text tab: no box, just a thin underline under the current one.
-            div()
-                .id(id)
-                .h(px(28.))
-                .flex()
-                .items_center()
-                .px(px(10.))
-                .text_size(px(12.5))
-                .cursor_pointer()
-                .border_b_2()
-                .border_color(if on { c(0xb4b8c0) } else { ca(0, 0) })
-                .text_color(c(if on { 0xffffff } else { DIM }))
-                .when(!on, |d| d.hover(|s| s.text_color(c(TEXT))))
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.tab = t;
-                    this.close_menu(false, cx);
-                    cx.notify();
-                }))
-        };
-        div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .child(tab("tab-clips", "Clips", Tab::Clips))
-            .child(tab("tab-settings", "Settings", Tab::Settings))
-    }
-
     fn render_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let m = self.menu.as_ref()?;
         let (path, ver, closing, animate, sel) = (m.path.clone(), m.ver, m.closing, m.animate, m.sel);
         let vp = window.viewport_size();
-        let menu_w = 276.0;
-        let x = f32::from(m.pos.x).min(f32::from(vp.width) - (menu_w + 12.0)).max(4.0);
-        let y = f32::from(m.pos.y).min(f32::from(vp.height) - 244.0).max(4.0);
+        let x = f32::from(m.pos.x).min(f32::from(vp.width) - MENU_W - 8.0).max(4.0);
+        let y = f32::from(m.pos.y).min(f32::from(vp.height) - menu_height() - 8.0).max(4.0);
+        let size = self.clip(&path).map_or(0, |c| c.size);
 
         let mut panel = div()
             .id("menu")
             .absolute()
             .left(px(x))
             .top(px(y))
-            .w(px(menu_w))
-            .p(px(5.))
+            .w(px(MENU_W))
+            .p(px(MENU_PAD))
             .flex()
             .flex_col()
-            .bg(c(RAISE))
-            .border_1()
-            .border_color(c(MENU_LINE))
-            .rounded(px(10.))
+            .bg(c(MENU_BG))
+            .rounded(px(9.))
             .occlude()
-            .shadow(vec![BoxShadow {
-                color: ca_hsla(0x000000, 0xaa),
-                offset: point(px(0.), px(10.)),
-                blur_radius: px(30.),
-                spread_radius: px(0.),
-            }]);
+            .shadow(vec![
+                BoxShadow { color: ca(MENU_EDGE, 0xff).into(), offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(1.) },
+                BoxShadow { color: ca(0x000000, 0xaa).into(), offset: point(px(0.), px(14.)), blur_radius: px(34.), spread_radius: px(0.) },
+            ]);
         for (i, it) in MENU.iter().enumerate() {
             if it.sep_before {
-                panel = panel.child(div().h(px(1.)).mx(px(2.)).my(px(4.)).bg(c(MENU_LINE)));
+                panel = panel.child(div().flex_none().h(px(1.)).mx(px(4.)).my(px(5.)).bg(c(0x34262a)));
             }
-            let active = sel == Some(i);
+            let enabled = self.menu_enabled(&path, i);
+            let danger = it.act == Act::Delete;
+            let two = it.act == Act::Compress;
+            let note = two.then(|| {
+                if size > 0 && discord::fits(size) {
+                    "Already under 50 MB"
+                } else if !enabled {
+                    "Already compressing"
+                } else {
+                    "Fits 50 MB, best quality that fits"
+                }
+            });
             let p = path.clone();
             let act = it.act;
             let row = div()
                 .id(("mi", i))
+                .flex_none()
                 .flex()
-                .justify_between()
                 .items_center()
-                .gap(px(12.))
+                .gap(px(10.))
                 .w_full()
-                .px(px(10.))
-                .py(px(7.))
+                .h(px(if two { ITEM2_H } else { ITEM_H }))
+                .px(px(9.))
                 .rounded(px(6.))
-                .cursor_pointer()
-                .bg(if active { ca(0xffffff, 0x10) } else { ca(0, 0) })
-                .text_color(c(if act == Act::Delete { DANGER } else { TEXT }))
-                .hover(|s| s.bg(ca(0xffffff, 0x10)))
-                .on_click(cx.listener(move |this, _, _, cx| this.run_act(act, p.clone(), cx)))
+                .text_color(c(if danger { DANGER } else { TEXT }))
+                .child(crate::gfx::icon(it.icon, if danger { DANGER } else { SOFT }))
                 .child(
                     div()
                         .flex_1()
@@ -399,33 +463,27 @@ impl PirouetteApp {
                         .flex()
                         .flex_col()
                         .child(div().child(it.label))
-                        .when(!it.sub.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::NORMAL)
-                                    .text_color(c(DIM))
-                                    .child(it.sub),
-                            )
-                        }),
+                        .children(note.map(|n| {
+                            div().text_size(px(11.5)).line_height(px(15.)).text_color(c(DIM)).truncate().child(n)
+                        })),
                 )
                 .when(!it.kbd.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .text_size(px(11.5))
-                            .text_color(c(DIM))
-                            .child(it.kbd),
-                    )
+                    d.child(div().flex_none().text_size(px(11.5)).text_color(c(DIM)).child(it.kbd))
                 });
+            let row = if enabled {
+                row.when(sel == Some(i), |d| d.bg(c(SEL)))
+                    .hover(|s| s.bg(c(SEL)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.run_act(act, p.clone(), cx)))
+            } else {
+                row.opacity(0.45)
+            };
             panel = panel.child(row);
         }
 
         let panel: AnyElement = if closing {
             anim::exit(panel, ("menu-out", ver), 100, -4.0).into_any_element()
         } else if animate {
-            anim::enter(panel, ("menu-in", ver), 0, 125, -4.0).into_any_element()
+            anim::enter(panel, ("menu-in", ver), 0, 130, -5.0).into_any_element()
         } else {
             panel.into_any_element()
         };
@@ -449,17 +507,18 @@ impl PirouetteApp {
 
     fn render_toast(&self) -> Option<AnyElement> {
         let t = self.toast.as_ref()?;
-        let bottom = if self.editor.is_some() { 62.0 } else { 14.0 };
+        let bottom = if self.editor.is_none() && self.tab == Tab::Settings { 14.0 } else { FOOT_H + 12.0 };
         let pill = div()
+            .min_w_0()
             .px(px(14.))
             .py(px(9.))
-            .rounded(px(10.))
-            .bg(c(RAISE))
+            .rounded(px(9.))
+            .bg(c(MENU_BG))
             .border_1()
-            .border_color(c(EDGE))
+            .border_color(c(MENU_EDGE))
             .text_color(c(if t.error { DANGER } else { TEXT }))
             .shadow(vec![BoxShadow {
-                color: ca_hsla(0x000000, 0x80),
+                color: ca(0x000000, 0x80).into(),
                 offset: point(px(0.), px(6.)),
                 blur_radius: px(20.),
                 spread_radius: px(0.),
@@ -485,6 +544,36 @@ impl PirouetteApp {
     }
 }
 
-fn ca_hsla(v: u32, a: u8) -> gpui::Hsla {
-    ca(v, a).into()
+/// The bar along the bottom of Clips and the editor.
+pub fn foot() -> gpui::Div {
+    div()
+        .flex_none()
+        .h(px(FOOT_H))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .pl(px(26.))
+        .pr(px(14.))
+        .border_t_1()
+        .border_color(c(LINE))
+        .bg(c(MAIN))
+        .text_size(px(12.5))
+        .text_color(c(SOFT))
+        .whitespace_nowrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_arrows_skip_disabled_items() {
+        let not_compress = |i: usize| MENU[i].act != Act::Compress;
+        assert_eq!(step_menu(None, 1, not_compress), Some(0));
+        assert_eq!(step_menu(None, -1, not_compress), Some(5));
+        assert_eq!(step_menu(Some(2), 1, not_compress), Some(4));
+        assert_eq!(step_menu(Some(4), -1, not_compress), Some(2));
+        assert_eq!(step_menu(Some(5), 1, not_compress), Some(0));
+        assert_eq!(menu_height(), 5.0 * 32.0 + 45.0 + 11.0 + 10.0);
+    }
 }

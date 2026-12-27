@@ -182,7 +182,7 @@ pub fn hero_compose(src: Option<&Rgba>, w: u32, h: u32, scale: f32) -> Rgba {
             let v = y as f32 / ch as f32;
             opaque(if smooth(0.0, 0.9, v) > bay(x, y) { bg } else { c3(SEL2) })
         });
-        p.pixels.chunks_exact(4).map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect()
+        p.pixels.as_chunks::<4>().0.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect()
     });
     // Logical size of one cell.
     let cs = cell as f32 / scale;
@@ -337,7 +337,7 @@ mod tests {
         let new_share = |k| {
             let f = hero_step(&a, &b, 2, k, 8);
             let n = |x0: u32, x1: u32| (x0..x1).filter(|&x| (0..60).any(|y| px(&f, x, y) == px(&b, 0, 0))).count();
-            let all = f.pixels.chunks_exact(4).filter(|p| p[0] == 0x9a).count();
+            let all = f.pixels.as_chunks::<4>().0.iter().filter(|p| p[0] == 0x9a).count();
             (all, n(0, 30), n(90, 120))
         };
         let steps: Vec<_> = (1..8).map(new_share).collect();
