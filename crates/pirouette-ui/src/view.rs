@@ -12,7 +12,6 @@ use crate::app::{Act, PirouetteApp, Tab};
 use crate::icons::Icon;
 use crate::theme::{MENU as MENU_BG, *};
 use crate::view_side::{NARROW_BELOW, SIDE_NARROW_W, SIDE_W, double_click_zooms};
-use crate::widgets::{Tnum, kbd};
 
 /// Height of the drag strip along the top of the main area, and of the
 /// editor's top row.
@@ -183,13 +182,7 @@ impl Render for PirouetteApp {
             let at_top = self.clips_at_top();
             (self.render_clips(window, cx).into_any_element(), at_top)
         };
-        let footer: Option<AnyElement> = if self.editor.is_some() {
-            Some(self.render_editor_footer(window, cx).into_any_element())
-        } else if settings {
-            None
-        } else {
-            Some(self.render_clips_footer(cx).into_any_element())
-        };
+        let footer = self.editor.is_some().then(|| self.render_editor_footer(window, cx).into_any_element());
 
         let main = div()
             .relative()
@@ -251,44 +244,6 @@ impl Render for PirouetteApp {
 }
 
 impl PirouetteApp {
-    /// `name · game` and the three main actions with their keys.
-    fn render_clips_footer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let clip = self.hero_clip().cloned();
-        let label = clip.as_ref().map(|c| format!("{}  ·  {}", crate::fmt::stem(&c.file_name), crate::fmt::game(&c.game)));
-        let mut f = foot().child(div().flex_1().min_w_0().truncate().tnum().children(label));
-        if let Some(clip) = clip {
-            let key = |id: &'static str, label: &'static str, cap: &'static str, act: Act, on: bool| {
-                let path = clip.path.clone();
-                div()
-                    .id(id)
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(px(30.))
-                    .px(px(6.))
-                    .rounded(px(6.))
-                    .text_color(c(TEXT))
-                    .child(label)
-                    .child(kbd(cap))
-                    .when(!on, |d| d.opacity(0.45).cursor_not_allowed())
-                    .when(on, |d| {
-                        d.cursor_pointer()
-                            .hover(|s| s.bg(ca(0xffffff, 0x0b)))
-                            .on_click(cx.listener(move |this, _, _, cx| this.run_act(act, path.clone(), cx)))
-                    })
-            };
-            let can = !self.jobs.contains_key(&clip.path) && !pirouette_core::discord::fits(clip.size);
-            if !self.narrow {
-                f = f.child(key("foot-compress", "Compress", "Ctrl D", Act::Compress, can));
-            }
-            f = f
-                .child(key("foot-edit", "Edit", "E", Act::Edit, true))
-                .child(key("foot-play", "Play", "↵", Act::Play, true));
-        }
-        f
-    }
-
     fn on_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
         if let Some(e) = self.editor.as_mut() {
             if e.drag.is_some() {
@@ -520,7 +475,7 @@ impl PirouetteApp {
 
     fn render_toast(&self) -> Option<AnyElement> {
         let t = self.toast.as_ref()?;
-        let bottom = if self.editor.is_none() && self.tab == Tab::Settings { 14.0 } else { FOOT_H + 12.0 };
+        let bottom = if self.editor.is_some() { FOOT_H + 12.0 } else { 14.0 };
         let pill = div()
             .min_w_0()
             .px(px(14.))
@@ -557,7 +512,7 @@ impl PirouetteApp {
     }
 }
 
-/// The bar along the bottom of Clips and the editor.
+/// The bar along the bottom of the editor.
 pub fn foot() -> gpui::Div {
     div()
         .flex_none()
