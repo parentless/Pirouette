@@ -83,6 +83,9 @@ pub struct Config {
     /// Extra per-app tracks, each "Name: app.exe, other.exe".
     pub app_tracks: Vec<String>,
     pub save_folder: String,
+    /// The size the window's "Compress" aims for. Only here so that saving
+    /// the file from this side doesn't lose it.
+    pub compress_mb: u32,
     pub save_sound: bool,
     /// A .wav file to play instead of the built-in chime; empty = chime.
     pub save_sound_file: String,
@@ -138,6 +141,7 @@ impl Default for Config {
             separate_audio_tracks: false,
             app_tracks: Vec::new(),
             save_folder: path::join(&videos, "Pirouette"),
+            compress_mb: 50,
             save_sound: true,
             save_sound_file: String::new(),
             notifications: true,
@@ -240,6 +244,7 @@ impl Config {
                 "separate_audio_tracks" => set(&mut self.separate_audio_tracks, flag()),
                 "app_tracks" => set(&mut self.app_tracks, parse_string_array(value)),
                 "save_folder" => set(&mut self.save_folder, text()),
+                "compress_mb" => set(&mut self.compress_mb, num()),
                 "save_sound" => set(&mut self.save_sound, flag()),
                 "save_sound_file" => set(&mut self.save_sound_file, text()),
                 "notifications" => set(&mut self.notifications, flag()),
@@ -287,6 +292,7 @@ impl Config {
         line("separate_audio_tracks", self.separate_audio_tracks.to_string());
         line("app_tracks", list(&self.app_tracks));
         line("save_folder", s(&self.save_folder));
+        line("compress_mb", self.compress_mb.to_string());
         line("save_sound", self.save_sound.to_string());
         line("save_sound_file", s(&self.save_sound_file));
         line("notifications", self.notifications.to_string());
@@ -417,6 +423,7 @@ mod tests {
         cfg.microphone = true;
         cfg.capture_cursor = false;
         cfg.fps = 144;
+        cfg.compress_mb = 20;
         cfg.theme = Theme::Dark;
         cfg.hold_frames = true;
         cfg.capture_stats = true;
@@ -543,5 +550,37 @@ fps = nope
         assert_eq!(parse_string_array("[]"), Some(vec![]));
         assert_eq!(parse_string_array(r#"["a" "b"]"#), None);
         assert_eq!(parse_string_array(r#"["a""#), None);
+    }
+
+    /// The window reads and writes the same file with its own code.
+    #[test]
+    fn the_window_agrees_on_every_setting() {
+        let dir = std::env::temp_dir().join(format!("pirouette-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let in_window = |cfg: &Config| {
+            std::fs::write(dir.join("config.toml"), cfg.to_toml()).unwrap();
+            pirouette_core::settings::load_config(&dir)
+        };
+        let mut cfg = Config::default();
+        let defaults = pirouette_core::settings::Config { save_folder: (&cfg.save_folder).into(), ..Default::default() };
+        assert_eq!(in_window(&cfg), defaults);
+
+        cfg.microphone = true;
+        cfg.separate_audio_tracks = true;
+        cfg.app_tracks = vec!["Discord: discord.exe".into()];
+        cfg.bitrate_mbps = 35;
+        cfg.replay_seconds = 120;
+        let window = in_window(&cfg);
+        assert_eq!(window.app_tracks, cfg.app_tracks);
+        assert_eq!(window.buffer_mb(crate::audio::app_capture_supported()), cfg.estimated_memory_mb());
+
+        // And back: what the window saves is what the recorder reads.
+        let list = pirouette_core::settings::format_list(&["A: a.exe".into(), r#"B "b": b.exe"#.into()]);
+        let updates = [("app_tracks", list), ("compress_mb", "20".into()), ("save_sound_file", r"C:\a b.wav".into())];
+        pirouette_core::settings::save_keys(&dir, &updates).unwrap();
+        cfg.parse(&std::fs::read_to_string(dir.join("config.toml")).unwrap());
+        assert_eq!(cfg.app_tracks, ["A: a.exe", r#"B "b": b.exe"#]);
+        assert_eq!((cfg.compress_mb, cfg.save_sound_file.as_str()), (20, r"C:\a b.wav"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

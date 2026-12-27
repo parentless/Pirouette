@@ -7,7 +7,6 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use pirouette_core::clips::ClipInfo;
-use pirouette_core::discord;
 use pirouette_core::mp4::{Probe, TrimRange};
 use gpui::{Bounds, Pixels, RenderImage};
 
@@ -125,10 +124,6 @@ impl Editor {
         }
         let total = self.probe.as_ref().map(|p| p.file_size).unwrap_or(self.clip.size);
         timeline::proportional_size(total, self.start, self.end, self.duration)
-    }
-
-    pub fn fits(&self) -> bool {
-        discord::fits(self.est_size())
     }
 
     /// Move the playhead, within the trim, and show that frame. Stops playback.

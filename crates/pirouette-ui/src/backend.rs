@@ -15,11 +15,13 @@ use pirouette_core::mp4::{Probe, TrimRange, TrimResult};
 use pirouette_core::settings::{Config, RecorderStatus};
 pub use pirouette_media::{CompressJob, Rgba};
 
-static DEMO: OnceLock<bool> = OnceLock::new();
-static SET_AUTOSTART: OnceLock<fn(bool) -> bool> = OnceLock::new();
+use crate::recorder::{Devices, Recorder};
 
-pub fn init(set_autostart: fn(bool) -> bool) {
-    let _ = SET_AUTOSTART.set(set_autostart);
+static DEMO: OnceLock<bool> = OnceLock::new();
+static RECORDER: OnceLock<Recorder> = OnceLock::new();
+
+pub fn init(recorder: Recorder) {
+    let _ = RECORDER.set(recorder);
     let on = std::env::var("PIROUETTE_DEMO").map(|v| !v.is_empty() && v != "0").unwrap_or(false);
     let _ = DEMO.set(on);
     if on {
@@ -45,12 +47,10 @@ pub fn load_config() -> Config {
     if is_demo() {
         return Config {
             save_folder: demo::dir(),
-            theme: "dark".into(),
-            replay_seconds: 60,
-            gpu_priority: "low".into(),
+            microphone: true,
             low_impact: true,
             start_with_windows: true,
-            open_window_on_start: false,
+            ..Config::default()
         };
     }
     pirouette_core::settings::load_config(&config_dir())
@@ -63,9 +63,41 @@ pub fn save_keys(updates: &[(&str, String)]) -> io::Result<()> {
     pirouette_core::settings::save_keys(&config_dir(), updates)
 }
 
+fn recorder() -> Recorder {
+    RECORDER.get().copied().unwrap_or_default()
+}
+
 /// Start the recorder with Windows, or stop doing so.
 pub fn set_autostart(on: bool) -> bool {
-    is_demo() || SET_AUTOSTART.get().is_some_and(|set| set(on))
+    is_demo() || (recorder().set_autostart)(on)
+}
+
+pub fn devices() -> Devices {
+    if !is_demo() {
+        return (recorder().devices)();
+    }
+    let named = |names: [&str; 3]| names.iter().map(|n| (n.to_lowercase(), n.to_string())).collect();
+    Devices {
+        displays: vec!["Display 1, 2560x1440 (main)".into(), "Display 2, 1920x1080".into()],
+        outputs: named(["Speakers (Realtek Audio)", "Headphones (Arctis Nova 7)", "Voicemeeter Input (VB-Audio Voicemeeter VAIO)"]),
+        microphones: named(["Microphone (Arctis Nova 7)", "Microphone (Yeti)", "Voicemeeter Out B1"]),
+        app_capture: true,
+    }
+}
+
+pub fn apps_with_audio() -> Vec<String> {
+    if is_demo() {
+        return ["cs2.exe", "Discord.exe", "Spotify.exe", "firefox.exe"].map(String::from).into();
+    }
+    (recorder().apps_with_audio)()
+}
+
+pub fn hotkey_name(modifiers: u32, key: u32) -> String {
+    (recorder().hotkey_name)(modifiers, key)
+}
+
+pub fn play_sound(file: &str) {
+    (recorder().play_sound)(file)
 }
 
 pub fn read_status() -> Option<RecorderStatus> {

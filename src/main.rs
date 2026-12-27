@@ -49,10 +49,52 @@ pub const VERSION: &str = match option_env!("PIROUETTE_VERSION") {
 /// Whether this build has the window.
 pub const HAS_WINDOW: bool = cfg!(all(feature = "window", not(feature = "nostd")));
 
+/// What the window can't do by itself, lent to it by the recorder's code. It
+/// runs in the window's process, so it also works while the recorder doesn't.
+#[cfg(all(feature = "window", not(feature = "nostd")))]
+fn run_window() {
+    // The audio lists use COM, on whichever thread the window asks from.
+    fn init_com() {
+        use windows::Win32::System::Com::COINIT_MULTITHREADED;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+    }
+    fn devices() -> pirouette_ui::Devices {
+        init_com();
+        let list = |v: Vec<audio::DeviceInfo>| v.into_iter().map(|d| (d.id, d.name)).collect();
+        pirouette_ui::Devices {
+            displays: capture::list_monitors()
+                .into_iter()
+                .map(|m| {
+                    // The part that matters first: long names get cut short.
+                    let (name, primary) = m.name.split_once(" (").unwrap_or((&m.name, ""));
+                    let main = if primary.is_empty() { "" } else { " (main)" };
+                    format!("{name}, {}x{}{main}", m.width, m.height)
+                })
+                .collect(),
+            outputs: list(audio::list_outputs()),
+            microphones: list(audio::list_microphones()),
+            app_capture: audio::app_capture_supported(),
+        }
+    }
+    fn apps_with_audio() -> Vec<String> {
+        init_com();
+        audio::apps_with_audio()
+    }
+    pirouette_ui::run(pirouette_ui::Recorder {
+        set_autostart: util::set_autostart,
+        devices,
+        apps_with_audio,
+        hotkey_name: util::hotkey_name,
+        play_sound: util::play_saved_sound,
+    });
+}
+
 /// Launched while the recorder is already running: bring up the window.
 #[cfg(all(feature = "window", not(feature = "nostd")))]
 fn launched_again() {
-    pirouette_ui::run(util::set_autostart);
+    run_window();
 }
 
 /// Without a window, the running recorder shows its settings.
@@ -75,7 +117,7 @@ fn main() {
     // recorder stays tiny while the window is closed.
     #[cfg(all(feature = "window", not(feature = "nostd")))]
     if std::env::args().any(|a| a == "--ui") {
-        pirouette_ui::run(util::set_autostart);
+        run_window();
         return;
     }
     unsafe {

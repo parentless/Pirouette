@@ -56,7 +56,7 @@ Nothing is re-encoded, so a trim is quick and looks exactly like the original. I
   <img src="docs/menu.webp" alt="Right-click menu on a clip: Play, Edit, Show in folder, Compress for Discord, Copy file, Delete" width="720">
 </p>
 
-**Compress for Discord** gets a clip under 50 MB. If it already fits, it's copied as it is. If not, it's re-encoded at the best quality that fits. That does cost some quality, and more so for long clips. Trimming first helps, and the editor can do both in one go.
+**Compress for Discord** gets a clip under the size you pick in the settings: 8, 10, 20, 25, 50 or 100 MB. It starts at 50. If the clip already fits, it's copied as it is. If not, it's re-encoded at the best quality that fits. That does cost some quality, and more so for long clips and small sizes, where the picture gets smaller too. Trimming first helps, and the editor can do both in one go.
 
 **Copy file** puts the clip on the clipboard, ready to paste into a chat. **Delete** moves it to the Recycle Bin.
 
@@ -78,7 +78,7 @@ Nothing is re-encoded, so a trim is quick and looks exactly like the original. I
 ## Made to stay out of the way
 
 <p align="center">
-  <img src="docs/settings.webp" alt="Settings: GPU priority, low-impact mode, startup switches, replay length and updates" width="860">
+  <img src="docs/settings.webp" alt="Settings: save hotkey, replay length, video, audio and more, all on one page" width="860">
 </p>
 
 - **The window is optional.** It's the same exe, started a second time as its own process. Close it and it's gone from memory, while the recorder carries on. Double-click the tray icon, or start Pirouette again, to get it back.
@@ -94,7 +94,7 @@ Nothing is re-encoded, so a trim is quick and looks exactly like the original. I
 - **Clip names:** after the app on screen, like `cs2 2026-12-26 21-14-03.mp4`. That's how the window sorts them by game.
 - **Audio trouble:** if another app has locked a device, the tray icon's tooltip says so.
 
-You'll find these under **Open full settings**, or in the tray menu. Settings and the log live in `%APPDATA%\pirouette\`.
+Everything is on the window's **Settings** page, which the tray menu opens too. Settings and the log live in `%APPDATA%\pirouette\`.
 
 ## Build it yourself
 

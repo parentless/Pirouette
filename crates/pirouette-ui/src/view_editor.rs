@@ -140,7 +140,7 @@ impl PirouetteApp {
             timeline::time_to_frac(e.end, dur),
             timeline::time_to_frac(e.playhead, dur),
         );
-        let fits = e.fits();
+        let (fits, limit) = (self.fits(e.est_size()), self.limit());
 
         // ------------------------------------------------------ preview
         // The clip's own shape, as large as the window allows.
@@ -307,7 +307,7 @@ impl PirouetteApp {
             .child(inner);
 
         // ------------------------------------------------------ facts
-        let fact = |label: &'static str, value: String| {
+        let fact = |label: String, value: String| {
             div()
                 .flex()
                 .flex_col()
@@ -324,10 +324,10 @@ impl PirouetteApp {
             .gap_y(px(10.))
             .mt(px(20.))
             .tnum()
-            .child(fact("Start", fmt::time_tenths(e.start)))
-            .child(fact("End", fmt::time_tenths(e.end)))
-            .child(fact("Length", fmt::time_tenths(e.len())))
-            .child(fact(if fits { "Size, fits Discord" } else { "Size, over 50 MB" }, fmt::size(est)));
+            .child(fact("Start".into(), fmt::time_tenths(e.start)))
+            .child(fact("End".into(), fmt::time_tenths(e.end)))
+            .child(fact("Length".into(), fmt::time_tenths(e.len())))
+            .child(fact(format!("Size, {} {limit}", if fits { "fits" } else { "over" }), fmt::size(est)));
 
         let compress: Option<AnyElement> = (!fits).then(|| {
             let on = busy.is_none() && ready;

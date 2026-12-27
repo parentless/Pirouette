@@ -7,7 +7,6 @@ use gpui::{
 };
 
 use crate::anim;
-use pirouette_core::discord;
 use crate::app::{Act, PirouetteApp, Tab};
 use crate::icons::Icon;
 use crate::theme::{MENU as MENU_BG, *};
@@ -176,8 +175,8 @@ impl Render for PirouetteApp {
             let at_top = self.editor_scroll.offset().y >= px(-1.);
             (self.render_editor(window, cx).into_any_element(), at_top)
         } else if settings {
-            let at_top = self.settings_scroll.offset().y >= px(-1.);
-            (self.render_settings(window, cx).into_any_element(), at_top)
+            // Nothing scrolls into its top strip.
+            (self.render_settings(window, cx).into_any_element(), true)
         } else {
             let at_top = self.clips_at_top();
             (self.render_clips(window, cx).into_any_element(), at_top)
@@ -218,6 +217,7 @@ impl Render for PirouetteApp {
             // it back here. Not with `track_focus`: that claims the click, and
             // Windows then won't move the window by its title bar.
             .on_any_mouse_down(cx.listener(|this, _, window, _| {
+                this.stop_recording_hotkey();
                 if !window.default_prevented() {
                     window.focus(&this.focus);
                 }
@@ -237,6 +237,7 @@ impl Render for PirouetteApp {
             .child(self.render_sidebar(window, cx))
             .child(main)
             .children(self.render_menu(window, cx))
+            .children(self.render_pick(window, cx))
             .children(self.render_toast())
             // Outer frame, drawn last so it sits on top of everything.
             .child(div().absolute().top_0().left_0().size_full().border_1().border_color(c(EDGE)))
@@ -270,13 +271,21 @@ impl PirouetteApp {
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = ev.keystroke.key.as_str();
         let m = &ev.keystroke.modifiers;
+        if self.recording.is_some() {
+            self.hotkey_from_window(ev, cx);
+            return;
+        }
+        if self.pick.is_some() {
+            self.pick_key(k, cx);
+            return;
+        }
         if self.menu.as_ref().is_some_and(|m| !m.closing) {
             self.menu_key(k, cx);
             window.focus(&self.focus);
             return;
         }
-        // While typing in the search box, none of the clip keys apply.
-        if self.search.read(cx).focus.is_focused(window) {
+        // While typing, none of the clip keys apply.
+        if self.typing(window, cx) {
             return;
         }
         if k == "f" && m.secondary() {
@@ -345,7 +354,7 @@ impl PirouetteApp {
     /// Whether a menu item can be used on `path`.
     fn menu_enabled(&self, path: &std::path::Path, i: usize) -> bool {
         MENU[i].act != Act::Compress
-            || self.clip(path).is_some_and(|c| !discord::fits(c.size) && !self.jobs.contains_key(path))
+            || self.clip(path).is_some_and(|c| !self.fits(c.size) && !self.jobs.contains_key(path))
     }
 
     fn menu_key(&mut self, k: &str, cx: &mut Context<Self>) {
@@ -401,12 +410,12 @@ impl PirouetteApp {
             let danger = it.act == Act::Delete;
             let two = it.act == Act::Compress;
             let note = two.then(|| {
-                if size > 0 && discord::fits(size) {
-                    "Already under 50 MB"
+                if size > 0 && self.fits(size) {
+                    format!("Already under {}", self.limit())
                 } else if !enabled {
-                    "Already compressing"
+                    "Already compressing".to_string()
                 } else {
-                    "Fits 50 MB, best quality that fits"
+                    format!("Fits {}, best quality that fits", self.limit())
                 }
             });
             let p = path.clone();
@@ -596,6 +605,117 @@ mod window_tests {
         assert_eq!(focus(cx), (false, true));
     }
 
+    /// Click the middle of a button that opens a list.
+    fn open_list(app: &gpui::Entity<PirouetteApp>, pick: crate::settings::Pick, cx: &mut gpui::VisualTestContext) {
+        let at = cx.update(|_, cx| app.read(cx).pick_places.borrow()[&pick].center());
+        cx.simulate_click(at, Default::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_list_changes_a_setting(cx: &mut TestAppContext) {
+        use crate::settings::Pick;
+        crate::backend::use_demo();
+        let (app, cx) = cx.add_window_view(|window, cx| PirouetteApp::new(window, cx));
+        app.update(cx, |app, cx| app.show_settings(cx));
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| app.read(cx).config.replay_seconds), 60);
+
+        // With the keyboard: from 1 minute two down.
+        open_list(&app, Pick::Replay, cx);
+        cx.simulate_keystrokes("down down enter");
+        assert_eq!(cx.update(|_, cx| (app.read(cx).config.replay_seconds, app.read(cx).pick.is_some())), (120, false));
+        // Escape closes the list, not the page.
+        open_list(&app, Pick::Replay, cx);
+        cx.simulate_keystrokes("down escape");
+        assert!(cx.update(|_, cx| app.read(cx).pick.is_none() && app.read(cx).tab == Tab::Settings));
+        assert_eq!(cx.update(|_, cx| app.read(cx).config.replay_seconds), 120);
+        // With the mouse: the second choice (30 seconds) is one and a half rows down.
+        open_list(&app, Pick::Replay, cx);
+        let button = cx.update(|_, cx| app.read(cx).pick_places.borrow()[&Pick::Replay]);
+        cx.simulate_click(point(button.center().x, button.bottom() + px(4. + 5. + 48.)), Default::default());
+        assert_eq!(cx.update(|_, cx| app.read(cx).config.replay_seconds), 30);
+        // A click elsewhere closes it and changes nothing.
+        open_list(&app, Pick::Replay, cx);
+        cx.simulate_click(point(px(300.), px(300.)), Default::default());
+        assert!(cx.update(|_, cx| app.read(cx).pick.is_none() && app.read(cx).config.replay_seconds == 30));
+    }
+
+    #[gpui::test]
+    fn a_new_hotkey_is_recorded(cx: &mut TestAppContext) {
+        use crate::settings::Hotkey;
+        crate::backend::use_demo();
+        let (app, cx) = cx.add_window_view(|window, cx| PirouetteApp::new(window, cx));
+        app.update(cx, |app, cx| app.show_settings(cx));
+        cx.run_until_parked();
+        let now = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| (app.read(cx).hotkey(Hotkey::Save), app.read(cx).recording.is_some()))
+        };
+        // The first row of the page, at the right.
+        let button = cx.update(|window, _| point(window.viewport_size().width - px(70.), px(145.)));
+        assert_eq!(now(cx), ((1, 0x79), false));
+        cx.simulate_click(button, Default::default());
+        assert_eq!(now(cx), ((1, 0x79), true));
+        // Not without a modifier, and not what Record uses.
+        cx.simulate_keystrokes("g ctrl-alt-f9");
+        assert_eq!(now(cx), ((1, 0x79), true));
+        cx.simulate_keystrokes("ctrl-shift-s");
+        assert_eq!(now(cx), ((6, 0x53), false));
+        // Escape, a second click and a click elsewhere all leave it alone.
+        cx.simulate_click(button, Default::default());
+        cx.simulate_keystrokes("escape");
+        assert_eq!(now(cx), ((6, 0x53), false));
+        cx.simulate_click(button, Default::default());
+        cx.simulate_click(button, Default::default());
+        assert_eq!(now(cx), ((6, 0x53), false));
+        cx.simulate_click(button, Default::default());
+        cx.simulate_click(point(px(400.), px(60.)), Default::default());
+        assert_eq!(now(cx), ((6, 0x53), false));
+        // Backspace turns it off.
+        cx.simulate_click(button, Default::default());
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(now(cx), ((0, 0), false));
+    }
+
+    #[gpui::test]
+    fn app_tracks_come_and_go(cx: &mut TestAppContext) {
+        crate::backend::use_demo();
+        let (app, cx) = cx.add_window_view(|window, cx| PirouetteApp::new(window, cx));
+        let tracks = |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| app.read(cx).config.app_tracks.clone());
+        app.update(cx, |app, cx| {
+            app.show_settings(cx);
+            app.toggle_setting("separate_audio_tracks", cx);
+            app.devices = crate::backend::devices(); // arrives from a thread
+            app.track_field.update(cx, |f, cx| f.set_text("discord", cx));
+        });
+        cx.update(|window, cx| {
+            let field = app.read(cx).track_field.read(cx).focus.clone();
+            window.focus(&field);
+        });
+        cx.run_until_parked();
+        // Enter adds what was typed and empties the field.
+        cx.simulate_keystrokes("enter");
+        assert_eq!(tracks(cx), ["discord: discord.exe"]);
+        assert_eq!(cx.update(|_, cx| app.read(cx).track_field.read(cx).text.clone()), "");
+        app.update(cx, |app, cx| {
+            assert!(!app.add_track("Voice: Discord.exe", cx), "the same app twice");
+            assert!(app.add_track("Spotify.exe", cx));
+            app.remove_track(0, cx);
+        });
+        assert_eq!(tracks(cx), ["Spotify: Spotify.exe"]);
+    }
+
+    #[gpui::test]
+    fn the_compress_size_decides_what_fits(cx: &mut TestAppContext) {
+        crate::backend::use_demo();
+        let (app, cx) = cx.add_window_view(|window, cx| PirouetteApp::new(window, cx));
+        app.update(cx, |app, _| {
+            assert!(app.fits(44_000_000) && !app.fits(50_000_001) && app.limit() == "50 MB");
+            app.config.compress_mb = 20;
+            assert!(app.fits(20_000_000) && !app.fits(44_000_000) && app.limit() == "20 MB");
+        });
+    }
+
     #[gpui::test]
     fn start_with_windows_leaves_opening_the_window_alone(cx: &mut TestAppContext) {
         crate::backend::use_demo();
@@ -603,10 +723,9 @@ mod window_tests {
         let mut flip = || {
             app.update(cx, |app, cx| {
                 let before = app.config.clone();
-                app.toggle_start_with_windows(cx);
+                app.toggle_setting("start_with_windows", cx);
                 assert_eq!(app.config.open_window_on_start, before.open_window_on_start);
                 assert_ne!(app.config.start_with_windows, before.start_with_windows);
-                assert_eq!(app.switch_boot.target() == 1.0, app.config.start_with_windows);
             })
         };
         flip();

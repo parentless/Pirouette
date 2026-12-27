@@ -3,8 +3,8 @@ use gpui::prelude::*;
 use std::sync::{Arc, OnceLock};
 
 use gpui::{
-    Bounds, Div, ElementId, FontFeatures, FontWeight, Image, ImageFormat, ObjectFit, SharedString, Stateful, Styled,
-    StyledImage, canvas, div, img, px, size,
+    App, Bounds, Div, ElementId, FontFeatures, FontWeight, Image, ImageFormat, ObjectFit, SharedString, Stateful, Styled,
+    StyledImage, TextStyle, canvas, div, font, img, px, size,
 };
 
 use crate::gfx::{self, Kind};
@@ -191,6 +191,40 @@ pub fn segment_option(id: impl Into<ElementId>, label: &'static str, on: bool) -
         .cursor_pointer()
         .hover(|s| s.text_color(c(TEXT)))
         .child(label)
+}
+
+/// `text`, ending in "…" if it's wider than `width`. GPUI's own way (`truncate`)
+/// only works where it doesn't measure the text at full length first, which it
+/// does in a row like a button's.
+pub fn shorten(text: impl Into<SharedString>, width: f32, cx: &App) -> SharedString {
+    let font = if crate::has_inter() { font("Inter") } else { TextStyle::default().font() };
+    cx.text_system().line_wrapper(font, px(13.)).truncate_line(text.into(), px(width), "…", &mut Vec::new())
+}
+
+/// How much of a dropdown's width isn't its label.
+pub const DROPDOWN_EXTRA: f32 = 48.0;
+
+/// A button that shows a setting and opens the list to change it.
+pub fn dropdown(id: impl Into<ElementId>, label: impl Into<SharedString>, open: bool, width: f32) -> Stateful<Div> {
+    div()
+        .id(id)
+        .relative()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_between()
+        .w(px(width))
+        .h(px(32.))
+        .pl(px(12.))
+        .pr(px(9.))
+        .rounded(px(7.))
+        .bg(c(if open { BTN2_HOVER } else { FIELD }))
+        .border_1()
+        .border_color(c(if open { TILE_EDGE } else { EDGE }))
+        .cursor_pointer()
+        .hover(|s| s.bg(c(BTN2_HOVER)))
+        .child(div().flex_none().whitespace_nowrap().child(label.into()))
+        .child(gfx::icon(Icon::Down, DIM))
 }
 
 /// 4px bar: checkered track, solid red up to `progress` (clamped).

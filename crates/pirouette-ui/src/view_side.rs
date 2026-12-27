@@ -92,19 +92,6 @@ impl PirouetteApp {
         cx.notify();
     }
 
-    fn open_settings_tab(&mut self, cx: &mut Context<Self>) {
-        if self.editor.as_ref().is_some_and(|e| e.busy.is_some()) {
-            return;
-        }
-        if self.editor.is_some() {
-            self.close_editor(cx);
-        }
-        self.close_menu(false, cx);
-        self.go_hover.clear();
-        self.tab = Tab::Settings;
-        cx.notify();
-    }
-
     pub fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = self.narrow;
         self.search.update(cx, |s, _| s.narrow = narrow);
@@ -191,7 +178,7 @@ impl PirouetteApp {
             )
             .child(
                 nav_row("set-row", Icon::Gear, "Settings".into(), in_settings, narrow)
-                    .on_click(cx.listener(|this, _, _, cx| this.open_settings_tab(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.show_settings(cx))),
             );
 
         div()
@@ -204,7 +191,7 @@ impl PirouetteApp {
             .px(px(if narrow { 9. } else { 11. }))
             .pb(px(11.))
             .child(brand)
-            .child(self.search.clone())
+            .child(div().flex_none().mt(px(4.)).mb(px(14.)).child(self.search.clone()))
             .child(div().id("nav-scroll").flex_1().min_h_0().overflow_y_scroll().child(nav))
             .child(self.render_status())
             .child(settings)

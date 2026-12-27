@@ -8,6 +8,9 @@ use pirouette_core::mp4::Probe;
 use pirouette_core::settings::RecorderStatus;
 use gpui::RenderImage;
 
+use crate::hotkey::Press;
+use crate::recorder::Devices;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveKind {
     Copy,
@@ -31,6 +34,13 @@ pub enum Msg {
     Restarted(Result<(), String>),
     Thumb { path: PathBuf, img: Option<Arc<RenderImage>> },
     Toast { text: String, error: bool },
+    /// The tray's "Settings" was picked while this window was open.
+    ShowSettings,
+    Devices(Devices),
+    /// Apps that have sound open.
+    Apps(Vec<String>),
+    /// A key, while a new hotkey is being recorded.
+    Key(Press),
     Progress { key: PathBuf, p: f32, note: Option<String> },
     CompressDone { key: PathBuf, result: Result<Finished, String> },
     /// A new hero picture; the `steps` frames of its dissolve follow one by one.

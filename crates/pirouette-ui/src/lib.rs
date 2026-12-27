@@ -10,6 +10,7 @@ mod editor;
 mod fmt;
 mod gfx;
 mod hero;
+mod hotkey;
 mod icons;
 mod jobs;
 mod library;
@@ -17,7 +18,9 @@ mod msg;
 mod platform;
 mod playclock;
 mod player;
+mod recorder;
 mod search;
+mod settings;
 mod squeeze;
 mod theme;
 mod timeline;
@@ -32,6 +35,8 @@ mod widgets;
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+pub use recorder::{Devices, Recorder};
 
 use gpui::{App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 
@@ -50,20 +55,22 @@ pub(crate) fn has_inter() -> bool {
     HAS_INTER.load(Ordering::Relaxed)
 }
 
-/// Runs the window until it is closed. `set_autostart` adds or removes the
-/// Windows startup entry and says whether that worked; it's the recorder's own,
-/// so the switch also works while the recorder isn't running.
-pub fn run(set_autostart: fn(bool) -> bool) {
+/// Runs the window until it is closed. With `--settings` it opens on that page.
+pub fn run(recorder: Recorder) {
+    let settings = std::env::args().any(|a| a == "--settings");
     if !platform::single_instance() {
+        if settings {
+            platform::ask_for_settings();
+        }
         platform::show_running_window();
         return;
     }
     update::clean_up();
-    backend::init(set_autostart);
+    backend::init(recorder);
     trace::init();
     anim::set_reduced_motion(platform::reduced_motion());
 
-    Application::new().run(|cx: &mut App| {
+    Application::new().run(move |cx: &mut App| {
         match cx.text_system().add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect()) {
             Ok(()) => HAS_INTER.store(true, Ordering::Relaxed),
             Err(e) => trace::log(&format!("couldn't load the Inter font: {e}")),
@@ -91,7 +98,15 @@ pub fn run(set_autostart: fn(bool) -> bool) {
                 app_id: Some("pirouette-ui".into()),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| app::PirouetteApp::new(window, cx)),
+            move |window, cx| {
+                cx.new(|cx| {
+                    let mut app = app::PirouetteApp::new(window, cx);
+                    if settings {
+                        app.show_settings(cx);
+                    }
+                    app
+                })
+            },
         );
         if opened.is_err() {
             cx.quit();

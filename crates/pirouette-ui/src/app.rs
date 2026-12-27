@@ -1,5 +1,5 @@
 //! Application state, the message pump and every user action.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::path::{Path, PathBuf};
@@ -9,7 +9,6 @@ use async_channel::Receiver;
 use std::time::{Duration, Instant};
 
 use pirouette_core::clips::ClipInfo;
-use pirouette_core::discord;
 use pirouette_core::settings::{Config, RecorderStatus};
 use gpui::{
     AppContext, Bounds, Context, Entity, FocusHandle, ListAlignment, ListState, Pixels, Point, RenderImage,
@@ -21,11 +20,14 @@ use crate::backend;
 use crate::editor::Editor;
 use crate::gfx;
 use crate::hero::HeroState;
+use crate::icons::Icon;
 use crate::jobs::{self, CompressReq, ThumbPool, Tx};
 use crate::library;
 use crate::msg::{Finished, Msg, SaveKind};
 use crate::platform;
-use crate::search::SearchField;
+use crate::recorder::Devices;
+use crate::search::{Submit, TextField};
+use crate::settings::{self, OpenPick, Pick, Recording};
 use crate::trace;
 use crate::update;
 
@@ -125,15 +127,23 @@ pub struct PirouetteApp {
     pub list_still: bool,
     /// A clip to scroll to once the list is up to date (`true` = jump there).
     pub reveal: Option<(PathBuf, bool)>,
-    pub search: Entity<SearchField>,
+    pub search: Entity<TextField>,
     pub query: String,
     pub hero: HeroState,
     /// Hover progress of the red buttons.
     pub go_hover: HashMap<&'static str, Tween>,
-    pub switch_low: Tween,
-    pub switch_boot: Tween,
-    pub switch_open: Tween,
-    pub segment: Tween,
+    /// Switches and segmented controls on the move, by setting.
+    pub slides: HashMap<&'static str, Tween>,
+    pub saver: std::sync::mpsc::Sender<Vec<(&'static str, String)>>,
+    pub devices: Devices,
+    /// Apps on offer in `Pick::App`.
+    pub apps: Vec<String>,
+    pub pick: Option<OpenPick>,
+    /// Where the buttons that open lists are on screen.
+    pub pick_places: Rc<RefCell<HashMap<Pick, Bounds<Pixels>>>>,
+    pub recording: Option<Recording>,
+    /// For typing an app track.
+    pub track_field: Entity<TextField>,
     pub entrance: Entrance,
     pub cols: usize,
     /// Width of everything right of the sidebar, and the window's height.
@@ -165,15 +175,22 @@ impl PirouetteApp {
         let pool = ThumbPool::start(tx.clone(), backend::config_dir().join("thumbs"));
         let focus = cx.focus_handle();
         window.focus(&focus);
-        let search = cx.new(|cx| SearchField::new(focus.clone(), cx));
+        let search = cx.new(|cx| TextField::new("Search", Some(Icon::Search), focus.clone(), cx));
+        let track_field = cx.new(|cx| TextField::new("Name: app.exe", None, focus.clone(), cx));
         let subs = vec![
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     this.reload_config();
                     this.rescan();
-                    if !this.search.read(cx).focus.is_focused(window) {
+                    if this.tab == Tab::Settings {
+                        this.ask_devices();
+                    }
+                    if !this.typing(window, cx) {
                         window.focus(&this.focus);
                     }
+                    cx.notify();
+                } else if this.recording.is_some() {
+                    this.stop_recording_hotkey();
                     cx.notify();
                 }
             }),
@@ -183,13 +200,15 @@ impl PirouetteApp {
                     this.apply_query(q, cx);
                 }
             }),
+            cx.subscribe_in(&search, window, |this, _, _: &Submit, window, _| window.focus(&this.focus)),
+            cx.subscribe(&track_field, |this, _, _: &Submit, cx| this.add_typed_track(cx)),
         ];
         let hero = HeroState::start(tx.clone(), backend::config_dir().join("thumbs"));
-        let on = |v: bool| Tween::at(if v { 1.0 } else { 0.0 });
-        let switch_low = on(config.low_impact);
-        let switch_boot = on(config.start_with_windows);
-        let switch_open = on(config.open_window_on_start);
-        let segment = Tween::at(priority_index(&config.gpu_priority));
+        let saver = settings::start_saver(&tx);
+        let show = tx.clone();
+        platform::on_ask_for_settings(move || {
+            let _ = show.send(Msg::ShowSettings);
+        });
         let mut app = Self {
             tx,
             rx: Some(rx),
@@ -224,10 +243,14 @@ impl PirouetteApp {
             query: String::new(),
             hero,
             go_hover: HashMap::new(),
-            switch_low,
-            switch_boot,
-            switch_open,
-            segment,
+            slides: HashMap::new(),
+            saver,
+            devices: Devices::default(),
+            apps: Vec::new(),
+            pick: None,
+            pick_places: Rc::default(),
+            recording: None,
+            track_field,
             entrance: Entrance { first_at: None, epoch: 0, epoch_at: None },
             cols: 3,
             main_w: 678.0,
@@ -302,7 +325,24 @@ impl PirouetteApp {
             let _ = this.update(cx, |app, cx| {
                 let first = app.clips.first().map(|c| c.path.clone());
                 match (state.as_str(), first) {
-                    ("settings", _) => app.tab = Tab::Settings,
+                    ("settings", _) => app.show_settings(cx),
+                    ("sizes", _) => {
+                        app.show_settings(cx);
+                        app.settings_scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(-760.)));
+                        app.demo_pick(Pick::CompressSize, cx);
+                    }
+                    ("devices", _) => {
+                        app.show_settings(cx);
+                        app.settings_scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(-560.)));
+                        app.config.system_audio_device = "voicemeeter input (vb-audio voicemeeter vaio)".into();
+                        app.demo_pick(Pick::Output, cx);
+                    }
+                    ("tracks", _) => {
+                        app.show_settings(cx);
+                        app.config.separate_audio_tracks = true;
+                        app.config.app_tracks = vec!["Voice chat: Discord.exe".into(), "Game: cs2.exe".into()];
+                        app.settings_scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(-560.)));
+                    }
                     ("menu", Some(p)) => app.open_menu(p, gpui::point(gpui::px(260.), gpui::px(330.)), true, cx),
                     ("editor", Some(p)) => app.open_editor(&p, cx),
                     ("trim", _) => {
@@ -344,6 +384,26 @@ impl PirouetteApp {
             });
         })
         .detach();
+    }
+
+    fn demo_pick(&mut self, pick: Pick, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            let _ = this.update(cx, |app, cx| app.open_pick(pick, cx));
+        })
+        .detach();
+    }
+
+    /// The keyboard is in a text field.
+    pub fn typing(&self, window: &Window, cx: &gpui::App) -> bool {
+        [&self.search, &self.track_field].iter().any(|f| f.read(cx).focus.is_focused(window))
+    }
+
+    pub fn add_typed_track(&mut self, cx: &mut Context<Self>) {
+        let text = self.track_field.read(cx).text.clone();
+        if self.add_track(&text, cx) {
+            self.track_field.update(cx, |f, cx| f.set_text("", cx));
+        }
     }
 
     pub fn next_id(&mut self) -> u64 {
@@ -402,6 +462,22 @@ impl PirouetteApp {
         jobs::refresh(&self.tx, self.config.save_folder.clone());
     }
 
+    /// The clips folder is another one now.
+    pub fn scan_again(&mut self) {
+        self.scanning = false;
+        self.rescan();
+    }
+
+    /// Whether a clip is small enough already.
+    pub fn fits(&self, size: u64) -> bool {
+        size <= self.config.compress_bytes()
+    }
+
+    /// The size "Compress" aims for: "20 MB".
+    pub fn limit(&self) -> String {
+        format!("{} MB", self.config.compress_mb)
+    }
+
     /// Returns false when nothing on screen changed.
     fn handle(&mut self, m: Msg, cx: &mut Context<Self>) -> bool {
         match m {
@@ -448,6 +524,14 @@ impl PirouetteApp {
                 Err(e) => self.update = update::State::Failed(e),
             },
             Msg::Toast { text, error } => self.say(text, error, cx),
+            Msg::ShowSettings => self.show_settings(cx),
+            Msg::Devices(devices) => {
+                let changed = devices != self.devices;
+                self.devices = devices;
+                return changed && self.tab == Tab::Settings;
+            }
+            Msg::Apps(apps) => self.on_apps(apps, cx),
+            Msg::Key(press) => self.on_hotkey_press(press, cx),
             Msg::Progress { key, p, note } => {
                 if let Some(j) = self.jobs.get_mut(&key) {
                     j.target = j.target.max(p);
@@ -772,11 +856,12 @@ impl PirouetteApp {
             self.say("Already compressing this clip", true, cx);
             return;
         }
-        if discord::fits(clip.size) {
+        let limit = self.limit();
+        if self.fits(clip.size) {
             let p = clip.path.clone();
             jobs::spawn(&self.tx, "copy", move |tx| match platform::copy_file(&p) {
-                Ok(()) => jobs::toast(tx, "Already under 50 MB, copied as-is. No re-encode.", false),
-                Err(e) => jobs::toast(tx, format!("Already under 50 MB. {e}"), true),
+                Ok(()) => jobs::toast(tx, format!("Already under {limit}, copied as-is. No re-encode."), false),
+                Err(e) => jobs::toast(tx, format!("Already under {limit}. {e}"), true),
             });
             return;
         }
@@ -796,6 +881,7 @@ impl PirouetteApp {
                 input: clip.path.clone(),
                 naming: clip.path.clone(),
                 duration: clip.duration_secs,
+                limit_mb: self.config.compress_mb,
                 cleanup: None,
             },
             cancel,
@@ -906,7 +992,7 @@ impl PirouetteApp {
                     path.clone(),
                     JobUi { target: 0.0, shown: 0.0, cancel: cancel.clone(), note: Some("Trimming".into()) },
                 );
-                jobs::trim_then_compress(&self.tx, path.clone(), range, cancel);
+                jobs::trim_then_compress(&self.tx, path.clone(), range, self.config.compress_mb, cancel);
                 self.pending_select = Some(path);
                 self.close_editor(cx);
                 self.say("Trimming, then compressing for Discord", false, cx);
@@ -963,70 +1049,7 @@ impl PirouetteApp {
         }
     }
 
-    // ------------------------------------------------------------ settings
-
-    pub fn set_gpu_priority(&mut self, level: &str, cx: &mut Context<Self>) {
-        if self.config.gpu_priority == level {
-            return;
-        }
-        self.config.gpu_priority = level.into();
-        self.segment.retarget(Instant::now(), priority_index(level), Duration::from_millis(220));
-        self.save_setting("gpu_priority", format!("\"{level}\""));
-        cx.notify();
-    }
-
-    pub fn toggle_low_impact(&mut self, cx: &mut Context<Self>) {
-        self.config.low_impact = !self.config.low_impact;
-        let to = if self.config.low_impact { 1.0 } else { 0.0 };
-        self.switch_low.retarget(Instant::now(), to, Duration::from_millis(200));
-        self.save_setting("low_impact", self.config.low_impact.to_string());
-        cx.notify();
-    }
-
-    pub fn toggle_start_with_windows(&mut self, cx: &mut Context<Self>) {
-        let on = !self.config.start_with_windows;
-        if !backend::set_autostart(on) {
-            self.say("Windows didn't let Pirouette change its startup entry", true, cx);
-            return;
-        }
-        self.config.start_with_windows = on;
-        self.switch_boot.retarget(Instant::now(), if on { 1.0 } else { 0.0 }, Duration::from_millis(200));
-        self.save_setting("start_with_windows", on.to_string());
-        cx.notify();
-    }
-
-    /// The recorder's own settings dialog may have changed things while this
-    /// window was in the background.
-    fn reload_config(&mut self) {
-        if backend::is_demo() {
-            return; // nothing is saved there
-        }
-        let new = backend::load_config();
-        if new == self.config {
-            return;
-        }
-        let at = |v: bool| Tween::at(if v { 1.0 } else { 0.0 });
-        self.switch_low = at(new.low_impact);
-        self.switch_boot = at(new.start_with_windows);
-        self.switch_open = at(new.open_window_on_start);
-        self.segment = Tween::at(priority_index(&new.gpu_priority));
-        self.config = new;
-    }
-
-    pub fn toggle_open_on_start(&mut self, cx: &mut Context<Self>) {
-        self.config.open_window_on_start = !self.config.open_window_on_start;
-        let to = if self.config.open_window_on_start { 1.0 } else { 0.0 };
-        self.switch_open.retarget(Instant::now(), to, Duration::from_millis(200));
-        self.save_setting("open_window_on_start", self.config.open_window_on_start.to_string());
-        cx.notify();
-    }
-
-    fn save_setting(&self, key: &'static str, value: String) {
-        jobs::spawn(&self.tx, "settings", move |tx| match backend::save_keys(&[(key, value)]) {
-            Ok(()) => platform::notify_reload(),
-            Err(e) => jobs::toast(tx, format!("Couldn't save settings: {e}"), true),
-        });
-    }
+    // ------------------------------------------------------------- updates
 
     pub fn check_for_updates(&mut self, cx: &mut Context<Self>) {
         self.update = update::State::Checking;
@@ -1063,20 +1086,5 @@ impl PirouetteApp {
             let _ = tx.send(Msg::Restarted(platform::restart(&exe)));
         });
         cx.notify();
-    }
-
-    pub fn open_full_settings(&mut self, cx: &mut Context<Self>) {
-        if !platform::show_recorder_settings() {
-            self.say("The recorder isn't running", true, cx);
-        }
-    }
-}
-
-/// The segmented control's position for a `gpu_priority` value.
-fn priority_index(level: &str) -> f32 {
-    match level {
-        "normal" => 1.0,
-        "high" => 2.0,
-        _ => 0.0,
     }
 }

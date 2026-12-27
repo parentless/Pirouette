@@ -1,0 +1,41 @@
+//! What the window needs from the recorder's code and can't reach itself: the
+//! recorder is the exe this crate is linked into, so it hands these over.
+
+/// What the settings can choose from right now.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Devices {
+    /// Names, in the order the `monitor` setting counts them.
+    pub displays: Vec<String>,
+    /// (id, name)
+    pub outputs: Vec<(String, String)>,
+    pub microphones: Vec<(String, String)>,
+    /// Whether this Windows can record single apps.
+    pub app_capture: bool,
+}
+
+/// All but `hotkey_name` may take a moment.
+#[derive(Clone, Copy)]
+pub struct Recorder {
+    /// Add or remove the Windows startup entry; says whether that worked.
+    pub set_autostart: fn(bool) -> bool,
+    pub devices: fn() -> Devices,
+    /// Exe names of the apps with sound open.
+    pub apps_with_audio: fn() -> Vec<String>,
+    /// "Ctrl+Alt+F9" for modifier flags and a virtual key code.
+    pub hotkey_name: fn(u32, u32) -> String,
+    /// Play a .wav file, or the built-in chime for "".
+    pub play_sound: fn(&str),
+}
+
+impl Default for Recorder {
+    /// Stand-ins, for running the window on its own.
+    fn default() -> Self {
+        Self {
+            set_autostart: |_| false,
+            devices: Devices::default,
+            apps_with_audio: Vec::new,
+            hotkey_name: crate::hotkey::plain_name,
+            play_sound: |_| {},
+        }
+    }
+}

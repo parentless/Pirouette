@@ -3869,6 +3869,7 @@ version = "0.1.0"
 name = "pirouette-media"
 version = "0.1.0"
 dependencies = [
+ "pirouette-core",
  "windows 0.62.2",
 ]
 

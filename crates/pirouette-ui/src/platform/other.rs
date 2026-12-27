@@ -36,10 +36,16 @@ pub fn recorder_running() -> bool {
 
 pub fn notify_reload() {}
 
-/// False when the recorder couldn't be reached.
-pub fn show_recorder_settings() -> bool {
-    false
-}
+pub fn ask_for_settings() {}
+
+pub fn on_ask_for_settings(_: impl Fn() + Send + 'static) {}
+
+pub fn pause_hotkeys(_: bool) {}
+
+/// The window's own key events are used instead.
+pub fn grab_keys(_: impl Fn(crate::hotkey::Press) + 'static) {}
+
+pub fn release_keys() {}
 
 pub const HAS_RECYCLE_BIN: bool = false;
 

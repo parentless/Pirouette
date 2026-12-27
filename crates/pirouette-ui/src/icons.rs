@@ -26,13 +26,15 @@ pub enum Icon {
     Folder,
     Copy,
     Trash,
+    Down,
+    Close,
 }
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Icon; 15] = [
+    pub const ALL: [Icon; 17] = [
         Icon::Search, Icon::Grid, Icon::Cross, Icon::Bomb, Icon::Peak, Icon::Screen, Icon::Gear, Icon::Play,
-        Icon::Pause, Icon::Cut, Icon::Shrink, Icon::Back, Icon::Folder, Icon::Copy, Icon::Trash,
+        Icon::Pause, Icon::Cut, Icon::Shrink, Icon::Back, Icon::Folder, Icon::Copy, Icon::Trash, Icon::Down, Icon::Close,
     ];
 
     /// The sidebar tile's icon for a game.
@@ -65,6 +67,8 @@ impl Icon {
             Icon::Folder => "l1,3,1,12 l1,12,13,12 l13,12,13,5 l13,5,7,5 l7,5,5,3 l5,3,1,3",
             Icon::Copy => "r1,4,9,10 l4,1,13,1 l13,1,13,10 l12,10,13,10 l4,1,4,2",
             Icon::Trash => "l1,3,13,3 l5,1,9,1 l3,3,3,13 l11,3,11,13 l3,13,11,13 l6,6,6,10 l8,6,8,10",
+            Icon::Down => "l3,5,7,9 l11,5,7,9",
+            Icon::Close => "l3,3,11,11 l11,3,3,11",
         }
     }
 

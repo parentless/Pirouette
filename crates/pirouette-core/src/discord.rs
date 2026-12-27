@@ -1,10 +1,9 @@
 //! Sizing for "fits in Discord".
 
-/// The limit the user wants to hit.
-pub const LIMIT_BYTES: u64 = 50_000_000;
-
-pub fn fits(size: u64) -> bool {
-    size <= LIMIT_BYTES
+/// A size limit from the settings, in bytes. Discord counts a little more
+/// generously (1 MB = 1,048,576), so there is room to spare.
+pub fn limit_bytes(mb: u32) -> u64 {
+    mb as u64 * 1_000_000
 }
 
 /// Fraction of `limit` we aim for.
@@ -59,9 +58,12 @@ mod tests {
     const BITS_50MB: f64 = 50_000_000.0 * 0.93 / 1.01 * 8.0;
 
     #[test]
-    fn fits_is_inclusive() {
-        assert!(fits(50_000_000));
-        assert!(!fits(50_000_001));
+    fn a_minute_fits_every_size_on_offer() {
+        for mb in crate::settings::COMPRESS_SIZES {
+            let p = plan(60.0, 160_000, limit_bytes(mb)).unwrap();
+            let bytes = (p.video_bps + p.audio_bps) as f64 * 60.0 / 8.0;
+            assert!(bytes < limit_bytes(mb) as f64 * 0.95, "{mb} MB: {bytes}");
+        }
     }
 
     #[test]

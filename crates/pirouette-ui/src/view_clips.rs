@@ -7,7 +7,6 @@ use gpui::{
     StyledImage, Window, canvas, div, img, list, px,
 };
 use pirouette_core::clips::ClipInfo;
-use pirouette_core::discord;
 
 use crate::anim::{self, Tween};
 use crate::app::{Act, PirouetteApp, ThumbState};
@@ -178,16 +177,17 @@ impl PirouetteApp {
         };
 
         let job = self.jobs.get(&path).map(|j| (j.shown, j.note.clone()));
-        let fits = discord::fits(clip.size);
+        let fits = self.fits(clip.size);
+        let limit = self.limit();
         let (progress, meter) = match &job {
             Some((shown, note)) => (*shown, compressing(*shown, note.as_deref())),
             None => (
-                clip.size as f32 / discord::LIMIT_BYTES as f32,
+                clip.size as f32 / self.config.compress_bytes() as f32,
                 format!(
                     "{}  ·  {}, {}",
                     fmt::time_whole(clip.duration_secs),
                     fmt::size(clip.size),
-                    if fits { "fits Discord" } else { "over 50 MB" }
+                    if fits { format!("fits {limit}") } else { format!("over {limit}") }
                 ),
             ),
         };
@@ -213,7 +213,7 @@ impl PirouetteApp {
         } else if !self.narrow {
             let b = action("hero-compress", "Compress", Some(Icon::Shrink), Look::Quiet, !fits, false);
             buttons = buttons.child(if fits {
-                b.tooltip(|_, cx| cx.new(|_| Tip::note("Already under 50 MB")).into())
+                b.tooltip(move |_, cx| cx.new(|_| Tip::note(format!("Already under {limit}"))).into())
             } else {
                 b.on_click(cx.listener(move |this, _, _, cx| this.run_act(Act::Compress, comp.clone(), cx)))
             });
@@ -336,7 +336,7 @@ impl PirouetteApp {
                 // Copies made by Compress stand out a little.
                 let made = self.discord_ok.contains(&path);
                 (
-                    clip.size as f32 / discord::LIMIT_BYTES as f32,
+                    clip.size as f32 / self.config.compress_bytes() as f32,
                     div()
                         .flex()
                         .child(div().flex_none().when(made, |d| d.text_color(c(TEXT))).child(fmt::size(clip.size)))

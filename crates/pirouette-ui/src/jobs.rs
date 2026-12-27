@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::SystemTime;
 
-use pirouette_core::discord::LIMIT_BYTES;
+use pirouette_core::discord::limit_bytes;
 use pirouette_core::mp4::TrimRange;
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
@@ -165,6 +165,8 @@ pub struct CompressReq {
     /// Output is named after this: "<stem> (discord).mp4".
     pub naming: PathBuf,
     pub duration: f64,
+    /// The size to stay under.
+    pub limit_mb: u32,
     /// Scratch file to delete when done.
     pub cleanup: Option<PathBuf>,
 }
@@ -185,8 +187,10 @@ pub fn start_compress(tx: &Tx, req: CompressReq, cancel: Arc<AtomicBool>) {
 }
 
 fn compress_flow(tx: &Tx, req: &CompressReq, cancel: &AtomicBool) -> Result<Finished, String> {
-    let plan = backend::plan(req.duration, squeeze::AUDIO_BPS, LIMIT_BYTES)
-        .ok_or("This clip is too long to fit in 50 MB")?;
+    let limit = limit_bytes(req.limit_mb);
+    let plan = backend::plan(req.duration, squeeze::AUDIO_BPS, limit).ok_or_else(|| {
+        format!("This clip is too long for {} MB. Trim it first, or pick a bigger size in Settings.", req.limit_mb)
+    })?;
     let mut video_bps = plan.video_bps;
     for attempt in 0..squeeze::MAX_ATTEMPTS {
         let output = backend::unused_copy_path(&req.naming, "discord");
@@ -213,16 +217,16 @@ fn compress_flow(tx: &Tx, req: &CompressReq, cancel: &AtomicBool) -> Result<Fini
         };
         let reported = backend::compress(&job, &report, cancel)?;
         let size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(reported);
-        if size <= LIMIT_BYTES {
+        if size <= limit {
             return Ok(Finished { copied: platform::copy_file(&output), path: output, size });
         }
         let _ = std::fs::remove_file(&output);
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
-        video_bps = squeeze::retry_video_bps(video_bps, LIMIT_BYTES, size);
+        video_bps = squeeze::retry_video_bps(video_bps, limit, size);
     }
-    Err("Couldn't get this clip under 50 MB".into())
+    Err(format!("Couldn't get this clip under {} MB", req.limit_mb))
 }
 
 // ----------------------------------------------------------------- editor
@@ -291,7 +295,7 @@ fn replace_original(path: &Path, range: TrimRange) -> Result<PathBuf, String> {
 
 /// Trim to a scratch file, then run the compress flow on it. Progress and
 /// the result show on the original's card.
-pub fn trim_then_compress(tx: &Tx, path: PathBuf, range: TrimRange, cancel: Arc<AtomicBool>) {
+pub fn trim_then_compress(tx: &Tx, path: PathBuf, range: TrimRange, limit_mb: u32, cancel: Arc<AtomicBool>) {
     let tx = tx.clone();
     let _ = thread::Builder::new().name("trim-compress".into()).spawn(move || {
         let tmp = backend::temp_path(&path);
@@ -303,6 +307,7 @@ pub fn trim_then_compress(tx: &Tx, path: PathBuf, range: TrimRange, cancel: Arc<
                     input: tmp.clone(),
                     naming: path,
                     duration: (t.end - t.start).max(1.0),
+                    limit_mb,
                     cleanup: Some(tmp),
                 };
                 start_compress(&tx, req, cancel);

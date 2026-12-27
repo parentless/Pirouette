@@ -26,14 +26,53 @@ pub fn config_dir() -> PathBuf {
     dir_from(cfg!(windows), std::env::var("APPDATA").ok(), home_dir())
 }
 
-/// The subset of config.toml the UI cares about. Unknown keys are preserved
-/// when saving (see `save_keys`).
+/// Sizes offered for "Compress", in MB. Discord takes 20 MB for free and 50 MB
+/// with Nitro Basic (December 2026).
+pub const COMPRESS_SIZES: [u32; 6] = [8, 10, 20, 25, 50, 100];
+
+/// The recorder's audio bitrate per track, bits per second.
+const AUDIO_BPS: u64 = 192_000;
+
+/// What the window shows and changes of config.toml; the keys are named like
+/// the fields. The recorder has its own copy of this (`src/config.rs`), with
+/// the same defaults and limits. Other keys are preserved when saving (see
+/// `save_keys`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
-    pub save_folder: PathBuf,
-    /// "system" | "light" | "dark"
-    pub theme: String,
+    /// Windows' MOD_ALT (1), MOD_CONTROL (2), MOD_SHIFT (4), MOD_WIN (8).
+    pub hotkey_modifiers: u32,
+    /// Virtual key code, 0 = none.
+    pub hotkey_key: u32,
+    pub record_hotkey_modifiers: u32,
+    pub record_hotkey_key: u32,
     pub replay_seconds: u32,
+    /// Which display, in the order the recorder lists them.
+    pub monitor: u32,
+    /// Output height in pixels, 0 = the display's own.
+    pub resolution: u32,
+    pub fps: u32,
+    pub bitrate_mbps: u32,
+    pub capture_cursor: bool,
+    pub keep_stretched: bool,
+    pub system_audio: bool,
+    /// Device id, empty = Windows' default.
+    pub system_audio_device: String,
+    pub microphone: bool,
+    pub microphone_device: String,
+    /// Percent.
+    pub microphone_volume: u32,
+    pub separate_audio_tracks: bool,
+    /// Extra per-app tracks, each "Name: app.exe, other.exe".
+    pub app_tracks: Vec<String>,
+    pub save_folder: PathBuf,
+    /// The size "Compress" aims for.
+    pub compress_mb: u32,
+    pub save_sound: bool,
+    /// A .wav file, empty = the built-in chime.
+    pub save_sound_file: String,
+    pub notifications: bool,
+    /// "system" | "light" | "dark": the tray icon's menu.
+    pub theme: String,
     /// "low" | "normal" | "high": GPU scheduling priority of the capture thread.
     pub gpu_priority: String,
     /// Skip duplicate frames and lower capture thread priority.
@@ -44,12 +83,94 @@ pub struct Config {
     pub open_window_on_start: bool,
 }
 
+impl Default for Config {
+    fn default() -> Self {
+        default_config(home_dir())
+    }
+}
+
+impl Config {
+    /// The on/off setting called `key`.
+    pub fn flag(&mut self, key: &str) -> Option<&mut bool> {
+        Some(match key {
+            "capture_cursor" => &mut self.capture_cursor,
+            "keep_stretched" => &mut self.keep_stretched,
+            "system_audio" => &mut self.system_audio,
+            "microphone" => &mut self.microphone,
+            "separate_audio_tracks" => &mut self.separate_audio_tracks,
+            "save_sound" => &mut self.save_sound,
+            "notifications" => &mut self.notifications,
+            "low_impact" => &mut self.low_impact,
+            "start_with_windows" => &mut self.start_with_windows,
+            "open_window_on_start" => &mut self.open_window_on_start,
+            _ => return None,
+        })
+    }
+
+    /// The number called `key`, and what it may be.
+    pub fn number(&mut self, key: &str) -> Option<(&mut u32, std::ops::RangeInclusive<u32>)> {
+        const ANY: std::ops::RangeInclusive<u32> = 0..=u32::MAX;
+        Some(match key {
+            "hotkey_modifiers" => (&mut self.hotkey_modifiers, ANY),
+            "hotkey_key" => (&mut self.hotkey_key, ANY),
+            "record_hotkey_modifiers" => (&mut self.record_hotkey_modifiers, ANY),
+            "record_hotkey_key" => (&mut self.record_hotkey_key, ANY),
+            "replay_seconds" => (&mut self.replay_seconds, 5..=30 * 60),
+            "monitor" => (&mut self.monitor, ANY),
+            "resolution" => (&mut self.resolution, ANY),
+            "fps" => (&mut self.fps, 10..=360),
+            "bitrate_mbps" => (&mut self.bitrate_mbps, 1..=150),
+            "microphone_volume" => (&mut self.microphone_volume, 0..=400),
+            "compress_mb" => (&mut self.compress_mb, 1..=1000),
+            _ => return None,
+        })
+    }
+
+    /// The size "Compress" aims for, in bytes.
+    pub fn compress_bytes(&self) -> u64 {
+        crate::discord::limit_bytes(self.compress_mb)
+    }
+
+    /// Roughly how much memory the replay buffer takes. `app_capture`: whether
+    /// this Windows can record single apps.
+    pub fn buffer_mb(&self, app_capture: bool) -> u32 {
+        let sources = self.system_audio as u64 + self.microphone as u64;
+        let apps = if self.separate_audio_tracks && app_capture { self.app_tracks.len() as u64 } else { 0 };
+        let mix = (sources + apps > 0) as u64;
+        let tracks = mix + if self.separate_audio_tracks { sources + apps } else { 0 };
+        let bytes_per_sec = self.bitrate_mbps as u64 * 1_000_000 / 8 + tracks * AUDIO_BPS / 8;
+        (bytes_per_sec * (self.replay_seconds as u64 + 3) / 1_000_000) as u32
+    }
+}
+
 fn default_config(home: Option<String>) -> Config {
     let base = home.filter(|h| !h.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     Config {
-        save_folder: base.join("Videos").join("Pirouette"),
-        theme: "system".into(),
+        // Alt+F10 and Ctrl+Alt+F9.
+        hotkey_modifiers: 1,
+        hotkey_key: 0x79,
+        record_hotkey_modifiers: 3,
+        record_hotkey_key: 0x78,
         replay_seconds: 60,
+        monitor: 0,
+        resolution: 0,
+        fps: 60,
+        bitrate_mbps: 20,
+        capture_cursor: true,
+        keep_stretched: true,
+        system_audio: true,
+        system_audio_device: String::new(),
+        microphone: false,
+        microphone_device: String::new(),
+        microphone_volume: 100,
+        separate_audio_tracks: false,
+        app_tracks: Vec::new(),
+        save_folder: base.join("Videos").join("Pirouette"),
+        compress_mb: 50,
+        save_sound: true,
+        save_sound_file: String::new(),
+        notifications: true,
+        theme: "system".into(),
         gpu_priority: "normal".into(),
         low_impact: false,
         start_with_windows: false,
@@ -73,64 +194,87 @@ fn parse_config(cfg: &mut Config, text: &str) {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else { continue };
-        let value = value.trim();
-        match key.trim() {
-            "save_folder" => {
-                if let Some(s) = parse_string(value).filter(|s| !s.is_empty()) {
-                    cfg.save_folder = PathBuf::from(s);
-                }
-            }
-            "theme" => {
-                if let Some(s) = parse_string(value).filter(|s| matches!(s.as_str(), "system" | "light" | "dark")) {
-                    cfg.theme = s;
-                }
-            }
-            "gpu_priority" => {
-                if let Some(s) = parse_string(value).filter(|s| matches!(s.as_str(), "low" | "normal" | "high")) {
-                    cfg.gpu_priority = s;
-                }
-            }
-            "replay_seconds" => {
-                if let Ok(n) = value.parse::<u32>() {
-                    cfg.replay_seconds = n.clamp(5, 30 * 60);
-                }
-            }
-            "start_with_windows" => match value {
-                "true" => cfg.start_with_windows = true,
-                "false" => cfg.start_with_windows = false,
+        let (key, value) = (key.trim(), value.trim());
+        if let Some(flag) = cfg.flag(key) {
+            match value {
+                "true" => *flag = true,
+                "false" => *flag = false,
                 _ => {}
-            },
-            "open_window_on_start" => match value {
-                "true" => cfg.open_window_on_start = true,
-                "false" => cfg.open_window_on_start = false,
-                _ => {}
-            },
-            "low_impact" => match value {
-                "true" => cfg.low_impact = true,
-                "false" => cfg.low_impact = false,
-                _ => {}
-            },
+            }
+            continue;
+        }
+        if let Some((number, range)) = cfg.number(key) {
+            if let Ok(n) = value.parse::<u32>() {
+                *number = n.clamp(*range.start(), *range.end());
+            }
+            continue;
+        }
+        if key == "app_tracks" {
+            if let Some(list) = parse_list(value) {
+                cfg.app_tracks = list;
+            }
+            continue;
+        }
+        let Some(text) = parse_string(value) else { continue };
+        match key {
+            "save_folder" if !text.is_empty() => cfg.save_folder = PathBuf::from(text),
+            "theme" if matches!(text.as_str(), "system" | "light" | "dark") => cfg.theme = text,
+            "gpu_priority" if matches!(text.as_str(), "low" | "normal" | "high") => cfg.gpu_priority = text,
+            "system_audio_device" => cfg.system_audio_device = text,
+            "microphone_device" => cfg.microphone_device = text,
+            "save_sound_file" => cfg.save_sound_file = text,
             _ => {}
         }
     }
+}
+
+/// A one-line TOML array of strings: `["a", 'b']`.
+fn parse_list(value: &str) -> Option<Vec<String>> {
+    let mut rest = value.strip_prefix('[')?.trim_start();
+    let mut out = Vec::new();
+    loop {
+        if let Some(after) = rest.strip_prefix(']') {
+            return after.trim().is_empty().then_some(out);
+        }
+        let (s, after) = take_string(rest)?;
+        out.push(s);
+        rest = after.trim_start();
+        if let Some(after) = rest.strip_prefix(',') {
+            rest = after.trim_start();
+        } else if !rest.starts_with(']') {
+            return None;
+        }
+    }
+}
+
+/// The value `save_keys` takes for a list of strings.
+pub fn format_list(list: &[String]) -> String {
+    format!("[{}]", list.iter().map(|s| quote(s)).collect::<Vec<_>>().join(", "))
 }
 
 /// A TOML basic ("...") or literal ('...') string, nothing after it.
 /// Same rules as the recorder's parser. Bare words (gpu_priority = high,
 /// written by hand) are accepted too.
 fn parse_string(value: &str) -> Option<String> {
+    if !value.starts_with(['"', '\'']) {
+        return (!value.is_empty() && !value.contains(char::is_whitespace)).then(|| value.to_string());
+    }
+    let (s, rest) = take_string(value)?;
+    rest.trim().is_empty().then_some(s)
+}
+
+/// The string at the start of `value`, and what follows it.
+fn take_string(value: &str) -> Option<(String, &str)> {
     if let Some(inner) = value.strip_prefix('\'') {
         let end = inner.find('\'')?;
-        return inner[end + 1..].trim().is_empty().then(|| inner[..end].to_string());
+        return Some((inner[..end].to_string(), &inner[end + 1..]));
     }
-    let Some(inner) = value.strip_prefix('"') else {
-        return (!value.is_empty() && !value.contains(char::is_whitespace)).then(|| value.to_string());
-    };
+    let inner = value.strip_prefix('"')?;
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.char_indices();
     while let Some((i, c)) = chars.next() {
         match c {
-            '"' => return inner[i + 1..].trim().is_empty().then_some(out),
+            '"' => return Some((out, &inner[i + 1..])),
             '\\' => match chars.next()?.1 {
                 'n' => out.push('\n'),
                 't' => out.push('\t'),
@@ -331,5 +475,91 @@ mod tests {
         assert_eq!(s.video, "Recording 1080p60 with X = Y");
         assert_eq!((s.audio_problem.as_str(), s.replay_seconds, s.updated_unix), ("", 60, 1_700_000_000));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn every_setting_survives_saving() {
+        let d = tmp("all");
+        let tracks = vec!["Discord: discord.exe".to_string(), r#"A "b", c: x.exe, y.exe"#.to_string()];
+        let updates: Vec<(&str, String)> = vec![
+            ("hotkey_modifiers", "6".into()),
+            ("hotkey_key", "112".into()),
+            ("record_hotkey_modifiers", "0".into()),
+            ("record_hotkey_key", "0".into()),
+            ("replay_seconds", "90".into()),
+            ("monitor", "1".into()),
+            ("resolution", "1080".into()),
+            ("fps", "144".into()),
+            ("bitrate_mbps", "35".into()),
+            ("capture_cursor", "false".into()),
+            ("keep_stretched", "false".into()),
+            ("system_audio", "false".into()),
+            ("system_audio_device", "{0.0.0.00000000}.{abc}".into()),
+            ("microphone", "true".into()),
+            ("microphone_device", "{0.0.1.00000000}.{def}".into()),
+            ("microphone_volume", "150".into()),
+            ("separate_audio_tracks", "true".into()),
+            ("app_tracks", format_list(&tracks)),
+            ("save_folder", r"D:\Clips".into()),
+            ("compress_mb", "20".into()),
+            ("save_sound", "false".into()),
+            ("save_sound_file", r"C:\Sounds\my ding.wav".into()),
+            ("notifications", "false".into()),
+            ("theme", "dark".into()),
+            ("gpu_priority", "high".into()),
+            ("low_impact", "true".into()),
+            ("start_with_windows", "true".into()),
+            ("open_window_on_start", "true".into()),
+        ];
+        save_keys(&d, &updates).unwrap();
+        let wanted = Config {
+            hotkey_modifiers: 6,
+            hotkey_key: 112,
+            record_hotkey_modifiers: 0,
+            record_hotkey_key: 0,
+            replay_seconds: 90,
+            monitor: 1,
+            resolution: 1080,
+            fps: 144,
+            bitrate_mbps: 35,
+            capture_cursor: false,
+            keep_stretched: false,
+            system_audio: false,
+            system_audio_device: "{0.0.0.00000000}.{abc}".into(),
+            microphone: true,
+            microphone_device: "{0.0.1.00000000}.{def}".into(),
+            microphone_volume: 150,
+            separate_audio_tracks: true,
+            app_tracks: tracks,
+            save_folder: r"D:\Clips".into(),
+            compress_mb: 20,
+            save_sound: false,
+            save_sound_file: r"C:\Sounds\my ding.wav".into(),
+            notifications: false,
+            theme: "dark".into(),
+            gpu_priority: "high".into(),
+            low_impact: true,
+            start_with_windows: true,
+            open_window_on_start: true,
+        };
+        assert_eq!(load_config(&d), wanted);
+        // Out of range is pulled back in; nonsense changes nothing.
+        std::fs::write(d.join("config.toml"), "fps = 9999\nbitrate_mbps = 0\nmicrophone_volume = 500\ncompress_mb = 0\nreplay_seconds = -1\napp_tracks = [\"a\"").unwrap();
+        let c = load_config(&d);
+        assert_eq!((c.fps, c.bitrate_mbps, c.microphone_volume, c.compress_mb, c.replay_seconds), (360, 1, 400, 1, 60));
+        assert!(c.app_tracks.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn buffer_memory_counts_the_audio_tracks() {
+        let mut c = Config { bitrate_mbps: 20, replay_seconds: 60, ..Config::default() };
+        // 63 s of 2.5 MB/s video and one 24 kB/s track.
+        assert_eq!(c.buffer_mb(true), 159);
+        c.system_audio = false;
+        assert_eq!(c.buffer_mb(true), 157);
+        (c.system_audio, c.microphone, c.separate_audio_tracks) = (true, true, true);
+        c.app_tracks = vec!["a.exe".into(); 2];
+        assert_eq!((c.buffer_mb(true), c.buffer_mb(false)), (165, 162));
     }
 }

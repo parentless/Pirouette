@@ -40,7 +40,12 @@ pub fn reload_config_message() -> u32 {
     unsafe { RegisterWindowMessageW(w!("Pirouette.ReloadConfig")) }
 }
 
-/// The window's exe, next to this one.
+/// The window is waiting for a new hotkey (wparam 1) or done with that (0).
+/// Windows gives a registered hotkey to nobody else, so without this, pressing
+/// the current one would save a clip instead of reaching the window.
+fn pause_hotkeys_message() -> u32 {
+    unsafe { RegisterWindowMessageW(w!("Pirouette.PauseHotkeys")) }
+}
 
 /// How long after the key press a clip is collected from the buffer. Audio is
 /// mixed about 100 ms behind, plus polling and encoding.
@@ -49,6 +54,9 @@ const SAVE_DELAY_MS: u32 = 250;
 const HOTKEY_SAVE: i32 = 1;
 const HOTKEY_RECORD: i32 = 2;
 const TIMER_STATUS: usize = 1;
+/// Brings paused hotkeys back should the window never do it.
+const TIMER_HOTKEYS: usize = 2;
+const HOTKEY_PAUSE_MS: u32 = 20_000;
 
 const CMD_SAVE: usize = 100;
 const CMD_OPEN_FOLDER: usize = 101;
@@ -108,6 +116,7 @@ struct App {
     taskbar_created: u32,
     msg_show_settings: u32,
     msg_reload_config: u32,
+    msg_pause_hotkeys: u32,
     status_file: StatusFile,
     hotkey_ok: bool,
     record_hotkey_ok: bool,
@@ -181,6 +190,7 @@ pub fn run(first_run: bool) {
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             msg_show_settings: show_settings_message(),
             msg_reload_config: reload_config_message(),
+            msg_pause_hotkeys: pause_hotkeys_message(),
             status_file: StatusFile::default(),
             hotkey_ok: false,
             record_hotkey_ok: false,
@@ -366,13 +376,32 @@ impl App {
         self.toast(title, text, NIIF_NONE | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME);
     }
 
-    fn register_hotkeys(&mut self) {
+    fn pause_hotkeys(&mut self, pause: bool) {
+        unsafe {
+            if pause {
+                for id in [HOTKEY_SAVE, HOTKEY_RECORD] {
+                    let _ = UnregisterHotKey(Some(self.hwnd), id);
+                }
+                SetTimer(Some(self.hwnd), TIMER_HOTKEYS, HOTKEY_PAUSE_MS, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), TIMER_HOTKEYS);
+                self.take_hotkeys();
+            }
+        }
+    }
+
+    /// Ask Windows for both hotkeys and note which ones it gave.
+    fn take_hotkeys(&mut self) {
         let register = |id: i32, modifiers: u32, key: u32| unsafe {
             let _ = UnregisterHotKey(Some(self.hwnd), id);
             key == 0 || RegisterHotKey(Some(self.hwnd), id, HOT_KEY_MODIFIERS(modifiers) | MOD_NOREPEAT, key).is_ok()
         };
         self.hotkey_ok = register(HOTKEY_SAVE, self.cfg.hotkey_modifiers, self.cfg.hotkey_key);
         self.record_hotkey_ok = register(HOTKEY_RECORD, self.cfg.record_hotkey_modifiers, self.cfg.record_hotkey_key);
+    }
+
+    fn register_hotkeys(&mut self) {
+        self.take_hotkeys();
         let mut taken = Vec::new();
         if !self.hotkey_ok {
             taken.push(hotkey_name(self.cfg.hotkey_modifiers, self.cfg.hotkey_key));
@@ -600,12 +629,22 @@ fn reload_config() {
     });
 }
 
+/// Open the settings: a page of the window, or the built-in dialog in a build
+/// without one.
+fn open_settings() {
+    if crate::HAS_WINDOW { open_window("--ui --settings") } else { settings::open(current_config()) }
+}
+
+fn open_pirouette() {
+    open_window("--ui");
+}
+
 /// Launch the Pirouette window: this same exe with `--ui`, in its own
 /// process. Falls back to the built-in settings window if that fails. Called
 /// without the app borrowed, since ShellExecute can pump messages.
-fn open_pirouette() {
+fn open_window(args: &str) {
     let exe = path::current_exe();
-    let (file, args, dir) = (wide(&exe), wide("--ui"), wide(path::sibling(&exe, "").trim_end_matches('\\')));
+    let (file, args, dir) = (wide(&exe), wide(args), wide(path::sibling(&exe, "").trim_end_matches('\\')));
     let result = unsafe {
         ShellExecuteW(
             None,
@@ -639,7 +678,7 @@ fn handle_command(cmd: usize) {
                 open_folder(&folder, None);
             }
         }
-        CMD_SETTINGS => settings::open(current_config()),
+        CMD_SETTINGS => open_settings(),
         CMD_QUIT => unsafe { PostQuitMessage(0) },
         _ => {}
     }
@@ -694,6 +733,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             with_app(|a| a.update_tray(false));
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_HOTKEYS => {
+            with_app(|a| a.pause_hotkeys(false));
+            LRESULT(0)
+        }
         WM_SETTINGCHANGE => {
             // Light/dark switches arrive as "ImmersiveColorSet"; just redraw.
             with_app(|a| {
@@ -709,16 +752,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         _ => {
             // The rest are registered messages, whose numbers aren't constants.
-            let (taskbar, show, reload) = with_app(|a| {
-                (msg == a.taskbar_created, msg == a.msg_show_settings, msg == a.msg_reload_config)
+            let (taskbar, show, reload, pause) = with_app(|a| {
+                (
+                    msg == a.taskbar_created,
+                    msg == a.msg_show_settings,
+                    msg == a.msg_reload_config,
+                    msg == a.msg_pause_hotkeys,
+                )
             })
             .unwrap_or_default();
             if taskbar && msg != 0 {
                 with_app(|a| a.add_tray_icon());
             } else if show {
-                settings::open(current_config());
+                open_settings();
             } else if reload {
                 reload_config();
+            } else if pause {
+                with_app(|a| a.pause_hotkeys(wparam.0 != 0));
             } else {
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }

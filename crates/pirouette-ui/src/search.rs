@@ -1,11 +1,12 @@
-//! The sidebar's search box. GPUI has no text field, so this is a single-line
-//! one built after the crate's `examples/input.rs`, IME included.
+//! Text fields: the sidebar's search box and one in the settings. GPUI has
+//! none, so this is a single-line one built after the crate's
+//! `examples/input.rs`, IME included.
 use std::ops::Range;
 
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, GlobalElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
+    EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, ShapedLine, SharedString, Style, TextRun, UTF16Selection,
     UnderlineStyle, Window, div, fill, point, px, relative, size,
 };
@@ -14,11 +15,13 @@ use crate::gfx;
 use crate::icons::Icon;
 use crate::theme::*;
 
-pub struct SearchField {
+pub struct TextField {
     pub text: String,
     pub focus: FocusHandle,
     /// Where Esc sends the focus.
     back: FocusHandle,
+    placeholder: &'static str,
+    icon: Option<Icon>,
     /// Icon-only sidebar: the text is not drawn.
     pub narrow: bool,
     sel: Range<usize>,
@@ -30,12 +33,19 @@ pub struct SearchField {
     scroll: Pixels,
 }
 
-impl SearchField {
-    pub fn new(back: FocusHandle, cx: &mut Context<Self>) -> Self {
+/// Enter was pressed.
+pub struct Submit;
+
+impl EventEmitter<Submit> for TextField {}
+
+impl TextField {
+    pub fn new(placeholder: &'static str, icon: Option<Icon>, back: FocusHandle, cx: &mut Context<Self>) -> Self {
         Self {
             text: String::new(),
             focus: cx.focus_handle(),
             back,
+            placeholder,
+            icon,
             narrow: false,
             sel: 0..0,
             reversed: false,
@@ -133,7 +143,7 @@ impl SearchField {
                     self.replace(self.sel.clone(), &t.replace(['\r', '\n'], " "), cx);
                 }
             }
-            "enter" => window.focus(&self.back),
+            "enter" => cx.emit(Submit),
             _ => return, // typed characters arrive through the input handler
         }
         cx.stop_propagation();
@@ -172,7 +182,7 @@ impl SearchField {
     }
 }
 
-impl EntityInputHandler for SearchField {
+impl EntityInputHandler for TextField {
     fn text_for_range(
         &mut self,
         range: Range<usize>,
@@ -254,7 +264,7 @@ impl EntityInputHandler for SearchField {
 
 /// The line of text, its caret and selection.
 struct Line {
-    field: Entity<SearchField>,
+    field: Entity<TextField>,
 }
 
 impl IntoElement for Line {
@@ -305,7 +315,7 @@ impl Element for Line {
         }
         let style = window.text_style();
         let (text, color): (SharedString, _) = if f.text.is_empty() {
-            ("Search".into(), c(DIM).into())
+            (f.placeholder.into(), c(DIM).into())
         } else {
             (f.text.clone().into(), style.color)
         };
@@ -388,19 +398,17 @@ impl Element for Line {
     }
 }
 
-impl Render for SearchField {
+impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
         div()
-            .id("search")
+            .id("field")
             .relative()
-            .flex_none()
+            .w_full()
             .flex()
             .items_center()
             .gap(px(8.))
             .h(px(34.))
-            .mt(px(4.))
-            .mb(px(14.))
             .px(px(if self.narrow { 12. } else { 10. }))
             .rounded(px(7.))
             .bg(c(FIELD))
@@ -433,7 +441,7 @@ impl Render for SearchField {
                     .border_1()
                     .border_color(c(if focused { TILE_EDGE } else { EDGE })),
             )
-            .child(gfx::icon(Icon::Search, DIM))
+            .children(self.icon.map(|i| gfx::icon(i, DIM)))
             .child(div().flex_1().min_w_0().child(Line { field: cx.entity() }))
     }
 }

@@ -1,5 +1,6 @@
 //! Windows OS integration for pirouette-ui: single-instance mutex, reduced motion,
 //! Shell open/reveal/Recycle Bin, CF_HDROP clipboard copy, and IPC to pirouette.exe.
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
@@ -9,7 +10,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, GlobalFree, HANDLE, LPARAM, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, GlobalFree, HANDLE, LPARAM, LRESULT, WPARAM,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -19,18 +20,25 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::System::Threading::{
-    CreateMutexW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    CreateEventW, CreateMutexW, GetCurrentThreadId, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, SetEvent,
+    WaitForSingleObject,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     DROPFILES, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
     SHFILEOPSTRUCTW, SHFileOperationW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetWindowThreadProcessId, IsIconic, PostMessageW, RegisterWindowMessageW,
+    CallNextHookEx, FindWindowW, GetWindowThreadProcessId, HC_ACTION, HHOOK, IsIconic, PostMessageW, RegisterWindowMessageW,
     SPI_GETCLIENTAREAANIMATION, SW_RESTORE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SetForegroundWindow, ShowWindow, SystemParametersInfoW, WM_CLOSE,
+    SetForegroundWindow, SetWindowsHookExW, ShowWindow, SystemParametersInfoW, UnhookWindowsHookEx, WH_KEYBOARD,
+    WM_CLOSE,
 };
 use windows::core::{BOOL, PCWSTR, w};
+
+use crate::hotkey::{self, Press};
 
 pub const HAS_RECYCLE_BIN: bool = true;
 
@@ -179,7 +187,7 @@ pub fn copy_file(path: &Path) -> Result<(), String> {
     }
 }
 
-fn post_recorder(msg_name: &str) -> bool {
+fn post_recorder(msg_name: &str, wparam: usize) -> bool {
     let wide = to_wide_nul(msg_name);
     unsafe {
         let Ok(hwnd) = FindWindowW(w!("Pirouette.Recorder"), None) else {
@@ -189,7 +197,7 @@ fn post_recorder(msg_name: &str) -> bool {
             return false;
         }
         let msg = RegisterWindowMessageW(PCWSTR(wide.as_ptr()));
-        msg != 0 && PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)).is_ok()
+        msg != 0 && PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM(0)).is_ok()
     }
 }
 
@@ -199,12 +207,91 @@ pub fn recorder_running() -> bool {
 }
 
 pub fn notify_reload() {
-    let _ = post_recorder("Pirouette.ReloadConfig");
+    let _ = post_recorder("Pirouette.ReloadConfig", 0);
 }
 
-/// False when the recorder couldn't be reached.
-pub fn show_recorder_settings() -> bool {
-    post_recorder("Pirouette.ShowSettings")
+/// Windows sends the recorder's hotkeys to nobody else, so it lets go of them
+/// while a new one is being recorded.
+pub fn pause_hotkeys(pause: bool) {
+    let _ = post_recorder("Pirouette.PauseHotkeys", pause as usize);
+}
+
+/// Signalled by a second `--ui --settings` launch.
+fn settings_event() -> Option<HANDLE> {
+    unsafe { CreateEventW(None, false, false, w!("Local\\Pirouette.UI.ShowSettings")) }.ok()
+}
+
+/// Have the window that's already open show its settings.
+pub fn ask_for_settings() {
+    if let Some(event) = settings_event() {
+        unsafe {
+            let _ = SetEvent(event);
+            let _ = CloseHandle(event);
+        }
+    }
+}
+
+/// Run `f` whenever another launch asks for the settings.
+pub fn on_ask_for_settings(f: impl Fn() + Send + 'static) {
+    let _ = std::thread::Builder::new().name("ask".into()).spawn(move || {
+        let Some(event) = settings_event() else { return };
+        // WAIT_OBJECT_0. Sleeps until then, and ends with the process.
+        while unsafe { WaitForSingleObject(event, INFINITE) }.0 == 0 {
+            f();
+        }
+    });
+}
+
+type KeyHook = (HHOOK, Box<dyn Fn(Press)>);
+
+thread_local! {
+    static KEY_HOOK: RefCell<Option<KeyHook>> = const { RefCell::new(None) };
+}
+
+/// Send every key press in this window to `f` instead, until `release_keys`.
+/// The window's own events leave out some keys and don't have Windows' codes
+/// for them. Only this thread's keys: nothing typed elsewhere is seen.
+pub fn grab_keys(f: impl Fn(Press) + 'static) {
+    release_keys();
+    if let Ok(hook) = unsafe { SetWindowsHookExW(WH_KEYBOARD, Some(on_key), None, GetCurrentThreadId()) } {
+        KEY_HOOK.with(|k| *k.borrow_mut() = Some((hook, Box::new(f))));
+    }
+}
+
+pub fn release_keys() {
+    if let Some((hook, _)) = KEY_HOOK.with(|k| k.borrow_mut().take()) {
+        unsafe {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+    }
+}
+
+unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code != HC_ACTION as i32 {
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+    let down = |vk: VIRTUAL_KEY| unsafe { GetKeyState(vk.0 as i32) } < 0;
+    let mut held = 0;
+    for (on, flag) in [
+        (down(VK_MENU), hotkey::ALT),
+        (down(VK_CONTROL), hotkey::CONTROL),
+        (down(VK_SHIFT), hotkey::SHIFT),
+        (down(VK_LWIN) || down(VK_RWIN), hotkey::WIN),
+    ] {
+        if on {
+            held |= flag;
+        }
+    }
+    // The top bit says whether the key is going up.
+    let press = Press { vk: wparam.0 as u32, held, up: lparam.0 as u32 >> 31 == 1 };
+    KEY_HOOK.with(|k| {
+        if let Ok(k) = k.try_borrow()
+            && let Some((_, f)) = k.as_ref()
+        {
+            f(press);
+        }
+    });
+    LRESULT(1) // taken
 }
 
 pub const CAN_UPDATE: bool = true;
