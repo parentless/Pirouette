@@ -455,6 +455,8 @@ fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mu
     let timer =
         unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)? };
     let interval = SECOND as f64 / cfg.fps as f64;
+    // How often to look again while a frame waits for the encoder.
+    let busy_poll = ((interval / 16.0) as i64).clamp(SECOND / 2000, SECOND / 1000);
     let start = clock::now();
     let mut tick: i64 = 0;
     let mut next_surface = 0;
@@ -580,7 +582,7 @@ fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mu
             if wait <= 0 {
                 break;
             }
-            let step = if pending.is_some() { wait.min(SECOND / 2000) } else { wait };
+            let step = if pending.is_some() { wait.min(busy_poll) } else { wait };
             unsafe {
                 // Negative = relative time in 100ns units.
                 SetWaitableTimer(timer, &-step, 0, None, None, false)?;

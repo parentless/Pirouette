@@ -63,6 +63,10 @@ pub fn read_status() -> Option<RecorderStatus> {
             updated_unix: now_unix(),
         });
     }
+    // The file stays behind if the recorder is killed.
+    if !crate::platform::recorder_running() {
+        return None;
+    }
     pirouette_core::settings::read_status(&config_dir())
 }
 

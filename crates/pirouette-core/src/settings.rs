@@ -183,7 +183,8 @@ pub fn save_keys(dir: &Path, updates: &[(&str, String)]) -> std::io::Result<()> 
     })
 }
 
-/// What the recorder wrote to status.txt (empty fields when it isn't running).
+/// What the recorder wrote to status.txt when its state last changed. The file
+/// alone doesn't say whether the recorder is still running.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RecorderStatus {
     /// e.g. "Recording 1080p60 with NVIDIA H.264 Encoder MFT"
@@ -191,7 +192,7 @@ pub struct RecorderStatus {
     /// e.g. "Audio error: output locked by another app", or empty.
     pub audio_problem: String,
     pub replay_seconds: u32,
-    /// Unix seconds of the last write; stale (> 10 s) means "not running".
+    /// Unix seconds of the last write.
     pub updated_unix: u64,
 }
 

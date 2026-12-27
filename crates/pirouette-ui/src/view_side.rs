@@ -212,9 +212,8 @@ impl PirouetteApp {
 
     /// (recorder running, text, audio problem)
     pub fn status_line(&self) -> (bool, String, String) {
-        let now = crate::backend::now_unix();
         match &self.status {
-            Some(s) if now.saturating_sub(s.updated_unix) <= 10 => {
+            Some(s) => {
                 (true, format!("Buffering · {} s", s.replay_seconds), s.audio_problem.clone())
             }
             _ => (false, "Recorder not running".into(), String::new()),

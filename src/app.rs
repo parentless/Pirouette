@@ -53,6 +53,8 @@ const CMD_QUIT: usize = 103;
 const CMD_RECORD: usize = 104;
 const CMD_OPEN_PIROUETTE: usize = 105;
 
+type TrayState = (usize, String, String, Option<bool>);
+
 struct TrayIcons {
     ok: HICON,
     error: HICON,
@@ -92,6 +94,11 @@ struct App {
     pipeline: Option<Pipeline>,
     icons: TrayIcons,
     showing_error: bool,
+    /// What the tray icon last showed: icon, status, audio problem and
+    /// recording state.
+    tray_shown: Option<TrayState>,
+    /// When the pointer last refreshed the tooltip.
+    hover_refreshed: i64,
     /// The current audio problem has already been announced.
     audio_warned: bool,
     taskbar_created: u32,
@@ -164,6 +171,8 @@ pub fn run(first_run: bool) {
             pipeline: Some(pipeline),
             icons: TrayIcons::new(),
             showing_error: false,
+            tray_shown: None,
+            hover_refreshed: 0,
             audio_warned: false,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             msg_show_settings: show_settings_message(),
@@ -279,6 +288,21 @@ impl App {
     }
 
     fn refresh_tray(&mut self) {
+        self.update_tray(true);
+    }
+
+    /// The pointer is over the icon: bring the numbers up to date.
+    fn on_tray_hover(&mut self) {
+        let now = clock::now();
+        if now - self.hover_refreshed >= clock::SECOND {
+            self.hover_refreshed = now;
+            self.refresh_tray();
+        }
+    }
+
+    /// Without `force` (the timer), Explorer is only bothered when something
+    /// other than the buffer numbers changed.
+    fn update_tray(&mut self, force: bool) {
         let status = self.pipeline.as_ref().map(|p| p.status()).unwrap_or_default();
         let audio = self.pipeline.as_ref().map(|p| p.audio_problem()).unwrap_or_default();
         self.showing_error = status.contains("error") || !audio.is_empty();
@@ -288,17 +312,22 @@ impl App {
             self.audio_warned = true;
             self.notify("Pirouette can't record audio", &audio);
         }
-        let mut nid = self.tray_data();
-        nid.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
-        nid.hIcon = self.current_icon();
-        copy_wide(&mut nid.szTip, &self.tooltip());
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        let recording = self.recording.as_ref().map(|r| r.stopping());
+        let state = (self.current_icon().0 as usize, status, audio, recording);
+        if force || self.tray_shown.as_ref() != Some(&state) {
+            let mut nid = self.tray_data();
+            nid.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+            nid.hIcon = self.current_icon();
+            copy_wide(&mut nid.szTip, &self.tooltip());
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+            }
+            self.tray_shown = Some(state);
         }
         self.write_status();
     }
 
-    /// Refresh status.txt for the Pirouette window (only writes when due).
+    /// Refresh status.txt for the Pirouette window (only writes on change).
     fn write_status(&mut self) {
         let video = self.pipeline.as_ref().map(|p| p.status()).unwrap_or_default();
         let audio = self.pipeline.as_ref().map(|p| p.audio_problem()).unwrap_or_default();
@@ -306,11 +335,15 @@ impl App {
     }
 
     fn notify(&self, title: &str, text: &str) {
+        self.toast(title, text, NIIF_NONE | NIIF_NOSOUND);
+    }
+
+    fn toast(&self, title: &str, text: &str, flags: NOTIFY_ICON_INFOTIP_FLAGS) {
         let mut nid = self.tray_data();
         nid.uFlags = NIF_INFO;
         copy_wide(&mut nid.szInfoTitle, title);
         copy_wide(&mut nid.szInfo, text);
-        nid.dwInfoFlags = NIIF_NONE | NIIF_NOSOUND;
+        nid.dwInfoFlags = flags;
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
@@ -319,9 +352,12 @@ impl App {
     /// Notifications for things going as planned, which can be turned off.
     /// Problems are always shown.
     fn notify_success(&self, title: &str, text: &str) {
-        if self.cfg.notifications {
-            self.notify(title, text);
+        // A pop-up over a borderless game can cost it smoothness for a few
+        // seconds, so leave it out when the sound already says it worked.
+        if !self.cfg.notifications || (self.cfg.save_sound && fullscreen_app_running()) {
+            return;
         }
+        self.toast(title, text, NIIF_NONE | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME);
     }
 
     fn register_hotkeys(&mut self) {
@@ -453,6 +489,10 @@ impl App {
         }
         self.refresh_tray();
     }
+}
+
+fn fullscreen_app_running() -> bool {
+    unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_BUSY || s == QUNS_RUNNING_D3D_FULL_SCREEN)
 }
 
 /// "12.3 MB". Integer math on purpose: float formatting costs ~5 KB in the
@@ -609,6 +649,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 }
                 WM_LBUTTONDBLCLK => open_pirouette(),
+                WM_MOUSEMOVE => {
+                    with_app(|a| a.on_tray_hover());
+                }
                 NIN_BALLOONUSERCLICK => {
                     if let Some((folder, clip)) = with_app(|a| (a.cfg.save_folder.clone(), a.last_clip.clone())) {
                         open_folder(&folder, clip.as_ref());
@@ -629,7 +672,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_STATUS => {
-            with_app(|a| a.refresh_tray());
+            with_app(|a| a.update_tray(false));
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {

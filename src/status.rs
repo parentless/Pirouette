@@ -1,14 +1,11 @@
 //! The status file the Pirouette window reads: `%APPDATA%\pirouette\status.txt`,
-//! UTF-8 `key=value` lines. Written from the tray timer when something
-//! changed, plus a heartbeat so readers can tell the recorder is alive.
+//! UTF-8 `key=value` lines. Written at start and when the content changes;
+//! readers tell that the recorder is alive by its hidden window.
 
 use crate::prelude::*;
 
 use crate::config::Config;
 use crate::rt::{fs, path};
-
-/// Rewrite at least this often even when nothing changed.
-const HEARTBEAT_SECONDS: u64 = 10;
 
 pub fn file_path() -> String {
     path::join(&Config::dir(), "status.txt")
@@ -41,36 +38,28 @@ fn now() -> u64 {
 
 #[derive(Default)]
 pub struct StatusFile {
-    last_body: String,
-    last_write: Option<u64>,
+    /// Body of the file on disk, once one was written.
+    written: Option<String>,
 }
 
 impl StatusFile {
-    /// Whether a file with `body` should be written at time `now`.
-    fn due(&self, body: &str, now: u64) -> bool {
-        match self.last_write {
-            None => true,
-            Some(at) => body != self.last_body || now.saturating_sub(at) >= HEARTBEAT_SECONDS,
-        }
-    }
-
-    /// The file's content if it should be written now, and remember that it was.
-    fn next(&mut self, video: &str, audio_problem: &str, replay_seconds: u32, now: u64) -> Option<String> {
+    /// The body to write and the file's content, unless it's on disk already.
+    fn next(&self, video: &str, audio_problem: &str, replay_seconds: u32, now: u64) -> Option<(String, String)> {
         let body = body(video, audio_problem, replay_seconds);
-        if !self.due(&body, now) {
+        if self.written.as_ref() == Some(&body) {
             return None;
         }
         let text = with_timestamp(&body, now);
-        self.last_body = body;
-        self.last_write = Some(now);
-        Some(text)
+        Some((body, text))
     }
 
-    /// Write the file if it's due. Errors are ignored: it's only a courtesy
-    /// to the window, and the next tick tries again.
+    /// Write the file if its content changed. Errors are ignored: it's only a
+    /// courtesy to the window, and the next tick tries again.
     pub fn update(&mut self, video: &str, audio_problem: &str, replay_seconds: u32) {
-        if let Some(text) = self.next(video, audio_problem, replay_seconds, now()) {
-            let _ = fs::write_atomic(&file_path(), text.as_bytes());
+        if let Some((body, text)) = self.next(video, audio_problem, replay_seconds, now()) {
+            if fs::write_atomic(&file_path(), text.as_bytes()).is_ok() {
+                self.written = Some(body);
+            }
         }
     }
 
@@ -101,22 +90,18 @@ mod tests {
     }
 
     #[test]
-    fn writes_on_change_or_after_the_heartbeat() {
+    fn writes_only_on_change() {
         let mut f = StatusFile::default();
-        let first = f.next("ok", "", 60, 1000).unwrap();
-        assert!(first.ends_with("updated=1000\n"));
-        // Same content shortly after: nothing to write.
+        let (body, text) = f.next("ok", "", 60, 1000).unwrap();
+        assert!(text.ends_with("updated=1000\n"));
+        // Not written yet (say the disk refused): still due.
+        assert!(f.next("ok", "", 60, 1002).is_some());
+        f.written = Some(body);
         assert!(f.next("ok", "", 60, 1002).is_none());
-        assert!(f.next("ok", "", 60, 1009).is_none());
-        // A change is written right away.
+        assert!(f.next("ok", "", 60, 100_000).is_none());
         assert!(f.next("Video error: x", "", 60, 1010).is_some());
-        assert!(f.next("Video error: x", "", 60, 1011).is_none());
-        assert!(f.next("Video error: x", "mic gone", 60, 1012).is_some());
-        assert!(f.next("Video error: x", "mic gone", 90, 1013).is_some());
-        // Heartbeat.
-        assert!(f.next("Video error: x", "mic gone", 90, 1022).is_none());
-        let beat = f.next("Video error: x", "mic gone", 90, 1023).unwrap();
-        assert!(beat.ends_with("updated=1023\n"));
+        assert!(f.next("ok", "mic gone", 60, 1012).is_some());
+        assert!(f.next("ok", "", 90, 1013).is_some());
     }
 
     #[test]

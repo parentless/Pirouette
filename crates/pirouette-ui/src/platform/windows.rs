@@ -181,6 +181,11 @@ fn post_recorder(msg_name: &str) -> bool {
     }
 }
 
+/// The recorder's hidden window exists as long as it runs.
+pub fn recorder_running() -> bool {
+    unsafe { FindWindowW(w!("Pirouette.Recorder"), None) }.is_ok_and(|h| !h.is_invalid())
+}
+
 pub fn notify_reload() {
     let _ = post_recorder("Pirouette.ReloadConfig");
 }

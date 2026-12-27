@@ -27,6 +27,11 @@ pub fn copy_file(_path: &Path) -> Result<(), String> {
     Err("Copying files to the clipboard is Windows only".into())
 }
 
+/// Always, so the demo's sidebar works.
+pub fn recorder_running() -> bool {
+    true
+}
+
 pub fn notify_reload() {}
 
 /// False when the recorder couldn't be reached.

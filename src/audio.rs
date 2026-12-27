@@ -35,6 +35,12 @@ const FRAME: usize = 1024; // AAC frame size in samples per channel
 const MIX_DELAY: i64 = AUDIO_RATE as i64 / 10;
 /// Timestamp discrepancy we tolerate before resyncing a source (10ms).
 const RESYNC: i64 = AUDIO_RATE as i64 / 100;
+/// WASAPI's buffer for each stream, 100ns units. Long enough that no sound is
+/// lost while a busy CPU keeps us from reading.
+const DEVICE_BUFFER: i64 = SECOND;
+/// How often the devices are drained. A packet read this late still makes its
+/// block, as long as this stays well under `MIX_DELAY` (100 ms).
+const POLL_MS: u32 = 40;
 
 /// How long to hold off opening audio devices after a launch at sign-in.
 const LOGIN_DELAY_MS: u32 = 25_000;
@@ -285,7 +291,7 @@ fn start_client(client: &IAudioClient, loopback: bool) -> Result<IAudioCaptureCl
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             flags,
-            SECOND / 5,
+            DEVICE_BUFFER,
             0,
             &format as *const _ as *const WAVEFORMATEX,
             None,
@@ -338,7 +344,8 @@ impl Source {
                 let mut flags = 0u32;
                 let mut qpc = 0u64;
                 self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
-                let at = if qpc != 0 { qpc as i64 } else { clock::now() };
+                let bad_time = flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0;
+                let at = if qpc != 0 && !bad_time { qpc as i64 } else { clock::now() };
                 let idx = ((at - origin) as i128 * AUDIO_RATE as i128 / SECOND as i128) as i64;
 
                 let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
@@ -352,7 +359,8 @@ impl Source {
                 if self.fifo.is_empty() {
                     self.start = idx;
                 } else {
-                    let gap = idx - self.end();
+                    // Without a good timestamp, carry on where we are.
+                    let gap = if bad_time { 0 } else { idx - self.end() };
                     if gap > RESYNC {
                         self.fifo.extend(core::iter::repeat_n(0.0, gap as usize * CH));
                     } else if gap < -RESYNC {
@@ -743,6 +751,10 @@ impl Sources {
     }
 
     fn update_apps(&mut self, cfg: &AudioConfig, tracks: &[TrackKind]) {
+        // Listing every process isn't free, and most setups have no app tracks.
+        if !tracks.iter().any(|t| matches!(t, TrackKind::App(_))) {
+            return;
+        }
         let processes = crate::util::processes();
         for &t in tracks {
             let TrackKind::App(track) = t else { continue };
@@ -847,7 +859,7 @@ fn session(
             }
             *pos += FRAME as i64;
         }
-        crate::rt::thread::sleep_ms(10);
+        crate::rt::thread::sleep_ms(POLL_MS);
     }
     problem.lock().clear();
     Ok(())
