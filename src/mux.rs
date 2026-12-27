@@ -75,7 +75,7 @@ fn write_avcc(annexb: &[u8], w: &mut BufWriter) -> rt::Result<()> {
 }
 
 /// SPS and PPS from the first of `sources` that has both.
-fn find_param_sets<'a>(sources: impl IntoIterator<Item = &'a [u8]>) -> Option<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn find_param_sets<'a>(sources: impl IntoIterator<Item = &'a [u8]>) -> Option<(Vec<u8>, Vec<u8>)> {
     for data in sources {
         let mut sps = None;
         let mut pps = None;

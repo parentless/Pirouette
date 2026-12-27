@@ -5,6 +5,7 @@
 use crate::prelude::*;
 
 use alloc::sync::Arc;
+use core::cell::Cell;
 use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -32,7 +33,7 @@ use crate::clock::{self, SECOND};
 use crate::cursor::CursorOverlay;
 use crate::encoder::{EncoderSettings, H264Encoder};
 use crate::log;
-use crate::ring::{Ring, VideoFormat};
+use crate::ring::{Packet, Ring, VideoFormat};
 
 #[derive(Clone)]
 pub struct VideoConfig {
@@ -323,6 +324,10 @@ fn duplicate(output: &IDXGIOutput1, device: &ID3D11Device) -> Result<IDXGIOutput
 /// frames while we keep converting new ones.
 const POOL: usize = 8;
 
+/// Ask the encoder for a keyframe when none has come out for this long. It
+/// normally sends one a second, but it counts frames, not time.
+const KEYFRAME_OVERDUE: i64 = SECOND * 3 / 2;
+
 /// Thread entry point. Restarts the session on errors until `stop` is set.
 pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, stop: Arc<AtomicBool>, status: Arc<Mutex<String>>) {
     unsafe {
@@ -459,7 +464,16 @@ fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mu
     let mut pending: Option<i64> = None;
     let mut last_dupl_attempt = 0i64;
 
-    let mut on_packet = |p| ring.lock().push_video(p);
+    // The last keyframe that came out, and the last one asked for.
+    let last_key = Cell::new(start);
+    let mut key_asked = start;
+
+    let mut on_packet = |p: Packet| {
+        if p.key {
+            last_key.set(p.pts);
+        }
+        ring.lock().push_video(p)
+    };
     let mut on_seq = |s| ring.lock().update_seq_header(s);
 
     while !stop.load(Ordering::Relaxed) {
@@ -517,6 +531,10 @@ fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mu
                 None => 0,
             };
             converter.convert(input, next_surface)?;
+            if pts - last_key.get().max(key_asked) > KEYFRAME_OVERDUE {
+                key_asked = pts;
+                encoder.request_keyframe();
+            }
             encoder.submit(&pool[next_surface], pts, interval as i64)?;
             next_surface = (next_surface + 1) % POOL;
             Ok(())

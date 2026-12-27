@@ -8,6 +8,10 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 
 use crate::clock::SECOND;
+use crate::mux::find_param_sets;
+
+/// SPS and PPS.
+type ParamSets = (Vec<u8>, Vec<u8>);
 
 pub struct Packet {
     /// Presentation time on the shared clock, 100ns units.
@@ -54,6 +58,15 @@ pub struct Ring {
     /// How much history to keep, 100ns units.
     keep: i64,
     bytes: usize,
+    /// Keyframes in `video`.
+    keys: usize,
+    /// Parameter sets from the encoder's header and from inside its keyframes.
+    /// Packets with different ones can't share a file. Each is only compared
+    /// with its own kind: a driver may write the two a little differently.
+    header_params: Option<ParamSets>,
+    stream_params: Option<ParamSets>,
+    /// The next keyframe is the first since `set_format`, so check it.
+    check_keyframe: bool,
     recording: Option<Recorded>,
 }
 
@@ -65,16 +78,27 @@ impl Ring {
 
     pub fn set_keep(&mut self, seconds: u32) {
         self.keep = (seconds as i64 + 3) * SECOND;
-        self.trim();
+        self.trim(true);
     }
 
     /// Called when a capture session (re)starts. Packets from an encoder with a
     /// different format can't share a file, so the buffer is dropped in that case.
-    pub fn set_format(&mut self, format: VideoFormat) {
-        if self.format.as_ref() != Some(&format) {
-            self.clear();
+    pub fn set_format(&mut self, mut format: VideoFormat) {
+        let seq = core::mem::take(&mut format.seq_header);
+        match self.format.as_mut() {
+            // A new session often has no header yet: keep the one we know.
+            Some(old) if (old.width, old.height, old.fps) == (format.width, format.height, format.fps) => {
+                format.seq_header = core::mem::take(&mut old.seq_header);
+            }
+            _ => {
+                self.clear();
+                self.header_params = None;
+                self.stream_params = None;
+            }
         }
         self.format = Some(format);
+        self.check_keyframe = true;
+        self.update_seq_header(seq);
     }
 
     /// Name each audio track. Called when the pipeline starts.
@@ -91,19 +115,40 @@ impl Ring {
     }
 
     pub fn update_seq_header(&mut self, seq: Vec<u8>) {
+        if seq.is_empty() {
+            return;
+        }
+        if let Some(params) = find_param_sets([seq.as_slice()]) {
+            if self.header_params.as_ref().is_some_and(|old| *old != params) {
+                self.clear();
+                self.stream_params = None;
+            }
+            self.header_params = Some(params);
+        }
         if let Some(f) = self.format.as_mut() {
             f.seq_header = seq;
         }
     }
 
     pub fn push_video(&mut self, p: Packet) {
+        if p.key && self.check_keyframe {
+            self.check_keyframe = false;
+            if let Some(params) = find_param_sets([p.data.as_slice()]) {
+                if self.stream_params.as_ref().is_some_and(|old| *old != params) {
+                    self.clear();
+                }
+                self.stream_params = Some(params);
+            }
+        }
+        let key = p.key;
+        self.keys += key as usize;
         self.bytes += p.data.len();
         let p = Arc::new(p);
         if let Some(r) = self.recording.as_mut().filter(|r| !r.ended) {
             r.video.push(p.clone());
         }
         self.video.push_back(p);
-        self.trim();
+        self.trim(key);
     }
 
     pub fn push_audio(&mut self, track: usize, p: Packet) {
@@ -114,7 +159,7 @@ impl Ring {
             r.audio.push((track, p.clone()));
         }
         queue.push_back(p);
-        self.trim();
+        self.trim(false);
     }
 
     pub fn bytes(&self) -> usize {
@@ -130,17 +175,25 @@ impl Ring {
     }
 
     pub fn clear(&mut self) {
-        self.video.clear();
-        for a in &mut self.audio {
-            a.clear();
-        }
-        self.bytes = 0;
+        self.drop_buffered();
         if let Some(r) = self.recording.as_mut() {
             r.ended = true;
         }
     }
 
-    fn trim(&mut self) {
+    /// Empty the buffer without touching a running recording.
+    fn drop_buffered(&mut self) {
+        self.video.clear();
+        for a in &mut self.audio {
+            a.clear();
+        }
+        self.bytes = 0;
+        self.keys = 0;
+    }
+
+    /// Runs for every packet, so it only walks a GOP when `look_for_gop`: a
+    /// keyframe just arrived or the replay length changed.
+    fn trim(&mut self, look_for_gop: bool) {
         let newest = self
             .video
             .back()
@@ -155,11 +208,18 @@ impl Ring {
             self.pop_video(1);
         }
         // Drop whole GOPs while the next keyframe is still older than the cutoff.
-        while let Some(next_key) = self.video.iter().skip(1).position(|p| p.key).map(|i| i + 1) {
+        while look_for_gop && self.keys > 1 && self.video.front().is_some_and(|p| p.pts < cutoff) {
+            let Some(next_key) = self.video.iter().skip(1).position(|p| p.key).map(|i| i + 1) else { break };
             if self.video[next_key].pts > cutoff {
                 break;
             }
             self.pop_video(next_key);
+        }
+        // Last resort for an encoder that stops sending keyframes: a single GOP
+        // this long can't be trimmed, so let it go before memory runs out.
+        let span = self.video.back().zip(self.video.front()).map_or(0, |(last, first)| last.pts - first.pts);
+        if self.keys <= 1 && span > 2 * self.keep {
+            self.drop_buffered();
         }
         let audio_cutoff = self.video.front().map_or(cutoff, |p| p.pts);
         for queue in &mut self.audio {
@@ -173,6 +233,7 @@ impl Ring {
     fn pop_video(&mut self, n: usize) {
         for p in self.video.drain(..n) {
             self.bytes -= p.data.len();
+            self.keys -= p.key as usize;
         }
     }
 
@@ -287,5 +348,130 @@ mod tests {
 
         ring.clear();
         assert!(ring.take_recorded().ended);
+    }
+
+    /// An Annex B SPS + PPS; `level` tells two of them apart.
+    fn header(level: u8) -> Vec<u8> {
+        vec![0, 0, 0, 1, 0x67, 0x64, 0x00, level, 0xac, 0, 0, 0, 1, 0x68, 0xeb, 0xe3]
+    }
+
+    fn format(width: u32, seq_header: Vec<u8>) -> VideoFormat {
+        VideoFormat { width, height: 1080, fps: 10, seq_header }
+    }
+
+    /// Like `fill`, with `params` inside each keyframe.
+    fn fill_stream(ring: &mut Ring, from: i64, secs: i64, params: &[u8]) {
+        for i in from * 10..(from + secs) * 10 {
+            let key = i % 10 == 0;
+            let data = if key { params.to_vec() } else { vec![0; 100] };
+            ring.push_video(Packet { pts: i * SECOND / 10, key, data });
+        }
+    }
+
+    #[test]
+    fn a_late_header_and_a_restart_keep_the_buffer() {
+        let mut ring = ring(60);
+        ring.set_format(format(1920, Vec::new()));
+        ring.update_seq_header(header(40));
+        fill_stream(&mut ring, 0, 9, &header(40));
+        // The next session starts without a header again.
+        ring.set_format(format(1920, Vec::new()));
+        assert_eq!(ring.seconds(), 8);
+        assert_eq!(ring.snapshot(60).unwrap().format.seq_header, header(40));
+        ring.update_seq_header(Vec::new());
+        ring.update_seq_header(header(40));
+        fill_stream(&mut ring, 9, 3, &header(40));
+        assert_eq!(ring.seconds(), 11);
+    }
+
+    #[test]
+    fn a_different_header_clears_the_buffer() {
+        let mut ring = ring(60);
+        ring.set_format(format(1920, header(40)));
+        fill_stream(&mut ring, 0, 5, &[0; 100]);
+        ring.start_recording();
+        ring.set_format(format(1920, header(41)));
+        assert_eq!(ring.seconds(), 0);
+        assert!(ring.take_recorded().ended);
+    }
+
+    #[test]
+    fn a_header_that_differs_from_the_keyframes_does_not_clear_on_restart() {
+        let mut ring = ring(60);
+        ring.set_format(format(1920, header(40)));
+        fill_stream(&mut ring, 0, 5, &header(41));
+        ring.set_format(format(1920, header(40)));
+        fill_stream(&mut ring, 5, 1, &header(41));
+        assert_eq!(ring.seconds(), 5);
+    }
+
+    #[test]
+    fn a_different_sps_after_a_restart_clears_and_ends_the_recording() {
+        let mut ring = ring(60);
+        ring.set_format(format(1920, Vec::new()));
+        fill_stream(&mut ring, 0, 5, &header(40));
+        ring.start_recording();
+        ring.take_recorded();
+        ring.set_format(format(1920, Vec::new()));
+        fill_stream(&mut ring, 5, 3, &header(41));
+        // Only the new session is left, and none of it went into the old file.
+        assert_eq!(ring.seconds(), 2);
+        let rest = ring.take_recorded();
+        assert!(rest.ended && rest.video.is_empty());
+    }
+
+    #[test]
+    fn the_same_sps_keeps_a_recording_going() {
+        let mut ring = ring(60);
+        ring.set_format(format(1920, Vec::new()));
+        fill_stream(&mut ring, 0, 5, &header(40));
+        ring.start_recording();
+        ring.take_recorded();
+        ring.set_format(format(1920, Vec::new()));
+        fill_stream(&mut ring, 5, 3, &header(40));
+        let rest = ring.take_recorded();
+        assert!(!rest.ended);
+        assert_eq!(rest.video.len(), 30);
+        assert_eq!(ring.seconds(), 7);
+    }
+
+    #[test]
+    fn a_different_size_clears_the_buffer() {
+        let mut ring = ring(60);
+        ring.set_format(format(1920, Vec::new()));
+        fill_stream(&mut ring, 0, 5, &header(40));
+        ring.start_recording();
+        ring.set_format(format(1280, Vec::new()));
+        assert_eq!((ring.seconds(), ring.bytes()), (0, 0));
+        assert!(ring.take_recorded().ended);
+    }
+
+    #[test]
+    fn an_endless_gop_is_dropped_without_ending_a_recording() {
+        let mut ring = ring(10);
+        ring.start_recording();
+        // One keyframe, then nothing but the frames that depend on it.
+        let mut most = 0;
+        for i in 0..6000 {
+            ring.push_video(Packet { pts: i * SECOND / 10, key: i == 0, data: vec![0; 100] });
+            ring.push_audio(0, Packet { pts: i * SECOND / 10, key: true, data: vec![0; 10] });
+            most = most.max(ring.seconds());
+        }
+        assert!(most <= 26, "held {most}s");
+        assert!(ring.bytes() < 140 * 110);
+        let recorded = ring.take_recorded();
+        assert!(!recorded.ended);
+        assert_eq!((recorded.video.len(), recorded.audio.len()), (6000, 6000));
+        // And it recovers once keyframes come back.
+        fill(&mut ring, 600, 3);
+        assert_eq!(ring.seconds(), 2);
+    }
+
+    #[test]
+    fn a_shorter_replay_trims_at_once() {
+        let mut ring = ring(60);
+        fill(&mut ring, 0, 40);
+        ring.set_keep(5);
+        assert!(ring.seconds() <= 9, "buffered {}s", ring.seconds());
     }
 }

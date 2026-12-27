@@ -26,6 +26,8 @@ pub struct EncoderSettings {
 pub struct H264Encoder {
     mft: IMFTransform,
     events: IMFMediaEventGenerator,
+    codec: ICodecAPI,
+    keyframe_failed: bool,
     _device_manager: IMFDXGIDeviceManager,
     input_id: u32,
     output_id: u32,
@@ -198,6 +200,8 @@ impl H264Encoder {
             Ok(Self {
                 mft,
                 events,
+                codec,
+                keyframe_failed: false,
                 _device_manager: manager,
                 input_id,
                 output_id,
@@ -223,6 +227,18 @@ impl H264Encoder {
                 self.need_input += 1;
             } else if kind == METransformHaveOutput.0 as u32 {
                 self.pull_output(on_packet, on_seq_header)?;
+            }
+        }
+    }
+
+    /// Make the next input frame a keyframe (certified hardware encoders must
+    /// support this).
+    pub fn request_keyframe(&mut self) {
+        let result = unsafe { self.codec.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32)) };
+        if let Err(e) = result {
+            if !self.keyframe_failed {
+                self.keyframe_failed = true;
+                log!("encoder: couldn't ask for a keyframe: {e}");
             }
         }
     }
