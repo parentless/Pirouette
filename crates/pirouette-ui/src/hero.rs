@@ -1,8 +1,9 @@
 //! The big picture above the clips. It is decoded, composed and dissolved on a
 //! worker; the window only swaps finished textures.
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, sync_channel};
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{Context, RenderImage, Window};
@@ -20,11 +21,61 @@ use crate::theme::MAIN;
 pub const ART_H: f32 = 300.0;
 pub const HERO_H: f32 = 334.0;
 const SOURCE_W: u32 = 960;
+/// Finished dissolve frames the worker may be ahead of the screen. Each is a
+/// few megabytes, so it doesn't make them all at once.
+const AHEAD: usize = 2;
 
 /// One finished picture: the pixels (to dissolve from later) and the texture.
 pub struct HeroFrame {
     pub buf: Arc<Rgba>,
     pub img: Arc<RenderImage>,
+}
+
+/// The frames of a dissolve still to be shown, as the worker makes them.
+pub struct Feed<T> {
+    /// Kept from a dissolve that was cut short.
+    held: VecDeque<T>,
+    rx: Option<Receiver<T>>,
+}
+
+impl<T> Default for Feed<T> {
+    fn default() -> Self {
+        Self { held: VecDeque::new(), rx: None }
+    }
+}
+
+impl<T> Feed<T> {
+    fn new(rx: Receiver<T>) -> Self {
+        Self { held: VecDeque::new(), rx: Some(rx) }
+    }
+
+    /// The next frame, if it's ready.
+    fn next(&mut self) -> Option<T> {
+        if let Some(frame) = self.held.pop_front() {
+            return Some(frame);
+        }
+        match self.rx.as_ref()?.try_recv() {
+            Ok(frame) => Some(frame),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.rx = None;
+                None
+            }
+        }
+    }
+
+    /// Whether another frame may still come.
+    fn more(&self) -> bool {
+        !self.held.is_empty() || self.rx.is_some()
+    }
+
+    /// Keep the frames that are ready and hang up, which frees the worker for
+    /// the next request. These play on until its first frame arrives.
+    fn hang_up(&mut self) {
+        if let Some(rx) = self.rx.take() {
+            self.held.extend(rx.try_iter().take(AHEAD));
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -53,7 +104,7 @@ pub struct HeroState {
     pub shown: Option<HeroFrame>,
     /// The picture on screen is the "no picture" panel.
     pub missing: bool,
-    queue: std::collections::VecDeque<HeroFrame>,
+    feed: Feed<HeroFrame>,
     started: Instant,
     dur: Duration,
     steps: u32,
@@ -88,16 +139,25 @@ impl HeroState {
             let cell = dither::cell_px(r.scale);
             let from = r.from.filter(|f| f.width == r.w && f.height == r.h);
             let from = from.unwrap_or_else(|| Arc::new(dither::solid(r.w, r.h, MAIN)));
-            let bufs: Vec<Rgba> = if r.steps == 0 {
-                vec![new]
-            } else {
-                (1..=r.steps).map(|k| dither::hero_step(&from, &new, cell, k, r.steps)).collect()
-            };
-            let frames = bufs
-                .into_iter()
-                .filter_map(|b| Some(HeroFrame { img: jobs::to_image(b.clone())?, buf: Arc::new(b) }))
-                .collect();
-            let _ = tx.send(Msg::Hero { ver: r.ver, missing: source.is_none(), frames });
+            // Frames are made as the window takes them. The message announcing
+            // them follows the first, so the dissolve starts with it in hand.
+            let steps = r.steps.max(1);
+            let (frames, taken) = sync_channel(AHEAD);
+            let mut announce = Some(Msg::Hero { ver: r.ver, missing: source.is_none(), steps, frames: taken });
+            for k in 1..=steps {
+                let buf = if r.steps == 0 { new.clone() } else { dither::hero_step(&from, &new, cell, k, steps) };
+                let Some(img) = jobs::to_image(buf.clone()) else { continue };
+                // Fails when the window has moved on to a newer request.
+                if frames.send(HeroFrame { img, buf: Arc::new(buf) }).is_err() {
+                    break;
+                }
+                if let Some(msg) = announce.take() {
+                    let _ = tx.send(msg);
+                }
+            }
+            if let Some(msg) = announce.take() {
+                let _ = tx.send(msg);
+            }
         });
         Self {
             tx: worker,
@@ -105,7 +165,7 @@ impl HeroState {
             wanted: None,
             shown: None,
             missing: false,
-            queue: Default::default(),
+            feed: Feed::default(),
             started: Instant::now(),
             dur: Duration::ZERO,
             steps: 0,
@@ -120,6 +180,8 @@ impl PirouetteApp {
         let Some((src, w, h)) = self.hero.wanted.clone() else { return };
         self.hero.cache_ver += 1;
         let from = self.hero.shown.as_ref().map(|f| f.buf.clone());
+        // The worker may be waiting to hand over the old dissolve.
+        self.hero.feed.hang_up();
         let _ = self.hero.tx.send(HeroReq { ver: self.hero.cache_ver, src, w, h, scale, from, steps });
     }
 
@@ -161,13 +223,13 @@ impl PirouetteApp {
         self.advance_hero(window, cx);
     }
 
-    pub fn on_hero(&mut self, ver: u64, missing: bool, frames: Vec<HeroFrame>) -> bool {
+    pub fn on_hero(&mut self, ver: u64, missing: bool, steps: u32, frames: Receiver<HeroFrame>) -> bool {
         if ver != self.hero.cache_ver {
             return false;
         }
         self.hero.missing = missing;
-        self.hero.queue = frames.into();
-        self.hero.steps = self.hero.queue.len() as u32;
+        self.hero.feed = Feed::new(frames);
+        self.hero.steps = steps;
         self.hero.taken = 0;
         self.hero.started = Instant::now();
         true
@@ -175,21 +237,57 @@ impl PirouetteApp {
 
     /// Show the dissolve frame that is due, retiring the ones it replaces.
     fn advance_hero(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.hero.queue.is_empty() {
+        if !self.hero.feed.more() {
             return;
         }
         let h = &mut self.hero;
         let t = if h.dur.is_zero() { 1.0 } else { h.started.elapsed().as_secs_f32() / h.dur.as_secs_f32() };
         let due = ((t * h.steps as f32) as u32 + 1).min(h.steps);
         while h.taken < due {
-            let Some(next) = h.queue.pop_front() else { break };
+            let Some(next) = h.feed.next() else { break };
             h.taken += 1;
             if let Some(old) = h.shown.replace(next) {
                 gfx::retire(old.img, cx);
             }
         }
-        if !self.hero.queue.is_empty() {
+        if h.taken >= h.steps {
+            h.feed = Feed::default();
+        }
+        if h.feed.more() {
             window.request_animation_frame();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_reader_still_gets_every_frame() {
+        let (tx, rx) = sync_channel(AHEAD);
+        let worker = std::thread::spawn(move || (1..=12).try_for_each(|k| tx.send(k)));
+        let mut feed = Feed::new(rx);
+        let mut got = Vec::new();
+        while feed.more() {
+            got.extend(feed.next());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(got, (1..=12).collect::<Vec<_>>());
+        assert!(worker.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn hanging_up_frees_a_waiting_worker_and_keeps_what_was_ready() {
+        let (tx, rx) = sync_channel(AHEAD);
+        tx.send(1).unwrap();
+        tx.send(2).unwrap();
+        // Full, so the next send blocks until the window moves on.
+        let worker = std::thread::spawn(move || (3..=12).try_for_each(|k| tx.send(k)));
+        let mut feed = Feed::new(rx);
+        feed.hang_up();
+        assert!(worker.join().unwrap().is_err());
+        assert_eq!((feed.next(), feed.next(), feed.next()), (Some(1), Some(2), None));
+        assert!(!feed.more());
     }
 }

@@ -112,6 +112,8 @@ pub struct PirouetteApp {
     pub discord_ok: HashSet<PathBuf>,
     pub fresh: HashMap<PathBuf, Instant>,
     pub jobs: HashMap<PathBuf, JobUi>,
+    /// Editor saves still running.
+    saving: usize,
     pub menu: Option<Menu>,
     pub toast: Option<Toast>,
     pub editor: Option<Editor>,
@@ -206,6 +208,7 @@ impl PirouetteApp {
             discord_ok: HashSet::new(),
             fresh: HashMap::new(),
             jobs: HashMap::new(),
+            saving: 0,
             menu: None,
             toast: None,
             editor: None,
@@ -432,7 +435,7 @@ impl PirouetteApp {
                 }
             }
             Msg::CompressDone { key, result } => self.compress_done(key, result, cx),
-            Msg::Hero { ver, missing, frames } => return self.on_hero(ver, missing, frames),
+            Msg::Hero { ver, missing, steps, frames } => return self.on_hero(ver, missing, steps, frames),
             Msg::EditorProbe { ver, result } => {
                 if let Some(e) = self.editor.as_mut().filter(|e| e.ver == ver) {
                     match result {
@@ -808,6 +811,7 @@ impl PirouetteApp {
             Err(e) if e == "cancelled" => self.say("Compression cancelled", false, cx),
             Err(e) => self.say(e, true, cx),
         }
+        self.restart_to_update(cx);
         cx.notify();
     }
 
@@ -860,6 +864,7 @@ impl PirouetteApp {
             }
             _ => {
                 e.busy = Some(kind);
+                self.saving += 1;
                 let ver = e.ver;
                 jobs::save_trim(&self.tx, ver, kind, path, range);
                 cx.notify();
@@ -868,6 +873,8 @@ impl PirouetteApp {
     }
 
     fn saved(&mut self, ver: u64, kind: SaveKind, result: Result<PathBuf, String>, cx: &mut Context<Self>) {
+        self.saving = self.saving.saturating_sub(1);
+        self.restart_to_update(cx);
         if !self.editor.as_ref().is_some_and(|e| e.ver == ver) {
             // Editor was closed meanwhile; still tell the user and refresh.
             if let Ok(p) = &result {
@@ -956,9 +963,16 @@ impl PirouetteApp {
         cx.notify();
     }
 
-    /// Restarting would cut off a compression or a save, so those finish first.
+    /// A compression or a save is running. Saves are counted here because the
+    /// editor can be closed while one is still going.
+    pub fn working(&self) -> bool {
+        !self.jobs.is_empty() || self.saving > 0
+    }
+
+    /// Restart into an installed update. Restarting would cut off a compression
+    /// or a save, so this is called again when those finish.
     pub fn restart_to_update(&mut self, cx: &mut Context<Self>) {
-        if !self.jobs.is_empty() || self.editor.as_ref().is_some_and(|e| e.busy.is_some()) {
+        if !matches!(self.update, update::State::Ready) || self.working() {
             return;
         }
         let Some(exe) = self.update_exe.clone() else { return };

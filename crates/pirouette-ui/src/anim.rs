@@ -59,12 +59,12 @@ pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
     ((ay * s + by) * s + cy) * s
 }
 
-/// cubic-bezier(.23, 1, .32, 1): the strong ease-out used for every enter.
 pub fn smooth_step(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
+/// cubic-bezier(.23, 1, .32, 1): the strong ease-out used for every enter.
 pub fn ease_out(t: f32) -> f32 {
     cubic_bezier(0.23, 1.0, 0.32, 1.0, t)
 }

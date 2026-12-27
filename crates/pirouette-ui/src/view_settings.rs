@@ -153,7 +153,7 @@ impl PirouetteApp {
                 format!("Version {v} is out. Installing restarts Pirouette, so the replay buffer starts over.").into()
             }
             State::Installing(v) => format!("Downloading {v}…").into(),
-            State::Ready => "Installed. Restart once the current job is done.".into(),
+            State::Ready => "Installed. Restarts by itself once the current job is done.".into(),
             State::Restarting => "Restarting…".into(),
             State::Failed(why) => format!("Update failed: {why}").into(),
         };
@@ -170,6 +170,9 @@ impl PirouetteApp {
                 match this.update {
                     State::Idle | State::UpToDate | State::Failed(_) => this.check_for_updates(cx),
                     State::Available(_) => this.install_update(cx),
+                    State::Ready if this.working() => {
+                        this.say("Pirouette restarts by itself once the job is done", false, cx)
+                    }
                     State::Ready => this.restart_to_update(cx),
                     State::Checking | State::Installing(_) | State::Restarting => {}
                 }

@@ -1,6 +1,7 @@
 //! Messages that background threads send to the UI.
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
 
 use pirouette_core::clips::ClipInfo;
 use pirouette_core::mp4::Probe;
@@ -32,7 +33,8 @@ pub enum Msg {
     Toast { text: String, error: bool },
     Progress { key: PathBuf, p: f32, note: Option<String> },
     CompressDone { key: PathBuf, result: Result<Finished, String> },
-    Hero { ver: u64, missing: bool, frames: Vec<crate::hero::HeroFrame> },
+    /// A new hero picture; the `steps` frames of its dissolve follow one by one.
+    Hero { ver: u64, missing: bool, steps: u32, frames: Receiver<crate::hero::HeroFrame> },
     EditorProbe { ver: u64, result: Result<Probe, String> },
     EditorFrame { ver: u64, t: f64, img: Arc<RenderImage> },
     EditorEnded { ver: u64 },
