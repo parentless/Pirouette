@@ -108,8 +108,8 @@ impl PirouetteApp {
             )
             .child(
                 option(
-                    "Open this window on start",
-                    "Also opens this window every time Pirouette starts, instead of only the tray icon.",
+                    "Open this window at sign-in",
+                    "When Pirouette starts with Windows, open this window too instead of only the tray icon.",
                     narrow,
                 )
                 .child(

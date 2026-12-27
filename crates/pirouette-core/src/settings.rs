@@ -40,7 +40,7 @@ pub struct Config {
     pub low_impact: bool,
     /// Start the recorder (just the tray icon) when the user signs in.
     pub start_with_windows: bool,
-    /// Open this window whenever the recorder starts (default: no, it starts in the tray).
+    /// Open this window also when Windows starts the recorder (default: no, only the tray icon).
     pub open_window_on_start: bool,
 }
 

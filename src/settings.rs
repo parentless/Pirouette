@@ -351,7 +351,7 @@ impl Settings {
         y += row;
         checkbox(ID_AUTOSTART, "Start with Windows", x, y, col_w, cfg.start_with_windows);
         y += row;
-        checkbox(ID_OPEN_WINDOW, "Open the Pirouette window on start", x, y, col_w, cfg.open_window_on_start);
+        checkbox(ID_OPEN_WINDOW, "Open the window at sign-in too", x, y, col_w, cfg.open_window_on_start);
         y += row;
         let left_bottom = y;
 

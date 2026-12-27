@@ -55,6 +55,7 @@ pub(crate) fn has_inter() -> bool {
 /// so the switch also works while the recorder isn't running.
 pub fn run(set_autostart: fn(bool) -> bool) {
     if !platform::single_instance() {
+        platform::show_running_window();
         return;
     }
     update::clean_up();

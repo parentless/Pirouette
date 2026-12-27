@@ -25,7 +25,7 @@ Pirouette sits in the tray and keeps the last minute of your screen in memory, a
 
 1. Download **`Pirouette.exe`** from the [latest release](../../releases/latest). It's one file of about 11 MB, with no installer.
 2. Run it. Windows may say "Windows protected your PC", because the exe isn't code-signed. Click **More info**, then **Run anyway**.
-3. Look for the icon in the tray. Windows hides new ones behind the **^** arrow; drag it onto the taskbar to keep it in sight.
+3. The window opens. Close it whenever you like: Pirouette keeps running in the tray. Windows hides new tray icons behind the **^** arrow; drag it onto the taskbar to keep it in sight.
 
 You need Windows 10 or 11 and a graphics card with a hardware H.264 encoder (NVIDIA, AMD or Intel).
 
@@ -81,8 +81,8 @@ Nothing is re-encoded, so a trim is quick and looks exactly like the original. I
   <img src="docs/settings.webp" alt="Settings: GPU priority, low-impact mode, startup switches, replay length and updates" width="860">
 </p>
 
-- **The window is optional.** It's the same exe, started a second time as its own process. Close it and it's gone from memory, while the recorder carries on. It never opens by itself unless you turn on **Open this window on start**.
-- **Starts with your PC, if you like.** **Start with Windows** puts Pirouette in the tray when you sign in, without opening the window.
+- **The window is optional.** It's the same exe, started a second time as its own process. Close it and it's gone from memory, while the recorder carries on. Double-click the tray icon, or start Pirouette again, to get it back.
+- **Starts with your PC, if you like.** **Start with Windows** puts Pirouette in the tray when you sign in. The window stays closed, unless you turn on **Open this window at sign-in**.
 - **No hooks, no overlay.** The screen is captured with Windows Desktop Duplication and encoded on the graphics card. Nothing is injected into your game.
 - **You decide who goes first.** **GPU priority** and **Low-impact mode** set how much the recorder gives way to your game.
 - **Updates only when you ask.** **Check for updates** downloads the newest release, swaps the exe and restarts. Pirouette doesn't go online otherwise.

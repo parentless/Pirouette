@@ -6,6 +6,8 @@ pub fn single_instance() -> bool {
     true
 }
 
+pub fn show_running_window() {}
+
 pub fn reduced_motion() -> bool {
     false
 }

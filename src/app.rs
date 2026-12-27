@@ -197,7 +197,7 @@ pub fn run(first_run: bool) {
                 a.notify(
                     "Pirouette is running",
                     &format!(
-                        "Press {} to save the last {} seconds. Double-click the tray icon to open Pirouette.",
+                        "Press {} to save the last {} seconds. Close the window and Pirouette keeps running in the tray.",
                         hotkey_name(a.cfg.hotkey_modifiers, a.cfg.hotkey_key),
                         a.cfg.replay_seconds
                     ),
@@ -205,7 +205,10 @@ pub fn run(first_run: bool) {
             }
         });
         SetTimer(Some(hwnd), TIMER_STATUS, 2000, None);
-        if with_app(|a| a.cfg.open_window_on_start).unwrap_or(false) {
+        // Launched by hand, the window comes up; started by Windows, only the
+        // tray icon, unless the user wants the window then too.
+        let by_hand = crate::HAS_WINDOW && !util::launched_at_login();
+        if by_hand || with_app(|a| a.cfg.open_window_on_start).unwrap_or(false) {
             open_pirouette();
         }
 

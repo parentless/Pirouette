@@ -29,13 +29,12 @@ mod status;
 mod theme;
 mod util;
 
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::{ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
 use windows::core::w;
 
 use config::Config;
@@ -47,8 +46,31 @@ pub const VERSION: &str = match option_env!("PIROUETTE_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
+/// Whether this build has the window.
+pub const HAS_WINDOW: bool = cfg!(all(feature = "window", not(feature = "nostd")));
+
+/// Launched while the recorder is already running: bring up the window.
+#[cfg(all(feature = "window", not(feature = "nostd")))]
+fn launched_again() {
+    pirouette_ui::run(util::set_autostart);
+}
+
+/// Without a window, the running recorder shows its settings.
+#[cfg(not(all(feature = "window", not(feature = "nostd"))))]
+fn launched_again() {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(app::WINDOW_CLASS, None) {
+            // Pick up a config.toml that changed on disk, then show it.
+            let _ = PostMessageW(Some(hwnd), app::reload_config_message(), WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(hwnd), app::show_settings_message(), WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 fn main() {
-    // `pirouette.exe --ui` is the window (started from the tray). It is the same
+    // `pirouette.exe --ui` is the window (opened by the recorder). It is the same
     // exe, so there is a single download, but a separate process so the
     // recorder stays tiny while the window is closed.
     #[cfg(all(feature = "window", not(feature = "nostd")))]
@@ -60,13 +82,16 @@ fn main() {
         // The manifest already sets this; harmless if it fails.
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-        // Single instance: a second launch just opens the running one's settings window.
-        let _mutex = CreateMutexW(None, true, w!("Local\\Pirouette.SingleInstance"));
+        // Single instance. The handle stays open for as long as this runs.
+        let mutex = CreateMutexW(None, true, w!("Local\\Pirouette.SingleInstance"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(hwnd) = FindWindowW(app::WINDOW_CLASS, None) {
-                // Pick up a config.toml that changed on disk, then show it.
-                let _ = PostMessageW(Some(hwnd), app::reload_config_message(), WPARAM(0), LPARAM(0));
-                let _ = PostMessageW(Some(hwnd), app::show_settings_message(), WPARAM(0), LPARAM(0));
+            // Held on to, it would outlive the recorder and keep it from
+            // starting again while the window below is open.
+            if let Ok(m) = mutex {
+                let _ = CloseHandle(m);
+            }
+            if !util::launched_at_login() {
+                launched_again();
             }
             return;
         }

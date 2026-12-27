@@ -26,9 +26,9 @@ use windows::Win32::UI::Shell::{
     SHFILEOPSTRUCTW, SHFileOperationW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetWindowThreadProcessId, PostMessageW, RegisterWindowMessageW,
-    SPI_GETCLIENTAREAANIMATION, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SystemParametersInfoW, WM_CLOSE,
+    FindWindowW, GetWindowThreadProcessId, IsIconic, PostMessageW, RegisterWindowMessageW,
+    SPI_GETCLIENTAREAANIMATION, SW_RESTORE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SetForegroundWindow, ShowWindow, SystemParametersInfoW, WM_CLOSE,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -69,6 +69,18 @@ pub fn single_instance() -> bool {
         }
         let _ = INSTANCE_MUTEX.set(handle.0 as usize);
         true
+    }
+}
+
+/// Bring the window that's already open to the front.
+pub fn show_running_window() {
+    unsafe {
+        // GPUI's window class; the recorder has a hidden window by this name too.
+        let Ok(hwnd) = FindWindowW(w!("Zed::Window"), w!("Pirouette")) else { return };
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
     }
 }
 
@@ -230,15 +242,13 @@ fn close_recorder() -> Result<bool, String> {
 /// caller quits this window afterwards.
 pub fn restart(exe: &Path) -> Result<(), String> {
     let had_recorder = close_recorder()?;
-    let start = |args: &[&str]| Command::new(exe).args(args).spawn().map(|_| ()).map_err(|e| e.to_string());
-    if had_recorder {
-        start(&[])?;
-    }
     // Let go of the one-window mutex, or the new window would refuse to open.
     if let Some(&handle) = INSTANCE_MUTEX.get() {
         unsafe {
             let _ = CloseHandle(HANDLE(handle as *mut c_void));
         }
     }
-    start(&["--ui"])
+    // The recorder opens the window itself.
+    let args: &[&str] = if had_recorder { &[] } else { &["--ui"] };
+    Command::new(exe).args(args).spawn().map(|_| ()).map_err(|e| e.to_string())
 }

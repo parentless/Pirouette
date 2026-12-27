@@ -90,8 +90,8 @@ pub struct Config {
     pub notifications: bool,
     pub theme: Theme,
     pub start_with_windows: bool,
-    /// Open the Pirouette window whenever the recorder starts. Off by default:
-    /// the recorder normally starts silently in the tray.
+    /// Open the Pirouette window also when Windows starts the recorder. Off by
+    /// default: only the tray icon then. Launched by hand, it always opens.
     pub open_window_on_start: bool,
     /// GPU scheduling priority of the capture device.
     pub gpu_priority: GpuPriority,
@@ -517,7 +517,7 @@ fps = nope
     }
 
     #[test]
-    fn window_does_not_open_on_start_unless_asked() {
+    fn window_does_not_open_at_sign_in_unless_asked() {
         let mut cfg = Config::default();
         assert!(!cfg.open_window_on_start);
         cfg.parse("open_window_on_start = true\n");
