@@ -28,6 +28,9 @@ const HOLD_MISSES: u32 = HOLD_WINDOW / 20;
 const HOLD_WINDOW: u32 = 120;
 /// How long to keep trying to reattach to a screen before starting over.
 const REATTACH_LIMIT: i64 = 10 * SECOND;
+/// The same once the list of screens is out of date. Not at once: a game
+/// switching resolution can look like that too, and it sorts itself out.
+const OUTDATED_LIMIT: i64 = 2 * SECOND;
 
 /// What a tick should hand the encoder.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -185,14 +188,15 @@ pub struct Reattach {
 
 impl Reattach {
     /// An attempt failed. `outdated`: the list of screens has changed.
-    /// `access_denied`: the lock screen or a UAC prompt, which will pass.
+    /// `access_denied`: the lock screen, a UAC prompt or a game going
+    /// fullscreen, which will pass.
     pub fn failed(&mut self, now: i64, outdated: bool, access_denied: bool) -> bool {
-        if access_denied {
+        if access_denied && !outdated {
             self.failing_since = None;
-            return outdated;
+            return false;
         }
         let since = *self.failing_since.get_or_insert(now);
-        outdated || now - since >= REATTACH_LIMIT
+        now - since >= if outdated && !access_denied { OUTDATED_LIMIT } else { REATTACH_LIMIT }
     }
 }
 
@@ -407,9 +411,25 @@ mod tests {
         assert!(!r.failed(100 * SECOND, false, true));
         assert!(!r.failed(200 * SECOND, false, false));
         assert!(r.failed(211 * SECOND, false, false));
-        // The list of screens changed: no point waiting.
-        assert!(Reattach::default().failed(0, true, false));
-        assert!(Reattach::default().failed(0, true, true));
+        // The list of screens changed: don't wait as long.
+        let mut r = Reattach::default();
+        assert!(!r.failed(0, true, false));
+        assert!(r.failed(OUTDATED_LIMIT, true, false));
+    }
+
+    #[test]
+    fn a_game_switching_resolution_does_not_start_over() {
+        // A second of failures, whatever Windows says about them meanwhile.
+        for access_denied in [false, true] {
+            let mut r = Reattach::default();
+            for attempt in 0..5 {
+                assert!(!r.failed(attempt * SECOND / 4, true, access_denied));
+            }
+        }
+        // Denied for good on a dead screen: still gets out in the end.
+        let mut r = Reattach::default();
+        assert!(!r.failed(0, true, true));
+        assert!(r.failed(REATTACH_LIMIT, true, true));
     }
 
     #[test]

@@ -153,7 +153,8 @@ impl PirouetteApp {
                 format!("Version {v} is out. Installing restarts Pirouette, so the replay buffer starts over.").into()
             }
             State::Installing(v) => format!("Downloading {v}…").into(),
-            State::Ready => "Installed. Restarts by itself once the current job is done.".into(),
+            State::Ready if self.working() => "Installed. Restarts by itself once the current job is done.".into(),
+            State::Ready => "Installed. Restart Pirouette to use it.".into(),
             State::Restarting => "Restarting…".into(),
             State::Failed(why) => format!("Update failed: {why}").into(),
         };

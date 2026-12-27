@@ -796,6 +796,8 @@ impl PirouetteApp {
 
     fn compress_done(&mut self, key: PathBuf, result: Result<Finished, String>, cx: &mut Context<Self>) {
         self.jobs.remove(&key);
+        // After a failure, leave the message up; Settings still has the button.
+        let restart = result.as_ref().err().is_none_or(|e| e == "cancelled");
         match result {
             Ok(f) => {
                 self.discord_ok.insert(f.path.clone());
@@ -811,7 +813,9 @@ impl PirouetteApp {
             Err(e) if e == "cancelled" => self.say("Compression cancelled", false, cx),
             Err(e) => self.say(e, true, cx),
         }
-        self.restart_to_update(cx);
+        if restart {
+            self.restart_to_update(cx);
+        }
         cx.notify();
     }
 
@@ -874,7 +878,10 @@ impl PirouetteApp {
 
     fn saved(&mut self, ver: u64, kind: SaveKind, result: Result<PathBuf, String>, cx: &mut Context<Self>) {
         self.saving = self.saving.saturating_sub(1);
-        self.restart_to_update(cx);
+        // A failed save keeps its message and the trim in the editor.
+        if result.is_ok() {
+            self.restart_to_update(cx);
+        }
         if !self.editor.as_ref().is_some_and(|e| e.ver == ver) {
             // Editor was closed meanwhile; still tell the user and refresh.
             if let Ok(p) = &result {

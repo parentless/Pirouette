@@ -323,10 +323,9 @@ impl App {
             nid.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
             nid.hIcon = self.current_icon();
             copy_wide(&mut nid.szTip, &self.tooltip());
-            unsafe {
-                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
-            }
-            self.tray_shown = Some(state);
+            // If Explorer was too busy to take it, the timer tries again.
+            let shown = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool();
+            self.tray_shown = shown.then_some(state);
         }
         self.write_status();
     }

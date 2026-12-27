@@ -27,7 +27,7 @@ use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentProcess, GetProcessTimes, INFINITE,
     SetWaitableTimer, TIMER_ALL_ACCESS, WaitForSingleObject,
 };
-use windows::core::{Interface, PCWSTR, Result};
+use windows::core::{Interface, Owned, PCWSTR, Result};
 
 use crate::clock::{self, SECOND};
 use crate::cursor::CursorOverlay;
@@ -395,14 +395,24 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, stop: Arc<AtomicBool>, stat
             },
         );
     }
+    let mut last_error = None;
     while !stop.load(Ordering::Relaxed) {
+        let began = clock::now();
         match session(&cfg, &ring, &stop, &status) {
             Ok(Session::Stopped) => break,
             // A game switched resolution: start over right away, so the
             // buffer barely misses a beat.
-            Ok(Session::ModeChanged) => log!("video: display mode changed, restarting"),
+            Ok(Session::ModeChanged) => {
+                log!("video: display mode changed, restarting");
+                last_error = None;
+            }
             Err(e) => {
-                log!("video: session ended: {e}");
+                // Retries that fail the same way right away are only logged
+                // once, not every 2 s all night on a locked PC.
+                if last_error != Some(e.code()) || clock::now() - began > 10 * SECOND {
+                    log!("video: session ended: {e}");
+                    last_error = Some(e.code());
+                }
                 *status.lock() = format!("Video error: {}", e.message());
                 // Back off a bit so a persistent failure doesn't spin.
                 for _ in 0..20 {
@@ -506,8 +516,10 @@ fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mu
     log!("video: capturing {src_w}x{src_h} -> {out_w}x{out_h} @ {} fps, {} kbps", cfg.fps, cfg.bitrate / 1000);
     *status.lock() = format!("Recording {out_h}p{} with {}", cfg.fps, encoder.name);
 
-    let timer =
-        unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)? };
+    // Closed on every way out, so mode switches don't leak one each.
+    let timer = unsafe {
+        Owned::new(CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)?)
+    };
     let interval = SECOND as f64 / cfg.fps as f64;
     // How often to look again while a frame waits for the encoder.
     let busy_poll = ((interval / 16.0) as i64).clamp(SECOND / 2000, SECOND / 1000);
@@ -726,8 +738,8 @@ fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mu
             }
             unsafe {
                 // Negative = relative time in 100ns units.
-                SetWaitableTimer(timer, &-step, 0, None, None, false)?;
-                WaitForSingleObject(timer, INFINITE);
+                SetWaitableTimer(*timer, &-step, 0, None, None, false)?;
+                WaitForSingleObject(*timer, INFINITE);
             }
         };
         if let Some(s) = stats.as_mut() {
@@ -739,9 +751,6 @@ fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mu
                 (stats_at, stats_cpu) = (woke, cpu);
             }
         }
-    }
-    unsafe {
-        let _ = windows::Win32::Foundation::CloseHandle(timer);
     }
     log!("video: loop exited, releasing encoder");
     drop(encoder);
