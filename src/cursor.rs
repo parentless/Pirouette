@@ -5,6 +5,8 @@
 
 use crate::prelude::*;
 
+use crate::pacing::cursor_changed;
+
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
@@ -91,13 +93,16 @@ impl CursorOverlay {
     }
 
     /// Apply the pointer updates that came with a frame. Must be called
-    /// between AcquireNextFrame and ReleaseFrame.
+    /// between AcquireNextFrame and ReleaseFrame. Returns whether the picture
+    /// changed because of them.
     pub fn update(
         &mut self,
         device: &ID3D11Device,
         duplication: &IDXGIOutputDuplication,
         info: &DXGI_OUTDUPL_FRAME_INFO,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let before = self.drawn_at();
+        let mut new_shape = false;
         if info.LastMouseUpdateTime != 0 {
             self.visible = info.PointerPosition.Visible.as_bool();
             // Already the top-left of the cursor image, hotspot included.
@@ -118,14 +123,22 @@ impl CursorOverlay {
             }
             if let Some((pixels, width, height)) = to_bgra(&shape, &self.buffer) {
                 self.shape = Some(upload(device, &pixels, width, height)?);
+                new_shape = true;
             }
         }
-        Ok(())
+        Ok(cursor_changed(before, self.drawn_at(), new_shape))
     }
 
     /// Forget the cursor's state, e.g. after the duplication was recreated.
-    pub fn reset(&mut self) {
+    /// Returns whether that took it off the picture.
+    pub fn reset(&mut self) -> bool {
+        let was = self.visible();
         self.visible = false;
+        was
+    }
+
+    fn drawn_at(&self) -> Option<(i32, i32)> {
+        self.visible().then_some((self.x, self.y))
     }
 
     pub fn visible(&self) -> bool {

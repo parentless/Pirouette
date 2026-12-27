@@ -41,7 +41,7 @@ The window never opens by itself: Pirouette starts silently in the tray, also wh
 **Window**
 - Clip library with thumbnails and length badges, a sidebar that filters by game, and search (Ctrl+F). Your latest clip sits large at the top.
 - Right-click a clip: Play, Edit, Show in folder, **Compress for Discord**, Copy file, Delete (to the Recycle Bin).
-- Trim editor: preview, timeline with draggable start/end handles, live size estimate. Save over the original or **Save as copy**. The start snaps back to the previous whole-second keyframe, which is what makes trimming lossless and instant.
+- Trim editor: preview, timeline with draggable start/end handles, live size estimate. Save over the original or **Save as copy**. The start snaps back to the previous keyframe (one a second in a moving picture), which is what makes trimming lossless and instant.
 - **Compress for Discord (50 MB):** copies the file as-is if it already fits; otherwise re-encodes at the best quality that fits and verifies the size. Shrinking a video to a size budget is not lossless, and the app says so.
 - Performance settings, and a button to open the full native settings (hotkeys, audio routing, folders).
 - **Updates:** Settings → Check for updates. It downloads the newest release, swaps the exe and restarts. It only looks when you press the button.

@@ -18,6 +18,7 @@ mod encoder;
 mod icon;
 mod logging;
 mod mux;
+mod pacing;
 mod pipeline;
 mod prelude;
 mod record;
