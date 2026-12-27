@@ -218,8 +218,15 @@ impl Render for PirouetteApp {
         div()
             .id("root")
             .key_context("Pirouette")
-            .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
+            // Clicking anywhere that doesn't take the keyboard itself brings
+            // it back here. Not with `track_focus`: that claims the click, and
+            // Windows then won't move the window by its title bar.
+            .on_any_mouse_down(cx.listener(|this, _, window, _| {
+                if !window.default_prevented() {
+                    window.focus(&this.focus);
+                }
+            }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.on_move(ev, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| this.on_up(cx)))
             .relative()
@@ -230,6 +237,8 @@ impl Render for PirouetteApp {
             .text_size(px(13.))
             .line_height(px(18.))
             .when(crate::has_inter(), |d| d.font_family("Inter"))
+            // Holds the keyboard focus; its keys bubble up to `on_key`.
+            .child(div().absolute().size_0().track_focus(&self.focus))
             .child(self.render_sidebar(window, cx))
             .child(main)
             .children(self.render_menu(window, cx))
@@ -577,5 +586,56 @@ mod tests {
         assert_eq!(step_menu(Some(4), -1, not_compress), Some(2));
         assert_eq!(step_menu(Some(5), 1, not_compress), Some(0));
         assert_eq!(menu_height(), 5.0 * 32.0 + 45.0 + 11.0 + 10.0);
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use gpui::{MouseDownEvent, TestAppContext};
+
+    /// On Windows a click on the title bar only moves the window if nothing in
+    /// it claims the click ("prevents default"), which GPUI does for whatever
+    /// takes the keyboard focus.
+    #[gpui::test]
+    fn the_title_bar_leaves_clicks_to_windows(cx: &mut TestAppContext) {
+        crate::backend::use_demo();
+        let (_, cx) = cx.add_window_view(|window, cx| PirouetteApp::new(window, cx));
+        cx.run_until_parked();
+        let width = cx.update(|window, _| f32::from(window.viewport_size().width));
+        for (what, x) in [("brand", 60.0), ("strip", SIDE_W + 150.0), ("near the buttons", width - 150.0)] {
+            let down = MouseDownEvent {
+                button: MouseButton::Left,
+                position: point(px(x), px(12.)),
+                click_count: 1,
+                ..Default::default()
+            };
+            cx.simulate_event(down);
+            let claimed = cx.update(|window, _| window.default_prevented());
+            assert!(!claimed, "{what} claimed the click");
+        }
+    }
+
+    #[gpui::test]
+    fn clicks_and_keys_move_the_keyboard_between_window_and_search(cx: &mut TestAppContext) {
+        crate::backend::use_demo();
+        let (app, cx) = cx.add_window_view(|window, cx| PirouetteApp::new(window, cx));
+        cx.run_until_parked();
+        let focus = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                let app = app.read(cx);
+                (app.focus.is_focused(window), app.search.read(cx).focus.is_focused(window))
+            })
+        };
+        assert_eq!(focus(cx), (true, false));
+        // The window's own keys work.
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" });
+        assert_eq!(focus(cx), (false, true));
+        // A click on the title bar gives the keyboard back.
+        cx.simulate_click(point(px(60.), px(12.)), Default::default());
+        assert_eq!(focus(cx), (true, false));
+        // A click into the search box takes it, and keeps it.
+        cx.simulate_click(point(px(90.), px(TOP_H + 16.)), Default::default());
+        assert_eq!(focus(cx), (false, true));
     }
 }

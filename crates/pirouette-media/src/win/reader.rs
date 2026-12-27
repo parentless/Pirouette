@@ -1,5 +1,7 @@
 //! Thumbnails and the editor preview: an IMFSourceReader that decodes the
-//! first video stream to RGB32 and a CPU box-filter downscale to RGBA.
+//! first video stream, and a CPU box-filter downscale to RGBA for the frames
+//! that are shown. The decoder's own NV12 is used as it is: having the reader
+//! turn every full-size frame into RGB can take longer than playing it.
 
 use std::path::Path;
 
@@ -9,7 +11,7 @@ use windows::core::{GUID, Interface};
 
 use super::{MfGuard, ctx, ensure_com, unpack, wide};
 use crate::Rgba;
-use crate::pure::{self, HNS_PER_SEC};
+use crate::pure::{self, HNS_PER_SEC, Nv12Layout, Yuv};
 
 pub const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 pub const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
@@ -109,8 +111,86 @@ impl Drop for Unlock1D<'_> {
     }
 }
 
-/// Convert a decoded RGB32 sample to (scaled) straight RGBA.
-fn sample_to_rgba(sample: &IMFSample, info: &VideoInfo, max_width: u32) -> Result<Rgba, String> {
+/// What a decoded frame looks like in memory.
+#[derive(Clone, Copy, Debug)]
+enum Pixels {
+    /// `width` x `height`: the visible part, without the decoder's padding.
+    Nv12 { width: u32, height: u32, yuv: Yuv },
+    Rgb32,
+}
+
+impl Pixels {
+    fn from_type(t: &IMFMediaType, info: &VideoInfo) -> Self {
+        if unsafe { t.GetGUID(&MF_MT_SUBTYPE) }.ok() != Some(MFVideoFormat_NV12) {
+            return Self::Rgb32;
+        }
+        // H.264 works in blocks of 16, so 1080p decodes to 1088 rows. The
+        // aperture says how much of that is picture.
+        let mut area = [0u8; size_of::<MFVideoArea>()];
+        let (mut width, mut height) = (info.width, info.height);
+        if unsafe { t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None) }.is_ok() {
+            // Offsets (always 0 here in practice), then the size as two i32.
+            let at = |i: usize| i32::from_le_bytes([area[i], area[i + 1], area[i + 2], area[i + 3]]);
+            let (w, h) = (at(8), at(12));
+            if w > 0 && h > 0 && w as u32 <= width && h as u32 <= height {
+                (width, height) = (w as u32, h as u32);
+            }
+        }
+        let value = |key| unsafe { t.GetUINT32(key) }.unwrap_or(0) as i32;
+        let bt601 = match value(&MF_MT_YUV_MATRIX) {
+            v if v == MFVideoTransferMatrix_BT601.0 => true,
+            v if v == MFVideoTransferMatrix_BT709.0 => false,
+            // Not said: the usual convention.
+            _ => height <= 576,
+        };
+        let full_range = value(&MF_MT_VIDEO_NOMINAL_RANGE) == MFNominalRange_0_255.0;
+        Self::Nv12 { width, height, yuv: Yuv { bt601, full_range } }
+    }
+}
+
+/// Convert a decoded sample to (scaled) straight RGBA.
+fn sample_to_rgba(sample: &IMFSample, info: &VideoInfo, pixels: Pixels, max_width: u32) -> Result<Rgba, String> {
+    match pixels {
+        Pixels::Nv12 { width, height, yuv } => nv12_sample_to_rgba(sample, info, (width, height), yuv, max_width),
+        Pixels::Rgb32 => rgb32_sample_to_rgba(sample, info, max_width),
+    }
+}
+
+fn nv12_sample_to_rgba(
+    sample: &IMFSample,
+    info: &VideoInfo,
+    (w, h): (u32, u32),
+    yuv: Yuv,
+    max_width: u32,
+) -> Result<Rgba, String> {
+    let (dw, dh) = pure::target_size(w, h, max_width);
+    unsafe {
+        let buffer = sample.ConvertToContiguousBuffer().map_err(ctx("IMFSample::ConvertToContiguousBuffer"))?;
+        let mut p: *mut u8 = std::ptr::null_mut();
+        let mut len = 0u32;
+        // Plain Lock gives the documented layout: chroma right after the
+        // luma's full (padded) height, whatever kind of buffer it is.
+        buffer.Lock(&mut p, None, Some(&mut len)).map_err(ctx("IMFMediaBuffer::Lock"))?;
+        let _unlock = Unlock1D(&buffer);
+        if p.is_null() {
+            return Err("IMFMediaBuffer::Lock returned a null pointer".into());
+        }
+        // The buffer itself is the best witness for its row length; the type
+        // may describe the decoder's own layout instead.
+        let (rows, len) = (info.height as usize, len as usize);
+        let pitch = if len * 2 % (rows * 3) == 0 && len * 2 / (rows * 3) >= info.width as usize {
+            len * 2 / (rows * 3)
+        } else {
+            info.stride.filter(|s| *s > 0).map_or(info.width as usize, |s| s as usize)
+        };
+        let layout = Nv12Layout { pitch, rows };
+        let src = std::slice::from_raw_parts(p, len);
+        let pixels = pure::nv12_to_rgba_scaled(src, layout, (w, h), (dw, dh), yuv)?;
+        Ok(Rgba { width: dw, height: dh, pixels })
+    }
+}
+
+fn rgb32_sample_to_rgba(sample: &IMFSample, info: &VideoInfo, max_width: u32) -> Result<Rgba, String> {
     let (w, h) = (info.width, info.height);
     let (dw, dh) = pure::target_size(w, h, max_width);
     unsafe {
@@ -144,11 +224,12 @@ fn sample_to_rgba(sample: &IMFSample, info: &VideoInfo, max_width: u32) -> Resul
     }
 }
 
-/// An open video stream (RGB32) with seek and sequential reads.
+/// An open video stream with seek and sequential reads.
 pub struct VideoReader {
     // Drop order matters: the reader must go before MF shuts down.
     reader: IMFSourceReader,
     info: VideoInfo,
+    pixels: Pixels,
     max_width: u32,
     duration: i64,
     _mf: MfGuard,
@@ -168,10 +249,12 @@ impl VideoReader {
                 .SetStreamSelection(VIDEO, true)
                 .map_err(|e| super::hr(&format!("select the video stream (is there one in {}?)", path.display()), e))?;
         }
-        let t = request_video_type(&reader, &MFVideoFormat_RGB32)?;
+        let t = request_video_type(&reader, &MFVideoFormat_NV12)
+            .or_else(|_| request_video_type(&reader, &MFVideoFormat_RGB32))?;
         let info = VideoInfo::from_type(&t)?;
+        let pixels = Pixels::from_type(&t, &info);
         let duration = duration_hns(&reader);
-        Ok(Self { reader, info, max_width, duration, _mf: mf })
+        Ok(Self { reader, info, pixels, max_width, duration, _mf: mf })
     }
 
     pub fn duration_secs(&self) -> f64 {
@@ -194,6 +277,7 @@ impl VideoReader {
             if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
                 let t = unsafe { self.reader.GetCurrentMediaType(VIDEO) }.map_err(ctx("GetCurrentMediaType after type change"))?;
                 self.info = VideoInfo::from_type(&t)?;
+                self.pixels = Pixels::from_type(&t, &self.info);
             }
             if let Some(s) = sample {
                 let t = unsafe { s.GetSampleTime() }.unwrap_or(ts);
@@ -204,6 +288,10 @@ impl VideoReader {
                 return Ok(None);
             }
         }
+    }
+
+    fn convert(&self, sample: &IMFSample) -> Result<Rgba, String> {
+        sample_to_rgba(sample, &self.info, self.pixels, self.max_width)
     }
 
     /// The frame on screen at `secs`.
@@ -220,32 +308,33 @@ impl VideoReader {
                 None => break,
                 Some((t, d, s)) => {
                     if t + d > target {
-                        return sample_to_rgba(&s, &self.info, self.max_width);
+                        return self.convert(&s);
                     }
                     last = Some(s);
                 }
             }
         }
         match last {
-            Some(s) => sample_to_rgba(&s, &self.info, self.max_width),
+            Some(s) => self.convert(&s),
             None => Err(format!("no video frame at {secs:.3}s")),
         }
     }
 
-    /// The next frame and its time in seconds, or None at the end.
-    pub fn next_frame(&mut self) -> Result<Option<(f64, Rgba)>, String> {
+    /// The next frame's time in seconds, and its picture if `want` says so
+    /// for that time. None at the end.
+    pub fn next_frame(&mut self, want: impl FnOnce(f64) -> bool) -> Result<Option<(f64, Option<Rgba>)>, String> {
         ensure_com();
-        match self.read()? {
-            None => Ok(None),
-            Some((t, _, s)) => Ok(Some((pure::hns_to_secs(t), sample_to_rgba(&s, &self.info, self.max_width)?))),
-        }
+        let Some((t, _, s)) = self.read()? else { return Ok(None) };
+        let t = pure::hns_to_secs(t);
+        let picture = if want(t) { Some(self.convert(&s)?) } else { None };
+        Ok(Some((t, picture)))
     }
 
     /// First frame delivered after seeking near `secs` (no pre-roll skipping).
     fn first_frame_near(&mut self, secs: f64) -> Result<Rgba, String> {
         seek(&self.reader, pure::secs_to_hns(secs))?;
         match self.read()? {
-            Some((_, _, s)) => sample_to_rgba(&s, &self.info, self.max_width),
+            Some((_, _, s)) => self.convert(&s),
             None => Err("no video frame after seeking".into()),
         }
     }

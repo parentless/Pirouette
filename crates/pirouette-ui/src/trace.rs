@@ -17,6 +17,8 @@ pub static SENT: AtomicU64 = AtomicU64::new(0);
 pub static HANDLED: AtomicU64 = AtomicU64::new(0);
 /// Slowest decode+convert of a frame since the last log line, ms.
 pub static MAX_DECODE_MS: AtomicU64 = AtomicU64::new(0);
+/// Times playback slowed down because decoding couldn't keep up.
+pub static SLIPS: AtomicU64 = AtomicU64::new(0);
 
 pub fn now_ms() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
@@ -59,11 +61,12 @@ pub fn watchdog(stop: std::sync::Arc<AtomicBool>) {
             if last_line.elapsed() >= Duration::from_secs(1) {
                 last_line = Instant::now();
                 log(&format!(
-                    "playing: sent {} handled {} in-flight {} slowest decode {} ms",
+                    "playing: sent {} handled {} in-flight {} slowest decode {} ms, waited for the decoder {} times",
                     SENT.load(Relaxed),
                     HANDLED.load(Relaxed),
                     IN_FLIGHT.load(Relaxed),
-                    MAX_DECODE_MS.swap(0, Relaxed)
+                    MAX_DECODE_MS.swap(0, Relaxed),
+                    SLIPS.swap(0, Relaxed)
                 ));
             }
         }

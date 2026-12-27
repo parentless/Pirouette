@@ -25,6 +25,12 @@ pub fn init() {
     }
 }
 
+/// For tests: never touch the real settings or clips.
+#[cfg(test)]
+pub fn use_demo() {
+    let _ = DEMO.set(true);
+}
+
 pub fn is_demo() -> bool {
     *DEMO.get().unwrap_or(&false)
 }
@@ -156,16 +162,16 @@ impl PreviewHandle {
         }
     }
 
-    pub fn next_frame(&mut self) -> Result<Option<(f64, Rgba)>, String> {
+    pub fn next_frame(&mut self, want: impl FnOnce(f64) -> bool) -> Result<Option<(f64, Option<Rgba>)>, String> {
         match self {
-            Self::Real(p) => p.next_frame(),
+            Self::Real(p) => p.next_frame(want),
             Self::Demo { duration, next, w } => {
                 if *next >= *duration {
                     return Ok(None);
                 }
                 let t = *next;
                 *next += 1.0 / 30.0;
-                Ok(Some((t, demo::frame(t, *duration, *w))))
+                Ok(Some((t, want(t).then(|| demo::frame(t, *duration, *w)))))
             }
         }
     }

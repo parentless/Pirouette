@@ -27,3 +27,7 @@ features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[dev-dependencies]
+# Tests click the real window without a screen.
+gpui = { version = "0.2", default-features = false, features = ["font-kit", "test-support"] }

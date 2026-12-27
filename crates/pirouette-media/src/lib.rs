@@ -66,12 +66,16 @@ impl Preview {
             Err("Windows only".into())
         }
     }
-    /// The next frame and its time, or None at the end.
-    pub fn next_frame(&mut self) -> Result<Option<(f64, Rgba)>> {
+    /// The next frame's time, and its picture if `want` says so for that
+    /// time (making one costs more than decoding on). None at the end.
+    pub fn next_frame(&mut self, want: impl FnOnce(f64) -> bool) -> Result<Option<(f64, Option<Rgba>)>> {
         #[cfg(windows)]
-        return self.inner.next_frame();
+        return self.inner.next_frame(want);
         #[cfg(not(windows))]
-        Err("Windows only".into())
+        {
+            let _ = want;
+            Err("Windows only".into())
+        }
     }
 }
 

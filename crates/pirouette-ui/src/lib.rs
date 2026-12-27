@@ -15,6 +15,7 @@ mod jobs;
 mod library;
 mod msg;
 mod platform;
+mod playclock;
 mod search;
 mod squeeze;
 mod theme;

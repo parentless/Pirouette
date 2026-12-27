@@ -178,9 +178,167 @@ pub fn bgra_to_rgba_scaled(src: &[u8], stride: i32, sw: u32, sh: u32, dw: u32, d
     Ok(out)
 }
 
+/// How a video's YUV maps to RGB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Yuv {
+    /// BT.601 (old, small videos) instead of BT.709.
+    pub bt601: bool,
+    /// 0..=255 instead of 16..=235.
+    pub full_range: bool,
+}
+
+/// Where the pixels of an NV12 frame sit in its buffer.
+#[derive(Clone, Copy, Debug)]
+pub struct Nv12Layout {
+    /// Bytes per row, both planes.
+    pub pitch: usize,
+    /// Rows of luma before the chroma plane starts. Often a little more than
+    /// the picture's height (1088 for 1080p).
+    pub rows: usize,
+}
+
+/// Convert NV12 to opaque RGBA while box-filter downscaling to `dw` x `dh`.
+pub fn nv12_to_rgba_scaled(
+    src: &[u8],
+    layout: Nv12Layout,
+    (sw, sh): (u32, u32),
+    (dw, dh): (u32, u32),
+    yuv: Yuv,
+) -> Result<Vec<u8>, String> {
+    let Nv12Layout { pitch, rows } = layout;
+    if dw == 0 || dh == 0 || dw > sw || dh > sh || rows < sh as usize {
+        return Err(format!("bad frame geometry {sw}x{sh} ({rows} rows) -> {dw}x{dh}"));
+    }
+    let (sw, sh) = (sw as usize, sh as usize);
+    // A chroma row holds a pair for every two pixels, so an odd width rounds up.
+    let row_bytes = sw.next_multiple_of(2);
+    if pitch < row_bytes {
+        return Err(format!("stride {pitch} smaller than a row ({row_bytes} bytes)"));
+    }
+    let need = pitch * (rows + sh.div_ceil(2) - 1) + row_bytes;
+    if src.len() < need {
+        return Err(format!("frame buffer too small: {} < {need} bytes", src.len()));
+    }
+    let (r_v, g_u, g_v, b_u) =
+        if yuv.bt601 { (1.402, 0.344_136, 0.714_136, 1.772) } else { (1.5748, 0.187_324, 0.468_124, 1.8556) };
+    let (black, y_gain, c_gain) =
+        if yuv.full_range { (0.0, 1.0, 1.0) } else { (16.0, 255.0 / 219.0, 255.0 / 224.0) };
+
+    let span = |i: u32, from: usize, to: u32| -> (usize, usize) {
+        let a = (i as u64 * from as u64 / to as u64) as usize;
+        let b = ((i as u64 + 1) * from as u64 / to as u64) as usize;
+        (a, b.max(a + 1))
+    };
+    let xs: Vec<(usize, usize)> = (0..dw).map(|x| span(x, sw, dw)).collect();
+    let mut acc = vec![[0u32; 3]; dw as usize];
+    let mut out = vec![0u8; dw as usize * dh as usize * 4];
+    for (dy, line) in out.chunks_exact_mut(dw as usize * 4).enumerate() {
+        let (y0, y1) = span(dy as u32, sh, dh);
+        acc.fill([0; 3]);
+        for y in y0..y1 {
+            let s = &src[y * pitch..][..sw];
+            for (a, &(x0, x1)) in acc.iter_mut().zip(&xs) {
+                a[0] += s[x0..x1].iter().map(|&v| v as u32).sum::<u32>();
+            }
+        }
+        let (c0, c1) = (y0 / 2, (y1 - 1) / 2 + 1);
+        for y in c0..c1 {
+            let s = &src[(rows + y) * pitch..][..row_bytes];
+            for (a, &(x0, x1)) in acc.iter_mut().zip(&xs) {
+                for uv in s[x0 / 2 * 2..((x1 - 1) / 2 + 1) * 2].chunks_exact(2) {
+                    a[1] += uv[0] as u32;
+                    a[2] += uv[1] as u32;
+                }
+            }
+        }
+        for ((px, a), &(x0, x1)) in line.chunks_exact_mut(4).zip(&acc).zip(&xs) {
+            let n = ((y1 - y0) * (x1 - x0)) as f32;
+            let cn = ((c1 - c0) * ((x1 - 1) / 2 + 1 - x0 / 2)) as f32;
+            let y = (a[0] as f32 / n - black) * y_gain;
+            let u = (a[1] as f32 / cn - 128.0) * c_gain;
+            let v = (a[2] as f32 / cn - 128.0) * c_gain;
+            // `as u8` clamps to 0..=255.
+            px[0] = (y + r_v * v + 0.5) as u8;
+            px[1] = (y - g_u * u - g_v * v + 0.5) as u8;
+            px[2] = (y + b_u * u + 0.5) as u8;
+            px[3] = 255;
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const HD: Yuv = Yuv { bt601: false, full_range: false };
+
+    /// A flat NV12 picture with junk in the padding.
+    fn flat(w: usize, h: usize, layout: Nv12Layout, [y, u, v]: [u8; 3]) -> Vec<u8> {
+        let mut buf = vec![0xAB; layout.pitch * (layout.rows + h.div_ceil(2))];
+        for r in 0..h {
+            buf[r * layout.pitch..][..w].fill(y);
+        }
+        for r in 0..h.div_ceil(2) {
+            for uv in buf[(layout.rows + r) * layout.pitch..][..w.next_multiple_of(2)].chunks_exact_mut(2) {
+                uv.copy_from_slice(&[u, v]);
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn nv12_colours_are_right_with_padding_and_any_scale() {
+        // Reference values for the primaries in 8-bit limited-range BT.709.
+        let colours = [
+            ([16, 128, 128], [0, 0, 0]),
+            ([235, 128, 128], [255, 255, 255]),
+            ([63, 102, 240], [255, 0, 0]),
+            ([173, 42, 26], [0, 255, 0]),
+            ([32, 240, 118], [0, 0, 255]),
+        ];
+        let layout = Nv12Layout { pitch: 80, rows: 48 };
+        for (yuv, rgb) in colours {
+            for (w, h) in [(64u32, 36u32), (63, 35)] {
+                let buf = flat(w as usize, h as usize, layout, yuv);
+                for dst in [(w, h), (32, 18), (17, 9), (1, 1)] {
+                    let out = nv12_to_rgba_scaled(&buf, layout, (w, h), dst, HD).unwrap();
+                    assert_eq!(out.len(), (dst.0 * dst.1 * 4) as usize);
+                    for px in out.chunks_exact(4) {
+                        assert_eq!(px[3], 255);
+                        for (got, want) in px.iter().zip(rgb) {
+                            assert!(got.abs_diff(want) <= 2, "{yuv:?} at {dst:?}: {px:?}, not {rgb:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nv12_keeps_the_picture_the_right_way_round() {
+        // Left half black, right half white; then the same top to bottom.
+        let layout = Nv12Layout { pitch: 8, rows: 8 };
+        let mut buf = flat(8, 8, layout, [16, 128, 128]);
+        (0..8).for_each(|r| buf[r * 8 + 4..r * 8 + 8].fill(235));
+        let out = nv12_to_rgba_scaled(&buf, layout, (8, 8), (2, 1), HD).unwrap();
+        assert_eq!((out[0], out[4]), (0, 255));
+        let mut buf = flat(8, 8, layout, [16, 128, 128]);
+        buf[32..64].fill(235);
+        let out = nv12_to_rgba_scaled(&buf, layout, (8, 8), (1, 2), HD).unwrap();
+        assert_eq!((out[0], out[4]), (0, 255));
+    }
+
+    #[test]
+    fn nv12_rejects_short_buffers_and_bad_geometry() {
+        let ok = Nv12Layout { pitch: 8, rows: 8 };
+        assert!(nv12_to_rgba_scaled(&[0; 96], ok, (8, 8), (4, 4), HD).is_ok());
+        assert!(nv12_to_rgba_scaled(&[0; 95], ok, (8, 8), (4, 4), HD).is_err());
+        assert!(nv12_to_rgba_scaled(&[0; 96], Nv12Layout { pitch: 7, rows: 8 }, (8, 8), (4, 4), HD).is_err());
+        assert!(nv12_to_rgba_scaled(&[0; 96], Nv12Layout { pitch: 8, rows: 7 }, (8, 8), (4, 4), HD).is_err());
+        assert!(nv12_to_rgba_scaled(&[0; 96], ok, (8, 8), (9, 4), HD).is_err());
+        assert!(nv12_to_rgba_scaled(&[0; 96], ok, (8, 8), (0, 4), HD).is_err());
+    }
 
     #[test]
     fn time_conversion_round_trips() {
