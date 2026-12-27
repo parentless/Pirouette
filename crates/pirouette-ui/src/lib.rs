@@ -5,6 +5,8 @@
 mod anim;
 mod app;
 mod backend;
+#[allow(dead_code)]
+mod dither;
 mod editor;
 mod fmt;
 mod jobs;

@@ -1,43 +1,52 @@
-//! Colours: near-black neutral surfaces with a dark-green accent.
+//! Colours of the "dither" design: warm near-black surfaces with a red accent.
 use gpui::{Rgba, rgb, rgba};
 
-pub const BG: u32 = 0x040405;
-pub const PANEL: u32 = 0x090a0b;
-pub const RAISE: u32 = 0x0f1011;
-pub const LINE: u32 = 0x0a0b0d;
-/// 1px frame around the whole window.
-pub const FRAME: u32 = 0x0f1013;
-/// Info boxes (editor numbers, clip cards): lighter than the panels.
-pub const BOX: u32 = 0x17181c;
-pub const BOX_EDGE: u32 = 0x25272c;
-/// Clip cards in the list: between the panel and the editor info boxes.
-pub const CARD: u32 = 0x0c0d0f;
-pub const CARD_EDGE: u32 = 0x1a1c20;
-pub const EDGE: u32 = 0x0f1013;
-pub const HOVER_EDGE: u32 = 0x2a2c31;
-/// Grey lines inside floating menus (separators, outline).
-pub const MENU_LINE: u32 = 0x2a2c31;
-pub const GREEN: u32 = 0x1f7a45;
-/// Selected chip / segment: lighter grey gradient.
-pub const SEL_TOP: u32 = 0x3a3d44;
-pub const SEL_BOTTOM: u32 = 0x26282d;
-pub const SEL_PRESS: u32 = 0x202226;
-pub const SEL_EDGE: u32 = 0x4a4d55;
-/// Outline of the selected clip card: a lighter grey.
-pub const SELECTED_EDGE: u32 = 0x4a4d55;
-/// Trim selection in the editor: greys only.
-pub const TRIM_EDGE: u32 = 0xb4b8c0;
-pub const TRIM_HANDLE: u32 = 0x5a5e68;
-pub const TRIM_HANDLE_HI: u32 = 0x8a8f98;
-pub const GREEN_HI: u32 = 0x3fb871;
-pub const TEXT: u32 = 0xe9ebee;
-pub const DIM: u32 = 0x8a8f98;
-pub const OK: u32 = 0x4ade80;
-pub const DANGER: u32 = 0xf87171;
+/// Sidebar.
+pub const SIDE: u32 = 0x090506;
+/// Main area and footer.
+pub const MAIN: u32 = 0x0e080a;
+/// Search box, segmented control, empty thumbnail.
+pub const FIELD: u32 = 0x1a1114;
+/// Field outlines and the 1px window frame.
+pub const EDGE: u32 = 0x2a1f22;
+/// Footer and settings separators.
+pub const LINE: u32 = 0x251c1e;
+pub const TEXT: u32 = 0xf6eeec;
+pub const SOFT: u32 = 0xb9adaa;
+pub const DIM: u32 = 0x918381;
+/// Bars, trim handles, selected outline, caret, status dot.
+pub const RED: u32 = 0xf14d58;
+/// Red button dither: on, off, far.
+pub const GO: u32 = 0x9a2f3e;
+pub const GO2: u32 = 0x641f2b;
+pub const GO3: u32 = 0x3f141c;
+/// Selected row dither: on, off, far.
+pub const SEL: u32 = 0x45151d;
+pub const SEL2: u32 = 0x260c12;
+pub const SEL3: u32 = 0x170a0d;
+/// Icon tile, its dots and outline.
+pub const TILE: u32 = 0x46181b;
+pub const TILE_DOT: u32 = 0x3a1217;
+pub const TILE_EDGE: u32 = 0x5a363b;
+/// Main grey button: rest, hover, pressed.
+pub const BTN: u32 = 0x332b29;
+pub const BTN_HOVER: u32 = 0x443a37;
+pub const BTN_PRESS: u32 = 0x2a2321;
+/// Quiet button: rest, hover, pressed.
+pub const BTN2: u32 = 0x241b1c;
+pub const BTN2_HOVER: u32 = 0x352a2b;
+pub const BTN2_PRESS: u32 = 0x1c1415;
+/// Checkered part of bars.
+pub const TRACK: u32 = 0x5f5250;
+/// Context menu and toast.
+pub const MENU: u32 = 0x181012;
+pub const MENU_EDGE: u32 = 0x3a2a2d;
+/// Key caps.
+pub const KBD: u32 = 0x251b1c;
+/// Delete and errors.
+pub const DANGER: u32 = 0xff7b83;
+/// Audio problem.
 pub const WARN: u32 = 0xfb923c;
-/// Flat grey behind a clip with no thumbnail yet (or none at all).
-pub const PLACEHOLDER: u32 = 0x202226;
-pub const SWITCH_OFF: u32 = 0x1a1b1e;
 
 pub fn c(v: u32) -> Rgba {
     rgb(v)
@@ -48,4 +57,27 @@ pub fn ca(v: u32, alpha: u8) -> Rgba {
     rgba((v << 8) | alpha as u32)
 }
 
-
+// Legacy palette, still used by the views that have not been redrawn yet.
+pub const BG: u32 = MAIN;
+pub const PANEL: u32 = SIDE;
+pub const RAISE: u32 = MENU;
+pub const FRAME: u32 = EDGE;
+pub const BOX: u32 = FIELD;
+pub const BOX_EDGE: u32 = EDGE;
+pub const CARD: u32 = SIDE;
+pub const CARD_EDGE: u32 = EDGE;
+pub const HOVER_EDGE: u32 = MENU_EDGE;
+pub const MENU_LINE: u32 = MENU_EDGE;
+pub const GREEN: u32 = GO;
+pub const SEL_TOP: u32 = BTN;
+pub const SEL_BOTTOM: u32 = BTN2;
+pub const SEL_PRESS: u32 = BTN2_PRESS;
+pub const SEL_EDGE: u32 = TILE_EDGE;
+pub const SELECTED_EDGE: u32 = RED;
+pub const TRIM_EDGE: u32 = RED;
+pub const TRIM_HANDLE: u32 = RED;
+pub const TRIM_HANDLE_HI: u32 = RED;
+pub const GREEN_HI: u32 = RED;
+pub const OK: u32 = RED;
+pub const PLACEHOLDER: u32 = FIELD;
+pub const SWITCH_OFF: u32 = BTN;
