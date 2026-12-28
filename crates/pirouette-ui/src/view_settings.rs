@@ -1,18 +1,19 @@
 //! The Settings page: everything the recorder and this window can be told.
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{AnyElement, BoxShadow, Context, Div, FontWeight, MouseButton, SharedString, Window, canvas, div, point, px};
 
-use crate::anim;
+use crate::anim::{self, Tween};
 use crate::app::PirouetteApp;
-use crate::gfx;
+use crate::gfx::{self, Kind};
 use crate::icons::Icon;
 use crate::recorder::Hevc;
 use crate::settings::{self, Hotkey, Pick};
 use crate::theme::*;
 use crate::update;
 use crate::view::TOP_H;
+use crate::view_side::Tip;
 use crate::widgets::{DROPDOWN_EXTRA, Look, Tnum, action, dropdown, segment_option, segmented, shorten, toggle};
 
 /// A label with its explanation, and a control on the right.
@@ -25,8 +26,6 @@ fn option(title: impl Into<SharedString>, note: impl Into<SharedString>, narrow:
         .gap(px(if narrow { 12. } else { 22. }))
         .min_h(px(58.))
         .py(px(11.))
-        .border_b_1()
-        .border_color(c(LINE))
         .child(
             div()
                 .flex_1()
@@ -38,13 +37,50 @@ fn option(title: impl Into<SharedString>, note: impl Into<SharedString>, narrow:
         )
 }
 
-fn group(name: &'static str, note: &'static str) -> Div {
-    div()
-        .flex_none()
-        .mt(px(26.))
-        .mb(px(2.))
-        .child(div().text_size(px(15.5)).line_height(px(22.)).font_weight(FontWeight::SEMIBOLD).child(name))
-        .when(!note.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(c(DIM)).child(note)))
+/// Options that belong together: a title, and a card with one row for each.
+fn group(name: &'static str, note: &'static str, rows: impl IntoIterator<Item = Div>) -> Div {
+    let title = div()
+        .mb(px(11.))
+        .child(div().text_size(px(17.)).line_height(px(22.)).font_weight(FontWeight::SEMIBOLD).child(name))
+        .when(!note.is_empty(), |d| d.child(div().mt(px(1.)).text_size(px(12.5)).text_color(c(DIM)).child(note)));
+    let rows = rows.into_iter().enumerate().map(|(i, row)| row.when(i > 0, |d| d.border_t_1().border_color(c(CARD_LINE))));
+    let card = div().px(px(17.)).rounded(px(11.)).bg(c(CARD)).border_1().border_color(c(CARD_EDGE)).children(rows);
+    div().flex_none().mt(px(22.)).child(title).child(card)
+}
+
+/// One tab of the page.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Part {
+    Saving,
+    Video,
+    Audio,
+    Clips,
+    Performance,
+    App,
+}
+
+const PARTS: [(Part, Icon, &str); 6] = [
+    (Part::Saving, Icon::Play, "Saving"),
+    (Part::Video, Icon::Screen, "Video"),
+    (Part::Audio, Icon::Loud, "Audio"),
+    (Part::Clips, Icon::Folder, "Clips"),
+    (Part::Performance, Icon::Peak, "Performance"),
+    (Part::App, Icon::Gear, "App"),
+];
+
+const SIDES: f32 = 26.0;
+const TAB_H: f32 = 36.0;
+const TAB_GAP: f32 = 4.0;
+/// Where a tab has room for its icon and the longest name.
+const TAB_NAMED: f32 = 116.0;
+const TAB_ICON: f32 = 44.0;
+
+/// How wide each tab is on a page of this width. They're all the same, like
+/// the sidebar's rows, so the highlight keeps its shape on the way.
+fn tab_width(page: f32) -> f32 {
+    let count = PARTS.len() as f32;
+    let room = (page - 2.0 * SIDES - (count - 1.0) * TAB_GAP) / count;
+    if room >= TAB_NAMED { TAB_NAMED } else { TAB_ICON }
 }
 
 const RESTARTS: &str = "Changing these starts the replay buffer over, and ends a recording that's running.";
@@ -53,14 +89,23 @@ const LIST_ROW: f32 = 32.0;
 const LIST_PAD: f32 = 5.0;
 const LIST_MAX: f32 = 330.0;
 
-/// Which of the page's children starts the Audio part.
-pub const AUDIO_AT: usize = 13;
-
 impl PirouetteApp {
-    pub fn render_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let narrow = self.narrow;
+    pub fn show_part(&mut self, part: Part, cx: &mut Context<Self>) {
+        if self.part == part {
+            return;
+        }
+        self.stop_recording_hotkey();
         let now = Instant::now();
-        let mut page = div()
+        self.part = part;
+        self.part_pill.retarget(now, part as usize as f32, Duration::from_millis(260));
+        self.part_spread = Tween::new(0.0, 1.0, Duration::from_millis(300), now);
+        self.settings_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    pub fn render_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        let page = div()
             .id("settings")
             .flex_1()
             .min_h_0()
@@ -69,55 +114,117 @@ impl PirouetteApp {
             .track_scroll(&self.settings_scroll)
             .flex()
             .flex_col()
-            .px(px(26.))
-            .pb(px(24.))
-            .child(
+            .px(px(SIDES))
+            .pb(px(SIDES));
+        let page = match self.part {
+            Part::Saving => page.child(self.saving_options(cx)),
+            Part::Video => page.child(self.video_options(now, cx)),
+            Part::Audio => page.child(self.audio_options(now, cx)),
+            Part::Clips => page.child(self.clip_options(now, cx)),
+            Part::Performance => page.child(self.performance_options(now, cx)).child(self.memory_options(now, cx)),
+            Part::App => page
+                .child(self.look_options(now, cx))
+                .child(self.windows_options(now, cx))
+                .child(group("Updates", "", [self.render_update(self.narrow, cx)])),
+        };
+        let tabs = self.render_parts(now, cx);
+        let moving = !(self.part_pill.done(now) && self.part_spread.done(now));
+        if moving || !self.slides.values().all(|s| s.done(now)) {
+            window.request_animation_frame();
+        }
+        let title = div()
+            .flex_none()
+            .px(px(SIDES))
+            .text_size(px(27.))
+            .line_height(px(34.))
+            .font_weight(FontWeight::BOLD)
+            .child("Settings");
+        // The page starts below the window's buttons and the strip that moves
+        // the window, so nothing scrolls under them.
+        div().size_full().flex().flex_col().child(div().flex_none().h(px(TOP_H))).child(title).child(tabs).child(page)
+    }
+
+    /// The tabs, with a highlight that slides like the sidebar's.
+    fn render_parts(&self, now: Instant, cx: &mut Context<Self>) -> Div {
+        let width = tab_width(self.main_w);
+        let named = width == TAB_NAMED;
+        let step = (self.part_spread.value(now) * gfx::PILL_STEPS as f32).round() as u8;
+        let highlight = gfx::fill(Kind::Pill(step), 7.)
+            .absolute()
+            .top_0()
+            .left(px(self.part_pill.value(now) * (width + TAB_GAP)))
+            .w(px(width))
+            .h(px(TAB_H));
+        let mut tabs = div().relative().flex().gap(px(TAB_GAP)).child(highlight);
+        for (part, icon, name) in PARTS {
+            let on = self.part == part;
+            tabs = tabs.child(
                 div()
+                    .id(("part", part as usize))
+                    .relative()
                     .flex_none()
-                    .text_size(px(27.))
-                    .line_height(px(34.))
-                    .font_weight(FontWeight::BOLD)
-                    .child("Settings"),
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .w(px(width))
+                    .h(px(TAB_H))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(if on { TEXT } else { SOFT }))
+                    .when(!on, |d| d.hover(|s| s.text_color(c(TEXT)).bg(ca(0xffffff, 0x08))))
+                    .child(gfx::icon(icon, if on { TEXT } else { SOFT }))
+                    .map(|d| match named {
+                        true => d.child(name),
+                        false => d.tooltip(move |_, cx| cx.new(|_| Tip::note(name)).into()),
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_part(part, cx))),
             );
+        }
+        div().flex_none().mx(px(SIDES)).pt(px(14.)).pb(px(14.)).border_b_1().border_color(c(CARD_EDGE)).child(tabs)
+    }
 
-        page = page
-            .child(group("Saving", ""))
-            .child(self.hotkey_row(Hotkey::Save, "Save clip", "Keeps what just happened.", cx))
-            .child(self.pick_row(Pick::Replay, "Replay length", "How much of it a clip keeps.", cx))
-            .child(self.hotkey_row(Hotkey::Record, "Record", "Starts a recording of any length, and stops it.", cx));
+    fn saving_options(&mut self, cx: &mut Context<Self>) -> Div {
+        group("Saving", "", [
+            self.hotkey_row(Hotkey::Save, "Save clip", "Keeps what just happened.", cx),
+            self.pick_row(Pick::Replay, "Replay length", "How much of it a clip keeps.", cx),
+            self.hotkey_row(Hotkey::Record, "Record", "Starts a recording of any length, and stops it.", cx),
+        ])
+    }
 
+    fn video_options(&mut self, now: Instant, cx: &mut Context<Self>) -> Div {
         let (memory, disk) = self.config.buffer_mb(self.devices.app_capture);
         let disk = if disk > 0 { format!(", and {disk} MB on disk") } else { String::new() };
-        page = page
-            .child(group("Video", RESTARTS))
-            .child(self.pick_row(Pick::Display, "Display", "", cx))
-            .child(self.pick_row(Pick::Resolution, "Resolution", "", cx))
-            .child(self.pick_row(Pick::Fps, "Frame rate", "", cx))
-            .child(self.format_row(now, cx))
-            .child(self.pick_row(
-                Pick::Bitrate,
-                "Bitrate",
-                format!(
-                    "Higher is sharper, but bigger. Calm scenes take less. The replay needs up to {memory} MB of memory{disk}."
-                ),
-                cx,
-            ))
-            .child(self.switch_row("capture_cursor", "Mouse cursor", "Shows it in clips.", now, cx))
-            .child(self.switch_row(
+        let bitrate = format!(
+            "Higher is sharper, but bigger. Calm scenes take less. The replay needs up to {memory} MB of memory{disk}."
+        );
+        group("Video", RESTARTS, [
+            self.pick_row(Pick::Display, "Display", "", cx),
+            self.pick_row(Pick::Resolution, "Resolution", "", cx),
+            self.pick_row(Pick::Fps, "Frame rate", "", cx),
+            self.format_row(now, cx),
+            self.pick_row(Pick::Bitrate, "Bitrate", bitrate, cx),
+            self.switch_row("capture_cursor", "Mouse cursor", "Shows it in clips.", now, cx),
+            self.switch_row(
                 "keep_stretched",
                 "Keep stretched resolutions stretched",
                 "If a game changes the display's resolution, clips look the way the game did on screen.",
                 now,
                 cx,
-            ));
+            ),
+        ])
+    }
 
-        page = page.child(group("Audio", RESTARTS)); // `AUDIO_AT`
-        page = page.child(self.device_row(Pick::Output, "system_audio", "System audio", "Everything you hear.", now, cx));
-        page = page.child(self.device_row(Pick::Microphone, "microphone", "Microphone", "", now, cx));
+    fn audio_options(&mut self, now: Instant, cx: &mut Context<Self>) -> Div {
+        let mut rows = vec![
+            self.device_row(Pick::Output, "system_audio", "System audio", "Everything you hear.", now, cx),
+            self.device_row(Pick::Microphone, "microphone", "Microphone", "", now, cx),
+        ];
         if self.config.microphone {
-            page = page.child(self.pick_row(Pick::Volume, "Microphone volume", "", cx));
+            rows.push(self.pick_row(Pick::Volume, "Microphone volume", "", cx));
         }
-        page = page.child(self.switch_row(
+        rows.push(self.switch_row(
             "separate_audio_tracks",
             "Separate tracks",
             "Also saves each source on a track of its own, so the editor can turn it down or off. The first track always has everything.",
@@ -125,97 +232,117 @@ impl PirouetteApp {
             cx,
         ));
         if self.config.separate_audio_tracks {
-            page = page.child(self.app_tracks(cx));
+            rows.push(self.app_tracks(cx));
         }
+        group("Audio", RESTARTS, rows)
+    }
 
+    fn clip_options(&mut self, now: Instant, cx: &mut Context<Self>) -> Div {
         let folder = self.config.save_folder.to_string_lossy().into_owned();
-        page = page
-            .child(group("Clips", ""))
-            .child(option("Save clips to", folder, narrow).child(
+        group("Clips", "", [
+            option("Save clips to", folder, self.narrow).child(
                 action("folder", "Change…", None, Look::Mid, true, false).on_click(cx.listener(|this, _, _, cx| this.browse_folder(cx))),
-            ))
-            .child(self.pick_row(
+            ),
+            self.pick_row(
                 Pick::CompressSize,
                 "Compress to",
                 "The size Compress stays under. The sound stays as recorded, the picture loses some detail to fit. Trimming loses nothing.",
                 cx,
-            ))
-            .child(self.sound_row(now, cx))
-            .child(self.switch_row("notifications", "Show a notification when a clip is saved", "Problems are always shown.", now, cx));
+            ),
+            self.sound_row(now, cx),
+            self.switch_row("notifications", "Show a notification when a clip is saved", "Problems are always shown.", now, cx),
+        ])
+    }
 
+    fn performance_options(&mut self, now: Instant, cx: &mut Context<Self>) -> Div {
         let gpu_note = if self.config.low_impact {
             "Low-impact mode is on, so the recorder is using Low whatever you pick here."
         } else {
             "Lower never steals frames from your game; higher keeps recording smooth when the GPU is maxed out."
         };
-        page = page
-            .child(group("Performance", ""))
-            .child(
-                option("GPU priority", gpu_note, narrow)
-                    .child(self.segments("gpu_priority", &[("low", "Low"), ("normal", "Normal"), ("high", "High")], now, cx)),
-            )
-            .child(self.switch_row(
+        group("Performance", "", [
+            option("GPU priority", gpu_note, self.narrow)
+                .child(self.segments("gpu_priority", &[("low", "Low"), ("normal", "Normal"), ("high", "High")], now, cx)),
+            self.switch_row(
                 "low_impact",
                 "Low-impact mode",
                 "Skips repeated frames and lowers the capture thread's priority. Lighter on your PC; recordings of still scenes can look less smooth.",
                 now,
                 cx,
-            ));
+            ),
+        ])
+    }
 
+    fn memory_options(&mut self, now: Instant, cx: &mut Context<Self>) -> Div {
         let restarts = "Uses fewer frames at a time, about 20 MB less at 1440p. Changing it starts the replay buffer over.";
-        page = page
-            .child(group("Memory", "All of these are off unless you turn them on."))
-            .child(self.switch_row(
+        group("Memory", "All of these are off unless you turn them on.", [
+            self.switch_row(
                 "only_in_games",
                 "Only while a game is open",
                 "The rest of the time nothing is recorded and the replay buffer takes no memory. A game is an app that fills the screen, or that Steam or Windows knows as one.",
                 now,
                 cx,
-            ))
-            .child(self.switch_row(
+            ),
+            self.switch_row(
                 "tight_buffer",
                 "Keep less spare footage",
                 "Keeps 1 second more than the replay length instead of 3. Clips stay as long.",
                 now,
                 cx,
-            ))
-            .child(self.switch_row("less_video_memory", "Use less graphics memory", restarts, now, cx))
-            .child(self.switch_row(
+            ),
+            self.switch_row("less_video_memory", "Use less graphics memory", restarts, now, cx),
+            self.switch_row(
                 "log_memory",
                 "Write memory use to the log",
                 "Every 5 minutes, what Pirouette really uses goes into pirouette.log, next to its settings.",
                 now,
                 cx,
-            ));
+            ),
+        ])
+    }
 
-        page = page
-            .child(group("Windows", ""))
-            .child(self.switch_row(
+    fn look_options(&mut self, now: Instant, cx: &mut Context<Self>) -> Div {
+        let picked = Accent::from_key(&self.config.accent);
+        let swatches = Accent::ALL.into_iter().map(|accent| {
+            let on = accent == picked;
+            div()
+                .id(("accent", accent as usize))
+                .flex_none()
+                .p(px(3.))
+                .rounded(px(9.))
+                .border_2()
+                .border_color(if on { c(TEXT) } else { ca(0, 0) })
+                .when(!on, |d| d.hover(|s| s.border_color(c(TRACK))))
+                .cursor_pointer()
+                .child(div().size(px(20.)).rounded(px(5.)).bg(swatch(accent)))
+                .tooltip(move |_, cx| cx.new(|_| Tip::note(accent.name())).into())
+                .on_click(cx.listener(move |this, _, _, cx| this.set_word("accent", accent.key(), cx)))
+        });
+        let swatches = div().flex_none().flex().gap(px(2.)).children(swatches);
+        group("Look", "", [
+            option("Colour", "The colour of this whole window.", self.narrow).child(swatches),
+            option("Tray menu", "The colours of the menu on the tray icon.", self.narrow)
+                .child(self.segments("theme", &[("system", "System"), ("light", "Light"), ("dark", "Dark")], now, cx)),
+        ])
+    }
+
+    fn windows_options(&mut self, now: Instant, cx: &mut Context<Self>) -> Div {
+        group("Windows", "", [
+            self.switch_row(
                 "start_with_windows",
                 "Start with Windows",
                 "Starts in the tray when you sign in, without opening this window.",
                 now,
                 cx,
-            ))
-            .child(self.switch_row(
+            ),
+            self.switch_row(
                 "open_window_on_start",
                 "Open this window at sign-in",
                 "When Pirouette starts with Windows, open this window too instead of only the tray icon.",
                 now,
                 cx,
-            ))
-            .child(
-                option("Tray menu", "The colours of the menu on the tray icon.", narrow)
-                    .child(self.segments("theme", &[("system", "System"), ("light", "Light"), ("dark", "Dark")], now, cx)),
-            );
-
-        if !self.slides.values().all(|s| s.done(now)) {
-            window.request_animation_frame();
-        }
-        let page = page.child(group("Updates", "")).child(self.render_update(narrow, cx));
-        // The page starts below the window's buttons and the strip that moves
-        // the window, so nothing scrolls under them.
-        div().size_full().flex().flex_col().child(div().flex_none().h(px(TOP_H))).child(page)
+            ),
+        ])
     }
 
     fn switch(&mut self, key: &'static str, now: Instant, cx: &mut Context<Self>) -> AnyElement {
@@ -327,7 +454,7 @@ impl PirouetteApp {
                 .px(px(14.))
                 .rounded(px(7.))
                 .border_1()
-                .border_color(c(if waiting { RED } else { EDGE }))
+                .border_color(c(if waiting { RED } else { MENU_EDGE }))
                 .bg(c(KBD))
                 .cursor_pointer()
                 .hover(|s| s.bg(c(BTN2_HOVER)))
@@ -382,7 +509,7 @@ impl PirouetteApp {
                     .pl(px(12.))
                     .pr(px(5.))
                     .rounded(px(7.))
-                    .bg(c(FIELD))
+                    .bg(c(BTN2))
                     .child(div().flex_none().max_w(px(180.)).truncate().font_weight(FontWeight::MEDIUM).child(name.to_string()))
                     .child(div().flex_1().min_w_0().truncate().text_color(c(DIM)).child(apps.to_string()))
                     .child(
@@ -415,8 +542,6 @@ impl PirouetteApp {
         div()
             .flex_none()
             .py(px(13.))
-            .border_b_1()
-            .border_color(c(LINE))
             .child(div().font_weight(FontWeight::MEDIUM).child("App tracks"))
             .child(div().mt(px(1.)).text_size(px(12.5)).text_color(c(DIM)).child(intro))
             .child(rows)

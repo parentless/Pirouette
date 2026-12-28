@@ -173,6 +173,7 @@ fn resample(grid: &[[u8; 4]], gw: i32, gh: i32, w: u32, h: u32) -> Rgba {
 }
 
 fn rgb(c: u32) -> [u8; 4] {
+    let c = crate::theme::tint(c);
     [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]
 }
 

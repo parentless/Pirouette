@@ -80,14 +80,14 @@ The picture is never re-encoded, so saving is quick and looks exactly like the o
 ## Made to stay out of the way
 
 <p align="center">
-  <img src="docs/settings.webp" alt="Settings: save hotkey, replay length, video, audio and more, all on one page" width="860">
+  <img src="docs/settings.webp" alt="The Video tab of the settings: display, resolution, frame rate, format and bitrate" width="860">
 </p>
 
 - **The window is optional.** It's the same exe, started a second time as its own process. Close it and it's gone from memory, while the recorder carries on. Double-click the tray icon, or start Pirouette again, to get it back.
 - **Starts with your PC, if you like.** **Start with Windows** puts Pirouette in the tray when you sign in. The window stays closed, unless you turn on **Open this window at sign-in**.
 - **Nothing in your game.** No overlay and nothing injected. The screen is captured with Windows Desktop Duplication and encoded on the graphics card.
 - **A lid on memory.** A long replay holds about 500 MB of video in memory. The older part waits on disk.
-- **As little memory as you like.** Four switches under **Memory** on the Settings page, all off at first: record only while a game is open, keep less spare footage, use less graphics memory, and write the real memory use to the log.
+- **As little memory as you like.** Four switches under **Settings > Performance**, all off at first: record only while a game is open, keep less spare footage, use less graphics memory, and write the real memory use to the log.
 - **You decide who goes first.** **GPU priority** and **Low-impact mode** set how much the recorder gives way to your game.
 - **Updates only when you ask.** **Check for updates** downloads the newest release, swaps the exe and restarts. Pirouette doesn't go online otherwise.
 
@@ -114,13 +114,13 @@ A replay recorder runs all the time, for the few moments you want to keep. So ev
 
 ## Recording options
 
-- **Hotkeys:** any key with Ctrl, Alt or Shift, like <kbd>Ctrl</kbd>+<kbd>\\</kbd>, even if another app already uses it. Then both apps react.
+- **Hotkeys:** any key with Ctrl, Alt or Shift, like <kbd>Ctrl</kbd>+<kbd>\\</kbd>, even if another app already uses it or blocks it. Then both apps react. Holding <kbd>Shift</kbd> as well, to run in a game, doesn't get in the way. One limit: if the app in front runs as administrator, and another app has the same hotkey, Pirouette has to run as administrator too.
 - **Video:** monitor, resolution, 10 to 360 fps, H.264 or HEVC, bitrate, and whether the cursor is drawn.
 - **Audio:** system sound from the default or a chosen output (if the default is silent and another output isn't, Pirouette records that one too), plus a microphone with its own volume. Each can get a separate track. On Windows 11, single apps can too (`Discord: discord.exe`).
 - **Clip names:** after the app on screen, like `cs2 2026-12-26 21-14-03.mp4`. That's how the window sorts them by game.
 - **Audio trouble:** if a device can't be recorded, a warning sign shows up at the bottom of the window. Click it for what's wrong and how to fix it, and for details to send to someone who helps you.
 
-Everything is on the window's **Settings** page, which the tray menu opens too. Settings and the log live in `%APPDATA%\pirouette\`.
+Everything is on the window's **Settings** page, which the tray menu opens too. Under **App** you can swap the red for amber, green, blue, purple, pink or grey. Settings and the log live in `%APPDATA%\pirouette\`.
 
 Two more are only in `config.toml` there:
 

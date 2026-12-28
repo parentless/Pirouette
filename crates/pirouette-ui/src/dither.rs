@@ -3,7 +3,7 @@
 //! are always a whole number of pixels, so it stays crisp at any scale.
 //! No GPUI types here, so it is unit tested and can be dumped to PNGs.
 use crate::backend::Rgba;
-use crate::theme::{HUSHED, MAIN, RED, SEL2, TILE, TILE_DOT, TIP, TRACK};
+use crate::theme::{HUSHED, MAIN, RED, SEL2, TILE, TILE_DOT, TIP, TRACK, tint};
 
 /// The classic 8x8 Bayer order, 0..64.
 const ORDER: [[u8; 8]; 8] = bayer();
@@ -42,6 +42,7 @@ pub fn cell_px(scale: f32) -> u32 {
 type C3 = [f32; 3];
 
 fn c3(v: u32) -> C3 {
+    let v = tint(v);
     [((v >> 16) & 0xff) as f32, ((v >> 8) & 0xff) as f32, (v & 0xff) as f32]
 }
 

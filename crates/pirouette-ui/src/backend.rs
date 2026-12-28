@@ -51,6 +51,7 @@ pub fn load_config() -> Config {
             microphone: true,
             low_impact: true,
             start_with_windows: true,
+            accent: std::env::var("PIROUETTE_DEMO_ACCENT").unwrap_or_else(|_| "red".into()),
             ..Config::default()
         };
     }

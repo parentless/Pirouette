@@ -30,6 +30,9 @@ pub fn config_dir() -> PathBuf {
 /// with Nitro Basic (December 2026).
 pub const COMPRESS_SIZES: [u32; 6] = [8, 10, 20, 25, 50, 100];
 
+/// The window's colours to pick from.
+pub const ACCENTS: [&str; 7] = ["red", "amber", "green", "blue", "purple", "pink", "grey"];
+
 /// The recorder's audio bitrate per track, bits per second.
 const AUDIO_BPS: u64 = 192_000;
 
@@ -75,6 +78,8 @@ pub struct Config {
     pub notifications: bool,
     /// "system" | "light" | "dark": the tray icon's menu.
     pub theme: String,
+    /// One of `ACCENTS`: the window's colour.
+    pub accent: String,
     /// "low" | "normal" | "high": GPU scheduling priority of the capture thread.
     pub gpu_priority: String,
     /// Skip duplicate frames and lower capture thread priority.
@@ -193,6 +198,7 @@ fn default_config(home: Option<String>) -> Config {
         save_sound_file: String::new(),
         notifications: true,
         theme: "system".into(),
+        accent: "red".into(),
         gpu_priority: "normal".into(),
         low_impact: false,
         start_with_windows: false,
@@ -246,6 +252,7 @@ fn parse_config(cfg: &mut Config, text: &str) {
         match key {
             "save_folder" if !text.is_empty() => cfg.save_folder = PathBuf::from(text),
             "theme" if matches!(text.as_str(), "system" | "light" | "dark") => cfg.theme = text,
+            "accent" if ACCENTS.contains(&text.as_str()) => cfg.accent = text,
             "video_format" if matches!(text.as_str(), "h264" | "hevc") => cfg.video_format = text,
             "gpu_priority" if matches!(text.as_str(), "low" | "normal" | "high") => cfg.gpu_priority = text,
             "system_audio_device" => cfg.system_audio_device = text,
@@ -316,7 +323,7 @@ fn take_string(value: &str) -> Option<(String, &str)> {
 
 /// Keys the recorder stores as quoted strings.
 const STRING_KEYS: &[&str] =
-    &["save_folder", "theme", "gpu_priority", "video_format", "system_audio_device", "microphone_device", "save_sound_file"];
+    &["save_folder", "theme", "accent", "gpu_priority", "video_format", "system_audio_device", "microphone_device", "save_sound_file"];
 
 fn quote(v: &str) -> String {
     format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""))
@@ -592,6 +599,7 @@ mod tests {
             ("save_sound_file", r"C:\Sounds\my ding.wav".into()),
             ("notifications", "false".into()),
             ("theme", "dark".into()),
+            ("accent", "green".into()),
             ("gpu_priority", "high".into()),
             ("low_impact", "true".into()),
             ("start_with_windows", "true".into()),
@@ -629,6 +637,7 @@ mod tests {
             save_sound_file: r"C:\Sounds\my ding.wav".into(),
             notifications: false,
             theme: "dark".into(),
+            accent: "green".into(),
             gpu_priority: "high".into(),
             low_impact: true,
             start_with_windows: true,

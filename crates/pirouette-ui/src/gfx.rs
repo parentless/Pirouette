@@ -11,7 +11,7 @@ use crate::backend::Rgba;
 use crate::dither;
 use crate::icons::{self, Icon};
 use crate::jobs;
-use crate::theme::{GO, GO2, GO3, SEL, SEL2, SEL3};
+use crate::theme::{self, Accent, GO, GO2, GO3, SEL, SEL2, SEL3};
 
 /// Everything that decides a generated texture's pixels, besides its size.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -40,10 +40,11 @@ struct Key {
     w: u32,
     h: u32,
     cell: u32,
+    accent: Accent,
 }
 
 fn generate(k: Key) -> Rgba {
-    let Key { kind, w, h, cell } = k;
+    let Key { kind, w, h, cell, .. } = k;
     match kind {
         Kind::Pill(step) => {
             let t = step as f32 / PILL_STEPS as f32;
@@ -164,7 +165,7 @@ pub fn paint(
     let cell = dither::cell_px(window.scale_factor());
     // Icons and the logo don't depend on the dither cell.
     let cell = if matches!(kind, Kind::Icon(..) | Kind::Logo) { 0 } else { cell };
-    if let Some(img) = texture(Key { kind, w, h, cell }, cx) {
+    if let Some(img) = texture(Key { kind, w, h, cell, accent: theme::accent() }, cx) {
         paint_exact(window, origin, w, h, Corners::all(px(radius)), img);
     }
 }

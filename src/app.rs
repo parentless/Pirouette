@@ -16,7 +16,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::config::Config;
 use crate::games::GameWatch;
-use crate::hotkeys::{self, Hold, Hotkeys};
+use crate::hotkeys::{self, Hold, Hotkeys, WM_HEARD};
 use crate::memory::MemoryLog;
 use crate::pipeline::Pipeline;
 use crate::record::{self, Recording};
@@ -458,7 +458,10 @@ impl App {
             let keys = self.hotkeys.with(hold).into_iter().map(|(modifiers, key)| hotkey_name(modifiers, key));
             keys.collect::<Vec<_>>().join(" and ")
         };
-        let (shared, refused) = (names(Hold::Shared), names(Hold::Refused));
+        let (ours, shared, refused) = (names(Hold::Ours), names(Hold::Shared), names(Hold::Refused));
+        if !ours.is_empty() {
+            log!("hotkey {ours} is set");
+        }
         if !shared.is_empty() {
             log!("hotkey {shared} belongs to another app too, listening for it");
             if chosen {
@@ -477,12 +480,14 @@ impl App {
         }
     }
 
-    fn on_hotkey(&mut self, id: i32) {
-        match id {
-            hotkeys::SAVE => self.save_clip(),
-            hotkeys::RECORD => self.toggle_recording(),
-            _ => {}
+    /// `way`: how it was heard first, for the log.
+    fn on_hotkey(&mut self, id: i32, way: &str) {
+        if !self.hotkeys.is_new(id, unsafe { GetMessageTime() } as u32) {
+            return;
         }
+        let save = id == hotkeys::SAVE;
+        log!("{} hotkey pressed, heard through {way}", if save { "save" } else { "record" });
+        if save { self.save_clip() } else { self.toggle_recording() }
     }
 
     fn save_clip(&mut self) {
@@ -766,18 +771,12 @@ fn handle_command(cmd: usize) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_HOTKEY => {
-            with_app(|a| a.on_hotkey(wparam.0 as i32));
+            with_app(|a| a.on_hotkey(wparam.0 as i32, "Windows"));
             LRESULT(0)
         }
-        // A key press, while a hotkey is shared with another app.
-        WM_INPUT => {
-            with_app(|a| {
-                if let Some(id) = a.hotkeys.on_raw_input(lparam) {
-                    a.on_hotkey(id);
-                }
-            });
-            // It wants to clean up after these.
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        WM_HEARD => {
+            with_app(|a| a.on_hotkey(wparam.0 as i32, if lparam.0 == 1 { "the keyboard hook" } else { "raw input" }));
+            LRESULT(0)
         }
         WM_TRAY => {
             // NOTIFYICON_VERSION_4: the event is in the low word of lparam.

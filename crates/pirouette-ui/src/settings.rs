@@ -183,10 +183,10 @@ impl PirouetteApp {
         cx.notify();
     }
 
-    /// The settings, with their Audio part in view.
+    /// The settings, at their Audio tab.
     pub fn show_audio_settings(&mut self, cx: &mut Context<Self>) {
         self.show_settings(cx);
-        self.settings_scroll.scroll_to_top_of_item(crate::view_settings::AUDIO_AT);
+        self.show_part(crate::view_settings::Part::Audio, cx);
     }
 
     /// Displays and audio devices come and go, so ask each time they're shown.
@@ -244,10 +244,11 @@ impl PirouetteApp {
         cx.notify();
     }
 
-    /// `gpu_priority`, `theme` or `video_format`.
+    /// `gpu_priority`, `theme`, `accent` or `video_format`.
     pub fn set_word(&mut self, key: &'static str, value: &'static str, cx: &mut Context<Self>) {
         let field = match key {
             "theme" => &mut self.config.theme,
+            "accent" => &mut self.config.accent,
             "video_format" => &mut self.config.video_format,
             _ => &mut self.config.gpu_priority,
         };

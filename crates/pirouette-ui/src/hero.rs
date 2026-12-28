@@ -15,7 +15,7 @@ use crate::dither;
 use crate::gfx;
 use crate::jobs::{self, Tx};
 use crate::msg::Msg;
-use crate::theme::MAIN;
+use crate::theme::{self, MAIN};
 
 /// Logical height of the picture, and of the whole block with its text.
 pub const ART_H: f32 = 300.0;
@@ -176,6 +176,14 @@ impl HeroState {
 }
 
 impl PirouetteApp {
+    /// Draw in the colour the settings ask for.
+    pub fn use_accent(&mut self) {
+        if theme::set_accent(theme::Accent::from_key(&self.config.accent)) {
+            // The picture has the background's colour in it. Ask for it again.
+            self.hero.wanted = None;
+        }
+    }
+
     fn request_hero(&mut self, steps: u32, scale: f32) {
         let Some((src, w, h)) = self.hero.wanted.clone() else { return };
         self.hero.cache_ver += 1;

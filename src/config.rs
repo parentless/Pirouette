@@ -97,6 +97,8 @@ pub struct Config {
     /// Show a notification when a clip or recording is saved.
     pub notifications: bool,
     pub theme: Theme,
+    /// The window's colour. Only here so that it isn't lost, like `compress_mb`.
+    pub accent: String,
     pub start_with_windows: bool,
     /// Open the Pirouette window also when Windows starts the recorder. Off by
     /// default: only the tray icon then. Launched by hand, it always opens.
@@ -165,6 +167,7 @@ impl Default for Config {
             save_sound_file: String::new(),
             notifications: true,
             theme: Theme::System,
+            accent: "red".into(),
             start_with_windows: false,
             open_window_on_start: false,
             gpu_priority: GpuPriority::Normal,
@@ -276,6 +279,7 @@ impl Config {
                 "save_sound" => set(&mut self.save_sound, flag()),
                 "save_sound_file" => set(&mut self.save_sound_file, text()),
                 "notifications" => set(&mut self.notifications, flag()),
+                "accent" => set(&mut self.accent, text()),
                 "theme" => set(&mut self.theme, text().and_then(|t| Theme::ALL.into_iter().find(|v| v.name() == t))),
                 "start_with_windows" => set(&mut self.start_with_windows, flag()),
                 "open_window_on_start" => set(&mut self.open_window_on_start, flag()),
@@ -332,6 +336,7 @@ impl Config {
         line("save_sound_file", s(&self.save_sound_file));
         line("notifications", self.notifications.to_string());
         line("theme", s(self.theme.name()));
+        line("accent", s(&self.accent));
         line("start_with_windows", self.start_with_windows.to_string());
         line("open_window_on_start", self.open_window_on_start.to_string());
         line("gpu_priority", s(self.gpu_priority.name()));
@@ -484,6 +489,7 @@ mod tests {
         cfg.fps = 144;
         cfg.compress_mb = 20;
         cfg.theme = Theme::Dark;
+        cfg.accent = "green".into();
         cfg.hold_frames = true;
         cfg.capture_stats = true;
         (cfg.video_format, cfg.steady_bitrate, cfg.replay_memory_mb) = (Codec::Hevc, true, 900);
@@ -686,12 +692,12 @@ fps = nope
 
         // And back: what the window saves is what the recorder reads.
         let list = pirouette_core::settings::format_list(&["A: a.exe".into(), r#"B "b": b.exe"#.into()]);
-        let updates = [("app_tracks", list), ("compress_mb", "20".into()), ("video_format", "h264".into()), ("save_sound_file", r"C:\a b.wav".into())];
+        let updates = [("app_tracks", list), ("compress_mb", "20".into()), ("accent", "blue".into()), ("video_format", "h264".into()), ("save_sound_file", r"C:\a b.wav".into())];
         pirouette_core::settings::save_keys(&dir, &updates).unwrap();
         cfg.parse(&std::fs::read_to_string(dir.join("config.toml")).unwrap());
         assert_eq!(cfg.app_tracks, ["A: a.exe", r#"B "b": b.exe"#]);
         assert_eq!((cfg.compress_mb, cfg.save_sound_file.as_str()), (20, r"C:\a b.wav"));
-        assert_eq!(cfg.video_format, Codec::H264);
+        assert_eq!((cfg.video_format, cfg.accent.as_str()), (Codec::H264, "blue"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

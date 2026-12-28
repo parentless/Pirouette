@@ -82,7 +82,7 @@ fn window_controls(window: &Window) -> AnyElement {
             .justify_center()
             .occlude()
             .window_control_area(area)
-            .hover(move |s| if close { s.bg(c(0xc42b3a)) } else { s.bg(ca(0xffffff, 0x1c)) })
+            .hover(move |s| if close { s.bg(c(CLOSE)) } else { s.bg(ca(0xffffff, 0x1c)) })
             .child(glyph(g));
         if !cfg!(target_os = "windows") {
             el = el
@@ -165,6 +165,7 @@ impl Render for PirouetteApp {
         crate::gfx::begin_frame(playing, window, cx);
         self.follow_playback(window, cx);
         self.count_render();
+        self.use_accent();
         self.drop_full(window);
         let w = f32::from(window.viewport_size().width);
         self.view_h = f32::from(window.viewport_size().height);
@@ -678,8 +679,8 @@ mod window_tests {
         let now = |cx: &mut gpui::VisualTestContext| {
             cx.update(|_, cx| (app.read(cx).hotkey(Hotkey::Save), app.read(cx).recording.is_some()))
         };
-        // The first row of the page, at the right.
-        let button = cx.update(|window, _| point(window.viewport_size().width - px(70.), px(145.)));
+        // The first row of the card, at the right.
+        let button = cx.update(|window, _| point(window.viewport_size().width - px(90.), px(TOP_H + 184.)));
         assert_eq!(now(cx), ((1, 0x79), false));
         cx.simulate_click(button, Default::default());
         assert_eq!(now(cx), ((1, 0x79), true));
@@ -710,7 +711,7 @@ mod window_tests {
         let (app, cx) = cx.add_window_view(|window, cx| PirouetteApp::new(window, cx));
         let tracks = |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| app.read(cx).config.app_tracks.clone());
         app.update(cx, |app, cx| {
-            app.show_settings(cx);
+            app.show_audio_settings(cx);
             app.toggle_setting("separate_audio_tracks", cx);
             app.devices = crate::backend::devices(); // arrives from a thread
             app.track_field.update(cx, |f, cx| f.set_text("discord", cx));
@@ -933,7 +934,38 @@ mod window_tests {
             cx.run_until_parked();
         }
         let at = cx.update(|_, cx| app.read(cx).pick_places.borrow()[&Pick::Output]);
-        assert!(at.top() > px(0.) && at.top() < px(200.), "{at:?}");
+        assert!(at.top() > px(0.) && at.top() < px(TOP_H + 200.), "{at:?}");
+    }
+
+    #[gpui::test]
+    fn a_click_on_a_tab_slides_its_highlight(cx: &mut TestAppContext) {
+        use crate::settings::Pick;
+        use crate::view_settings::Part;
+        crate::backend::use_demo();
+        let (app, cx) = cx.add_window_view(|window, cx| PirouetteApp::new(window, cx));
+        app.update(cx, |app, cx| app.show_settings(cx));
+        cx.run_until_parked();
+        let state = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                let app = app.read(cx);
+                (app.part, app.part_pill.target(), app.pick_places.borrow().contains_key(&Pick::Fps))
+            })
+        };
+        assert_eq!(state(cx), (Part::Saving, 0.0, false));
+        app.update(cx, |app, _| app.settings_scroll.set_offset(point(px(0.), px(-50.))));
+        // The second tab, whether it shows its name or only the icon.
+        let named = cx.update(|_, cx| app.read(cx).main_w) >= 768.;
+        let x = SIDE_W + 26. + if named { 116. + 4. + 58. } else { 44. + 4. + 22. };
+        cx.simulate_click(point(px(x), px(TOP_H + 34. + 14. + 18.)), Default::default());
+        cx.run_until_parked();
+        assert_eq!(state(cx), (Part::Video, 1.0, true));
+        assert_eq!(cx.update(|_, cx| app.read(cx).settings_scroll.offset().y), px(0.), "each tab starts at its top");
+        // It stays there for the next visit.
+        app.update(cx, |app, cx| {
+            app.tab = Tab::Clips;
+            app.show_settings(cx);
+        });
+        assert_eq!(state(cx).0, Part::Video);
     }
 
     #[gpui::test]

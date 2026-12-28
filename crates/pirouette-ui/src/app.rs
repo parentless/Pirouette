@@ -31,6 +31,7 @@ use crate::settings::{self, OpenPick, Pick, Recording};
 use crate::trace;
 use crate::update;
 use crate::view_full::Full;
+use crate::view_settings::Part;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -161,6 +162,10 @@ pub struct PirouetteApp {
     pub pill_spread: Tween,
     pub settings_fade: Tween,
     pub settings_scroll: ScrollHandle,
+    /// The settings' tab, and its highlight like the sidebar's.
+    pub part: Part,
+    pub part_pill: Tween,
+    pub part_spread: Tween,
     pub editor_scroll: ScrollHandle,
     renders: u64,
     /// What the sidebar last showed, so an unchanged status redraws nothing.
@@ -269,6 +274,9 @@ impl PirouetteApp {
             pill_spread: Tween::at(1.0),
             settings_fade: Tween::at(0.0),
             settings_scroll: ScrollHandle::new(),
+            part: Part::Saving,
+            part_pill: Tween::at(0.0),
+            part_spread: Tween::at(1.0),
             editor_scroll: ScrollHandle::new(),
             renders: 0,
             shown_status: (false, String::new(), Vec::new()),
@@ -326,7 +334,7 @@ impl PirouetteApp {
     }
 
     /// Demo only: jump straight to a screen so it can be screenshotted
-    /// (`PIROUETTE_DEMO_STATE=settings|menu|editor|trim|play|compress|search|hero`).
+    /// (`PIROUETTE_DEMO_STATE=settings|video|performance|app|menu|editor|trim|play|compress|search|hero`).
     fn demo_state(&mut self, cx: &mut Context<Self>) {
         let Ok(state) = std::env::var("PIROUETTE_DEMO_STATE") else { return };
         cx.spawn(async move |this, cx| {
@@ -335,14 +343,26 @@ impl PirouetteApp {
                 let first = app.clips.first().map(|c| c.path.clone());
                 match (state.as_str(), first) {
                     ("settings", _) => app.show_settings(cx),
+                    ("video", _) => {
+                        app.show_settings(cx);
+                        app.show_part(Part::Video, cx);
+                    }
+                    ("app", _) => {
+                        app.show_settings(cx);
+                        app.show_part(Part::App, cx);
+                    }
+                    ("performance", _) => {
+                        app.show_settings(cx);
+                        app.show_part(Part::Performance, cx);
+                    }
                     ("sizes", _) => {
                         app.show_settings(cx);
-                        app.settings_scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(-760.)));
+                        app.show_part(Part::Clips, cx);
                         app.demo_pick(Pick::CompressSize, cx);
                     }
                     ("devices", _) => {
                         app.show_settings(cx);
-                        app.settings_scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(-560.)));
+                        app.show_part(Part::Audio, cx);
                         app.config.system_audio_device = "voicemeeter input (vb-audio voicemeeter vaio)".into();
                         app.demo_pick(Pick::Output, cx);
                     }
@@ -350,7 +370,7 @@ impl PirouetteApp {
                         app.show_settings(cx);
                         app.config.separate_audio_tracks = true;
                         app.config.app_tracks = vec!["Voice chat: Discord.exe".into(), "Game: cs2.exe".into()];
-                        app.settings_scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(-560.)));
+                        app.show_part(Part::Audio, cx);
                     }
                     ("menu", Some(p)) => app.open_menu(p, gpui::point(gpui::px(260.), gpui::px(330.)), true, cx),
                     ("editor", Some(p)) => app.open_editor(&p, cx),

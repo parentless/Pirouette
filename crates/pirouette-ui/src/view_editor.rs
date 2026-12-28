@@ -116,8 +116,8 @@ fn handle(at: f32, start: bool, dragging: bool) -> gpui::Stateful<gpui::Div> {
         .bottom_0()
         .left(px(inner))
         .w(px(w))
-        .bg(c(if dragging { 0xff6b74 } else { RED }))
-        .group_hover(group, |s| s.bg(c(0xff6b74)))
+        .bg(c(if dragging { RED_HOVER } else { RED }))
+        .group_hover(group, |s| s.bg(c(RED_HOVER)))
         .map(|d| if start { d.rounded_l(px(7.)) } else { d.rounded_r(px(7.)) })
         .child(
             div()
