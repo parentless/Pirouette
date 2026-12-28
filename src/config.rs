@@ -125,6 +125,8 @@ pub struct Config {
     pub less_video_memory: bool,
     /// Log how much memory the recorder really uses.
     pub log_memory: bool,
+    /// For the window: play clips in the editor as good as they are.
+    pub full_quality_playback: bool,
 }
 
 fn known_folder(id: &windows::core::GUID) -> Option<String> {
@@ -179,6 +181,7 @@ impl Default for Config {
             tight_buffer: false,
             less_video_memory: false,
             log_memory: false,
+            full_quality_playback: false,
         }
     }
 }
@@ -295,6 +298,7 @@ impl Config {
                 "tight_buffer" => set(&mut self.tight_buffer, flag()),
                 "less_video_memory" => set(&mut self.less_video_memory, flag()),
                 "log_memory" => set(&mut self.log_memory, flag()),
+                "full_quality_playback" => set(&mut self.full_quality_playback, flag()),
                 _ => {}
             }
         }
@@ -348,6 +352,7 @@ impl Config {
         line("tight_buffer", self.tight_buffer.to_string());
         line("less_video_memory", self.less_video_memory.to_string());
         line("log_memory", self.log_memory.to_string());
+        line("full_quality_playback", self.full_quality_playback.to_string());
         out
     }
 
@@ -494,6 +499,7 @@ mod tests {
         cfg.capture_stats = true;
         (cfg.video_format, cfg.steady_bitrate, cfg.replay_memory_mb) = (Codec::Hevc, true, 900);
         (cfg.only_in_games, cfg.tight_buffer, cfg.less_video_memory, cfg.log_memory) = (true, true, true, true);
+        cfg.full_quality_playback = true;
         cfg.app_tracks = vec!["Discord: discord.exe".into(), r#"Odd "name": a.exe, b.exe"#.into()];
         let mut back = Config::default();
         back.parse(&cfg.to_toml());
@@ -572,7 +578,8 @@ fps = nope
             assert!(base.capture_settings_differ(&c));
         }
         // These don't cost the footage that's there.
-        let light: [fn(&mut Config); 5] = [
+        let light: [fn(&mut Config); 6] = [
+            |c| c.full_quality_playback = true,
             |c| c.only_in_games = true,
             |c| c.tight_buffer = true,
             |c| c.log_memory = true,
@@ -677,9 +684,9 @@ fps = nope
         cfg.app_tracks = vec!["Discord: discord.exe".into()];
         cfg.bitrate_mbps = 35;
         cfg.replay_seconds = 120;
-        (cfg.only_in_games, cfg.less_video_memory, cfg.log_memory) = (true, true, true);
+        (cfg.only_in_games, cfg.less_video_memory, cfg.log_memory, cfg.full_quality_playback) = (true, true, true, true);
         let window = in_window(&cfg);
-        assert!(window.only_in_games && window.less_video_memory && window.log_memory && !window.tight_buffer);
+        assert!(window.only_in_games && window.less_video_memory && window.log_memory && window.full_quality_playback && !window.tight_buffer);
         assert_eq!(window.app_tracks, cfg.app_tracks);
         assert_eq!(window.buffer_mb(crate::audio::app_capture_supported()), cfg.buffer_mb());
         cfg.tight_buffer = true;

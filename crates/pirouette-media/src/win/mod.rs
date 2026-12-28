@@ -2,6 +2,7 @@
 //! process-wide MF startup, per-thread COM init, HRESULT formatting.
 
 pub mod compress;
+mod gpu;
 pub mod reader;
 pub mod sound;
 

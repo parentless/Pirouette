@@ -48,6 +48,8 @@ The shortcuts and the replay length (15 seconds to 20 minutes) can be changed in
 
 Click anywhere on the timeline to play from there, and press <kbd>F</kbd> for full screen. Drag the two handles, or press <kbd>I</kbd> and <kbd>O</kbd> while it plays, to trim. The size of the result updates as you go. **Save** replaces the clip and **Save as copy** keeps both.
 
+The picture there is a light preview, so the clip itself looks smoother and sharper. To see it at its best in Pirouette too, turn on **Full quality playback** under **Settings > Performance**. Your graphics card then does the work.
+
 The picture is never re-encoded, so saving is quick and looks exactly like the original. In return, the start snaps back to the nearest keyframe before it, about one a second.
 
 **Every sound gets a lane.** Turn the game down, your friends up, or your microphone off, and hear it while the clip plays. Sounds that are off aren't left in the saved file. Clips from before, and clips with a single track, have one lane for everything. For one lane each, turn on **Separate tracks** in the settings, and on Windows 11 add apps like your game or Discord.
@@ -58,7 +60,7 @@ The picture is never re-encoded, so saving is quick and looks exactly like the o
   <img src="docs/menu.webp" alt="Right-click menu on a clip: Play, Edit, Show in folder, Compress for Discord, Copy file, Delete" width="720">
 </p>
 
-**Compress for Discord** gets a clip under the size you pick in the settings: 8, 10, 20, 25, 50 or 100 MB. It starts at 50. If the clip already fits, it's copied as it is. If not, or if it's an HEVC clip that Discord may not play, it's re-encoded to H.264 at the best quality that fits. The sound stays exactly as recorded, unless a long clip needs the room. The picture does lose some quality, and more so for long clips and small sizes, where it gets smaller too. Trimming first helps, and the editor can do both in one go.
+**Compress for Discord** gets a clip under the size you pick in the settings: 8, 10, 20, 25, 50 or 100 MB. It starts at 50. If the clip already fits, it's copied as it is. If not, or if it's an HEVC clip that Discord may not play, it's re-encoded to H.264 at the best quality that fits. Your graphics card does all of it if it can, from reading the clip to writing the new one. The sound stays exactly as recorded, unless a long clip needs the room. The picture does lose some quality, and more so for long clips and small sizes, where it gets smaller too. Trimming first helps, and the editor can do both in one go.
 
 **Copy file** puts the clip on the clipboard, ready to paste into a chat. **Delete** moves it to the Recycle Bin.
 
@@ -120,7 +122,7 @@ A replay recorder runs all the time, for the few moments you want to keep. So ev
 - **Clip names:** after the app on screen, like `cs2 2026-12-26 21-14-03.mp4`. That's how the window sorts them by game.
 - **Audio trouble:** if a device can't be recorded, a warning sign shows up at the bottom of the window. Click it for what's wrong and how to fix it, and for details to send to someone who helps you.
 
-Everything is on the window's **Settings** page, which the tray menu opens too. Under **App** you can swap the red for amber, green, blue, purple, pink or grey. Settings and the log live in `%APPDATA%\pirouette\`.
+Everything is on the window's **Settings** page, which the tray menu opens too. Under **App** you can swap the red for amber, green, blue, purple, pink, grey, or any colour you like. Settings and the log live in `%APPDATA%\pirouette\`.
 
 Two more are only in `config.toml` there:
 

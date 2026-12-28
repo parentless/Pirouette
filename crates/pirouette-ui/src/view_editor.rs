@@ -11,6 +11,7 @@ use gpui::{
 
 use crate::app::PirouetteApp;
 use crate::dither;
+use crate::editor::Editor;
 use crate::fmt;
 use crate::gfx::{self, Kind};
 use crate::icons::Icon;
@@ -274,7 +275,30 @@ impl PirouetteApp {
             .child(button)
     }
 
-    pub fn render_editor(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The picture's size: the clip's own shape, as large as the window allows.
+    fn preview_size(&self, e: &Editor) -> (f32, f32) {
+        let (cw, ch) = match e.probe.as_ref() {
+            Some(p) if p.width > 0 && p.height > 0 => (p.width, p.height),
+            _ if e.clip.width > 0 && e.clip.height > 0 => (e.clip.width, e.clip.height),
+            _ => (16, 9),
+        };
+        let aspect = (cw as f32 / ch as f32).clamp(0.4, 3.0);
+        let col_w = (self.main_w - 2.0 * PAD).max(100.0);
+        let below = BELOW_PREVIEW
+            + if self.fits(e.est_size()) { 0.0 } else { COMPRESS_H }
+            + if self.narrow { NARROW_TEXT_H } else { 0.0 }
+            + e.levels.lanes.len() as f32 * LANE_H;
+        let avail = self.view_h - TOP_H - FOOT_H - below;
+        let h = (col_w / aspect).min(avail.max(MIN_PREVIEW)).round();
+        ((h * aspect).min(col_w).round(), h)
+    }
+
+    pub fn render_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(e) = self.editor.as_ref() else { return div().into_any_element() };
+        let (pw, ph) = self.preview_size(e);
+        if let Some(e) = self.editor.as_mut().filter(|e| e.best) {
+            e.set_picture_width(gfx::dev(px(pw), window.scale_factor()));
+        }
         let Some(e) = self.editor.as_ref() else { return div().into_any_element() };
         let dur = e.duration;
         let ready = e.ready() && dur > 0.0;
@@ -290,18 +314,6 @@ impl PirouetteApp {
         let fits = self.fits(e.est_size());
 
         // ------------------------------------------------------ preview
-        // The clip's own shape, as large as the window allows.
-        let (cw, ch) = match e.probe.as_ref() {
-            Some(p) if p.width > 0 && p.height > 0 => (p.width, p.height),
-            _ if e.clip.width > 0 && e.clip.height > 0 => (e.clip.width, e.clip.height),
-            _ => (16, 9),
-        };
-        let aspect = (cw as f32 / ch as f32).clamp(0.4, 3.0);
-        let col_w = (self.main_w - 2.0 * PAD).max(100.0);
-        let below = BELOW_PREVIEW + if fits { 0.0 } else { COMPRESS_H } + if narrow { NARROW_TEXT_H } else { 0.0 } + lanes_h;
-        let avail = self.view_h - TOP_H - FOOT_H - below;
-        let ph = (col_w / aspect).min(avail.max(MIN_PREVIEW)).round();
-        let pw = (ph * aspect).min(col_w).round();
         let mut view = div()
             .id("preview")
             .relative()
@@ -317,9 +329,7 @@ impl PirouetteApp {
         match e.frame.clone() {
             None => view = view.child(crate::widgets::missing_media(44.)),
             Some(f) => {
-                view = view.child(
-                    img(f).absolute().top_0().left_0().size_full().rounded(px(8.)).object_fit(ObjectFit::Contain),
-                )
+                view = view.child(gfx::picture(f, 8.).absolute().top_0().left_0().size_full())
             }
         }
         view = view.child(
@@ -361,6 +371,22 @@ impl PirouetteApp {
                     .child(div().font_weight(FontWeight::MEDIUM).text_color(c(TEXT)).child(fmt::time_tenths(e.playhead)))
                     .child(format!("/ {}", fmt::time_tenths(dur))),
             )
+            // Why it isn't as good as in other players.
+            .when(!e.best, |d| {
+                d.child(
+                    div()
+                        .id("ed-light")
+                        .ml(px(18.))
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .child(div().truncate().child("Looks smoother outside Pirouette."))
+                        .child(div().truncate().child("Preview kept light for performance."))
+                        .tooltip(|_, cx| {
+                            cx.new(|_| Tip::note("Change it in Settings > Performance: Full quality playback")).into()
+                        }),
+                )
+            })
             .child(div().flex_1())
             .when(!narrow, |d| {
                 d.child(

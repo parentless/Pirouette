@@ -38,6 +38,11 @@ pub struct Submit;
 
 impl EventEmitter<Submit> for TextField {}
 
+/// Esc was pressed.
+pub struct Cancel;
+
+impl EventEmitter<Cancel> for TextField {}
+
 impl TextField {
     pub fn new(placeholder: &'static str, icon: Option<Icon>, back: FocusHandle, cx: &mut Context<Self>) -> Self {
         Self {
@@ -112,6 +117,7 @@ impl TextField {
             "escape" => {
                 self.set_text("", cx);
                 window.focus(&self.back);
+                cx.emit(Cancel);
             }
             "backspace" | "delete" => {
                 let range = if !self.sel.is_empty() {

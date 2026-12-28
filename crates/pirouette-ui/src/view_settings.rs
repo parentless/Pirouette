@@ -13,6 +13,7 @@ use crate::settings::{self, Hotkey, Pick};
 use crate::theme::*;
 use crate::update;
 use crate::view::TOP_H;
+use crate::view_color::wheel;
 use crate::view_side::Tip;
 use crate::widgets::{DROPDOWN_EXTRA, Look, Tnum, action, dropdown, segment_option, segmented, shorten, toggle};
 
@@ -64,8 +65,8 @@ const PARTS: [(Part, Icon, &str); 6] = [
     (Part::Video, Icon::Screen, "Video"),
     (Part::Audio, Icon::Loud, "Audio"),
     (Part::Clips, Icon::Folder, "Clips"),
-    (Part::Performance, Icon::Peak, "Performance"),
-    (Part::App, Icon::Gear, "App"),
+    (Part::Performance, Icon::Gauge, "Performance"),
+    (Part::App, Icon::Window, "App"),
 ];
 
 const SIDES: f32 = 26.0;
@@ -250,7 +251,7 @@ impl PirouetteApp {
                 cx,
             ),
             self.sound_row(now, cx),
-            self.switch_row("notifications", "Show a notification when a clip is saved", "Problems are always shown.", now, cx),
+            self.switch_row("notifications", "Show a notification when a clip is saved", "You'll still hear about it if something goes wrong.", now, cx),
         ])
     }
 
@@ -267,6 +268,13 @@ impl PirouetteApp {
                 "low_impact",
                 "Low-impact mode",
                 "Skips repeated frames and lowers the capture thread's priority. Lighter on your PC; recordings of still scenes can look less smooth.",
+                now,
+                cx,
+            ),
+            self.switch_row(
+                "full_quality_playback",
+                "Full quality playback",
+                "Plays clips in the editor as smooth and sharp as other video players do. When it's off, you get a lighter preview.",
                 now,
                 cx,
             ),
@@ -303,10 +311,10 @@ impl PirouetteApp {
 
     fn look_options(&mut self, now: Instant, cx: &mut Context<Self>) -> Div {
         let picked = Accent::from_key(&self.config.accent);
-        let swatches = Accent::ALL.into_iter().map(|accent| {
-            let on = accent == picked;
+        let choice = |i: usize, on: bool, name: &'static str| {
             div()
-                .id(("accent", accent as usize))
+                .id(("accent", i))
+                .relative()
                 .flex_none()
                 .p(px(3.))
                 .rounded(px(9.))
@@ -314,11 +322,26 @@ impl PirouetteApp {
                 .border_color(if on { c(TEXT) } else { ca(0, 0) })
                 .when(!on, |d| d.hover(|s| s.border_color(c(TRACK))))
                 .cursor_pointer()
+                .tooltip(move |_, cx| cx.new(|_| Tip::note(name)).into())
+        };
+        let ready = Accent::ALL.into_iter().enumerate().map(|(i, accent)| {
+            choice(i, accent == picked, accent.name())
                 .child(div().size(px(20.)).rounded(px(5.)).bg(swatch(accent)))
-                .tooltip(move |_, cx| cx.new(|_| Tip::note(accent.name())).into())
-                .on_click(cx.listener(move |this, _, _, cx| this.set_word("accent", accent.key(), cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_word("accent", &accent.key(), cx)))
         });
-        let swatches = div().flex_none().flex().gap(px(2.)).children(swatches);
+        let ready: Vec<_> = ready.collect();
+        let own = matches!(picked, Accent::Own(_));
+        let place = self.color_place.clone();
+        let own = choice(Accent::ALL.len(), own, "Any colour")
+            .child(canvas(move |b, _, _| place.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+            .child(
+                wheel(20., 5.)
+                    .relative()
+                    // What was picked, in the middle.
+                    .when(own, |d| d.child(div().absolute().top(px(4.)).left(px(4.)).size(px(12.)).rounded(px(3.)).bg(swatch(picked)))),
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.open_color(window, cx)));
+        let swatches = div().flex_none().flex().gap(px(2.)).children(ready).child(own);
         group("Look", "", [
             option("Colour", "The colour of this whole window.", self.narrow).child(swatches),
             option("Tray menu", "The colours of the menu on the tray icon.", self.narrow)

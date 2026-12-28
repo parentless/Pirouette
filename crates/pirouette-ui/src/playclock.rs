@@ -10,6 +10,17 @@ const COARSE_GAP: f64 = 1.0 / 31.0;
 /// slowly beats a picture that stands still.
 const MAX_LATE: f64 = 0.12;
 
+/// How far apart frames have to be to be shown. `best`: all that a monitor with
+/// this time between refreshes can show, and a good few more, as frames and
+/// refreshes hardly ever line up.
+pub fn gap(coarse: bool, best: bool, refresh: f64) -> f64 {
+    match (coarse, best) {
+        (true, _) => COARSE_GAP,
+        (_, true) => refresh * 0.45,
+        _ => MIN_GAP,
+    }
+}
+
 /// Decides which decoded frames are worth turning into pictures.
 pub struct Gate {
     last: f64,
@@ -21,8 +32,8 @@ impl Gate {
         Self { last: t }
     }
 
-    pub fn wants(&mut self, t: f64, coarse: bool) -> bool {
-        let wanted = t - self.last >= if coarse { COARSE_GAP } else { MIN_GAP };
+    pub fn wants(&mut self, t: f64, gap: f64) -> bool {
+        let wanted = t - self.last >= gap;
         if wanted {
             self.last = t;
         }
@@ -43,6 +54,11 @@ impl PlayClock {
     /// The frame at `t` is shown at `now`.
     pub fn start(now: f64, t: f64) -> Self {
         Self { zero: now - t, refresh: 1.0 / 60.0, ticked: now }
+    }
+
+    /// Time between refreshes. A guess for the first second.
+    pub fn refresh(&self) -> f64 {
+        self.refresh
     }
 
     /// Call at every refresh.
@@ -197,13 +213,24 @@ mod tests {
 
     #[test]
     fn the_gate_keeps_an_even_rhythm() {
-        let used = |fps: u32, coarse: bool| {
+        let count = |fps: u32, gap: f64| {
             let mut gate = Gate::after(0.0);
-            (1..=fps * 10).filter(|i| gate.wants(*i as f64 / fps as f64, coarse)).count() / 10
+            (1..=fps * 10).filter(|i| gate.wants(*i as f64 / fps as f64, gap)).count() as u32 / 10
         };
+        let used = |fps, coarse| count(fps, gap(coarse, false, 1.0 / 60.0));
         for (fps, wanted) in [(24, 24), (30, 30), (60, 60), (90, 90), (120, 60), (144, 72), (240, 80)] {
             assert_eq!(used(fps, false), wanted, "{fps} fps");
         }
         assert_eq!((used(60, true), used(30, true), used(120, true)), (30, 30, 30));
+        // At its best every frame counts, up to what the monitor can show.
+        for hz in [60, 100, 144, 165, 240] {
+            for fps in [24, 30, 60, 90, 120, 144, 165, 240, 360] {
+                let shown = count(fps, gap(false, true, 1.0 / hz as f64));
+                assert!(shown == fps || shown > hz, "{shown} of {fps} fps at {hz} Hz");
+                assert!(shown <= hz * 9 / 4, "{shown} of {fps} fps at {hz} Hz");
+            }
+        }
+        // Before the monitor is known, all of them.
+        assert_eq!(count(360, gap(false, true, 0.0)), 360);
     }
 }

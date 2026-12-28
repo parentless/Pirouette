@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Bounds, Context, CursorStyle, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point,
-    StyledImage, Window, canvas, div, img, linear_color_stop, linear_gradient, px, relative,
+    AnyElement, Bounds, Context, CursorStyle, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    Window, canvas, div, linear_color_stop, linear_gradient, px, relative,
 };
 
 use crate::app::PirouetteApp;
@@ -19,8 +19,8 @@ use crate::theme::*;
 use crate::timeline::{self, Grab};
 use crate::widgets::Tnum;
 
-/// Pictures aren't made wider than this, whatever the screen: 60 larger ones
-/// a second are too much for some PCs.
+/// Without full quality, pictures aren't made wider than this, whatever the
+/// screen: 60 larger ones a second are too much for some PCs.
 const MAX_W: u32 = 2560;
 /// The controls stay this long after the pointer last moved.
 const REST: Duration = Duration::from_secs(2);
@@ -67,7 +67,13 @@ impl PirouetteApp {
     pub fn set_full(&mut self, screen: Option<u32>, cx: &mut Context<Self>) {
         let Some(e) = self.editor.as_mut() else { return };
         e.release();
-        e.set_picture_width(screen.map_or(PREVIEW_W, |w| w.clamp(PREVIEW_W, MAX_W)));
+        match screen {
+            Some(w) if e.best => e.set_picture_width(w),
+            Some(w) => e.set_picture_width(w.clamp(PREVIEW_W, MAX_W)),
+            // Or as wide as the editor shows it, which that sees to.
+            None if !e.best => e.set_picture_width(PREVIEW_W),
+            None => {}
+        }
         self.full = screen.map(|_| Full {
             awake: true,
             moved: Instant::now(),
@@ -147,7 +153,7 @@ impl PirouetteApp {
             .cursor(if controls { CursorStyle::Arrow } else { CursorStyle::None })
             .on_click(cx.listener(|this, ev: &gpui::ClickEvent, window, cx| this.click_picture(ev, window, cx)));
         if let Some(frame) = e.frame.clone() {
-            screen = screen.child(img(frame).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Contain));
+            screen = screen.child(gfx::picture(frame, 0.).absolute().top_0().left_0().size_full());
         }
         if !controls {
             return Some(screen.into_any_element());

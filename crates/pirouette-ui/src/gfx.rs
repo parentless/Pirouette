@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, Corners, Global, Pixels, Point, RenderImage, Window, canvas, point, prelude::*, px, size,
+    App, Bounds, Corners, Global, ObjectFit, Pixels, Point, RenderImage, Window, canvas, point, prelude::*, px, size,
 };
 
 use crate::backend::Rgba;
@@ -148,6 +148,25 @@ pub fn paint_exact(
     let scale = window.scale_factor();
     let bounds = Bounds::new(snap(origin, scale), size(px((w as f32 - 0.25) / scale), px((h as f32 - 0.25) / scale)));
     let _ = window.paint_image(bounds, radii, img, 0, false);
+}
+
+/// A frame of a clip, as large as fits. One that was made for this very place
+/// goes there pixel by pixel, so it's as sharp as it can be.
+pub fn picture(img: Arc<RenderImage>, radius: f32) -> gpui::Canvas<()> {
+    canvas(
+        |_, _, _| {},
+        move |b, _, window, _| {
+            let scale = window.scale_factor();
+            let (size, radii) = (img.size(0), Corners::all(px(radius)));
+            let (w, h) = (size.width.0 as u32, size.height.0 as u32);
+            let near = |have: u32, room: Pixels| have.abs_diff((f32::from(room) * scale).round() as u32) <= 1;
+            if near(w, b.size.width) && near(h, b.size.height) {
+                paint_exact(window, b.origin, w, h, radii, img);
+            } else {
+                let _ = window.paint_image(ObjectFit::Contain.get_bounds(b, size), radii, img, 0, false);
+            }
+        },
+    )
 }
 
 /// Paint a generated texture of `w` x `h` device pixels at `origin`.

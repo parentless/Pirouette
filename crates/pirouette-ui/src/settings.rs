@@ -198,7 +198,7 @@ impl PirouetteApp {
         });
     }
 
-    fn save(&self, changes: Vec<(&'static str, String)>) {
+    pub fn save(&self, changes: Vec<(&'static str, String)>) {
         let _ = self.saver.send(changes);
     }
 
@@ -245,7 +245,7 @@ impl PirouetteApp {
     }
 
     /// `gpu_priority`, `theme`, `accent` or `video_format`.
-    pub fn set_word(&mut self, key: &'static str, value: &'static str, cx: &mut Context<Self>) {
+    pub fn set_word(&mut self, key: &'static str, value: &str, cx: &mut Context<Self>) {
         let field = match key {
             "theme" => &mut self.config.theme,
             "accent" => &mut self.config.accent,

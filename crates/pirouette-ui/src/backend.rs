@@ -14,7 +14,7 @@ use pirouette_core::discord::Plan;
 use pirouette_core::mp4::{Aac, Movie, Probe, Sound, TrimRange, TrimResult};
 use pirouette_core::settings::{AudioTrouble, Config, RecorderStatus};
 use pirouette_core::sound::{Action, Levels};
-pub use pirouette_media::{CompressJob, Playback, Rgba};
+pub use pirouette_media::{Bgra, CompressJob, Compressed, Playback, Rgba};
 
 use crate::recorder::{Devices, Hevc, Recorder};
 
@@ -217,7 +217,7 @@ pub fn thumbnail(path: &Path, max_width: u32) -> pirouette_media::Result<Rgba> {
     if is_demo() { demo::thumbnail(path, max_width) } else { pirouette_media::thumbnail(path, max_width) }
 }
 
-pub fn compress(job: &CompressJob, progress: &dyn Fn(f32), cancel: &AtomicBool) -> pirouette_media::Result<u64> {
+pub fn compress(job: &CompressJob, progress: &dyn Fn(f32), cancel: &AtomicBool) -> pirouette_media::Result<Compressed> {
     if is_demo() { demo::compress(job, progress, cancel) } else { pirouette_media::compress(job, progress, cancel) }
 }
 
@@ -269,12 +269,22 @@ pub enum PreviewHandle {
 }
 
 impl PreviewHandle {
-    pub fn open(path: &Path, max_width: u32) -> Result<Self, String> {
+    /// `best`: use the graphics card, for more and larger pictures.
+    pub fn open(path: &Path, max_width: u32, best: bool) -> Result<Self, String> {
         if is_demo() {
             let d = demo::probe(path).map_err(|e| e.to_string())?.duration_secs;
             return Ok(Self::Demo { path: path.into(), duration: d, next: 0.0, w: max_width });
         }
-        pirouette_media::Preview::open(path, max_width).map(Self::Real)
+        let open = if best { pirouette_media::Preview::open_on_card } else { pirouette_media::Preview::open };
+        open(path, max_width).map(Self::Real)
+    }
+
+    /// Whether the graphics card does the work, or else why not.
+    pub fn how(&self) -> Result<(), &str> {
+        match self {
+            Self::Real(p) => p.how(),
+            Self::Demo { .. } => Err("demo"),
+        }
     }
 
     pub fn set_max_width(&mut self, max_width: u32) {
@@ -284,18 +294,18 @@ impl PreviewHandle {
         }
     }
 
-    pub fn frame_at(&mut self, secs: f64) -> Result<Rgba, String> {
+    pub fn frame_at(&mut self, secs: f64) -> Result<Bgra, String> {
         match self {
             Self::Real(p) => p.frame_at(secs),
             Self::Demo { path, duration, next, w } => {
                 std::thread::sleep(Duration::from_millis(15));
                 *next = secs + 1.0 / 60.0;
-                Ok(demo::frame(path, secs, *duration, *w))
+                Ok(demo::frame(path, secs, *duration, *w).into())
             }
         }
     }
 
-    pub fn next_frame(&mut self, want: impl FnOnce(f64) -> bool) -> Result<Option<(f64, Option<Rgba>)>, String> {
+    pub fn next_frame(&mut self, want: impl FnOnce(f64) -> bool) -> Result<Option<(f64, Option<Bgra>)>, String> {
         match self {
             Self::Real(p) => p.next_frame(want),
             Self::Demo { path, duration, next, w } => {
@@ -304,7 +314,7 @@ impl PreviewHandle {
                 }
                 let t = *next;
                 *next += 1.0 / 60.0;
-                Ok(Some((t, want(t).then(|| demo::frame(path, t, *duration, *w)))))
+                Ok(Some((t, want(t).then(|| demo::frame(path, t, *duration, *w).into()))))
             }
         }
     }
@@ -525,7 +535,7 @@ mod demo {
         Rgba { width: w, height: h, pixels: px }
     }
 
-    pub fn compress(job: &CompressJob, progress: &dyn Fn(f32), cancel: &AtomicBool) -> pirouette_media::Result<u64> {
+    pub fn compress(job: &CompressJob, progress: &dyn Fn(f32), cancel: &AtomicBool) -> pirouette_media::Result<Compressed> {
         for i in 0..=40 {
             if cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
@@ -536,6 +546,6 @@ mod demo {
         let secs = (job.end - job.start).max(1.0);
         let size = ((job.video_bps + job.audio_bps) as f64 / 8.0 * secs * 0.99) as u64;
         File::create(&job.output).and_then(|f| f.set_len(size)).map_err(|e| e.to_string())?;
-        Ok(size)
+        Ok(Compressed { size, how: "demo".into() })
     }
 }

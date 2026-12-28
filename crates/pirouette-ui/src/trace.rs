@@ -1,6 +1,7 @@
-//! A tiny diagnostic log (`ui.log` next to the config) for playback problems.
-//! It only writes while a clip is playing, plus one line when the window
-//! opens, so it costs nothing the rest of the time.
+//! A tiny diagnostic log (`ui.log` next to the config) for problems with
+//! playing and compressing. It only writes while a clip is playing, a line per
+//! compressed one and one when the window opens, so it costs nothing the rest
+//! of the time.
 use std::io::Write;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};

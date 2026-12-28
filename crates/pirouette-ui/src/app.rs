@@ -30,6 +30,7 @@ use crate::search::{Submit, TextField};
 use crate::settings::{self, OpenPick, Pick, Recording};
 use crate::trace;
 use crate::update;
+use crate::view_color::ColorPick;
 use crate::view_full::Full;
 use crate::view_settings::Part;
 
@@ -148,6 +149,9 @@ pub struct PirouetteApp {
     pub pick: Option<OpenPick>,
     /// Where the buttons that open lists are on screen.
     pub pick_places: Rc<RefCell<HashMap<Pick, Bounds<Pixels>>>>,
+    /// Open while the window gets a colour of its own, and the button for it.
+    pub color: Option<ColorPick>,
+    pub color_place: Rc<Cell<Bounds<Pixels>>>,
     pub recording: Option<Recording>,
     /// For typing an app track.
     pub track_field: Entity<TextField>,
@@ -263,6 +267,8 @@ impl PirouetteApp {
             apps: Vec::new(),
             pick: None,
             pick_places: Rc::default(),
+            color: None,
+            color_place: Rc::default(),
             recording: None,
             track_field,
             entrance: Entrance { first_at: None, epoch: 0, epoch_at: None },
@@ -334,7 +340,7 @@ impl PirouetteApp {
     }
 
     /// Demo only: jump straight to a screen so it can be screenshotted
-    /// (`PIROUETTE_DEMO_STATE=settings|video|performance|app|menu|editor|trim|play|compress|search|hero`).
+    /// (`PIROUETTE_DEMO_STATE=settings|video|performance|app|colour|menu|editor|trim|play|best|compress|search|hero`).
     fn demo_state(&mut self, cx: &mut Context<Self>) {
         let Ok(state) = std::env::var("PIROUETTE_DEMO_STATE") else { return };
         cx.spawn(async move |this, cx| {
@@ -350,6 +356,11 @@ impl PirouetteApp {
                     ("app", _) => {
                         app.show_settings(cx);
                         app.show_part(Part::App, cx);
+                    }
+                    ("colour", _) => {
+                        app.show_settings(cx);
+                        app.show_part(Part::App, cx);
+                        app.demo_color(cx);
                     }
                     ("performance", _) => {
                         app.show_settings(cx);
@@ -394,7 +405,8 @@ impl PirouetteApp {
                         })
                         .detach();
                     }
-                    ("play", Some(p)) => {
+                    ("play" | "best", Some(p)) => {
+                        app.config.full_quality_playback = state == "best";
                         app.open_editor(&p, cx);
                         cx.spawn(async move |this, cx| {
                             cx.background_executor().timer(Duration::from_millis(1500)).await;
@@ -433,9 +445,21 @@ impl PirouetteApp {
         .detach();
     }
 
+    fn demo_color(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            let _ = cx.update(|cx| {
+                let window = cx.windows().first().copied()?;
+                window.update(cx, |_, window, cx| this.update(cx, |app, cx| app.open_color(window, cx))).ok()
+            });
+        })
+        .detach();
+    }
+
     /// The keyboard is in a text field.
     pub fn typing(&self, window: &Window, cx: &gpui::App) -> bool {
-        [&self.search, &self.track_field].iter().any(|f| f.read(cx).focus.is_focused(window))
+        let own = self.color.iter().flat_map(|p| &p.fields);
+        [&self.search, &self.track_field].into_iter().chain(own).any(|f| f.read(cx).focus.is_focused(window))
     }
 
     pub fn add_typed_track(&mut self, cx: &mut Context<Self>) {
@@ -982,7 +1006,7 @@ impl PirouetteApp {
         self.close_menu(false, cx);
         self.go_hover.clear();
         self.editor_scroll.set_offset(Default::default());
-        self.editor = Some(Editor::open(&self.tx, ver, clip));
+        self.editor = Some(Editor::open(&self.tx, ver, clip, self.config.full_quality_playback));
         cx.notify();
     }
 

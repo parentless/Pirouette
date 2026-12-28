@@ -2,9 +2,10 @@
 //! They're all written down in red. With another accent picked in the settings,
 //! [`tint`] turns each one, at the last moment, into its likeness in that colour.
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use gpui::{Rgba, rgb, rgba};
+use pirouette_core::settings;
 
 /// Sidebar.
 pub const SIDE: u32 = 0x090506;
@@ -68,7 +69,6 @@ pub const CLOSE: u32 = 0xc42b3a;
 
 /// The colour of the whole window, picked in the settings.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-#[repr(u8)]
 pub enum Accent {
     Red,
     Amber,
@@ -77,23 +77,45 @@ pub enum Accent {
     Purple,
     Pink,
     Grey,
+    /// Any colour, 0xRRGGBB.
+    Own(u32),
 }
 
 impl Accent {
+    /// The ready-made ones, in the order of `ACCENTS`.
     pub const ALL: [Accent; 7] =
         [Accent::Red, Accent::Amber, Accent::Green, Accent::Blue, Accent::Purple, Accent::Pink, Accent::Grey];
 
+    /// As a number: its place in `ALL`, or a colour with a mark above it.
+    fn code(self) -> u32 {
+        match self {
+            Accent::Own(rgb) => OWN | rgb,
+            _ => Self::ALL.iter().position(|a| *a == self).unwrap_or(0) as u32,
+        }
+    }
+
+    fn from_code(code: u32) -> Self {
+        if code & OWN != 0 { Accent::Own(code & 0xff_ffff) } else { Self::ALL[code as usize] }
+    }
+
     /// Its value in config.toml.
-    pub fn key(self) -> &'static str {
-        pirouette_core::settings::ACCENTS[self as usize]
+    pub fn key(self) -> String {
+        match self {
+            Accent::Own(rgb) => settings::format_color(rgb),
+            _ => settings::ACCENTS[self.code() as usize].into(),
+        }
     }
 
     pub fn name(self) -> &'static str {
-        ["Red", "Amber", "Green", "Blue", "Purple", "Pink", "Grey"][self as usize]
+        match self {
+            Accent::Own(_) => "Your own",
+            _ => ["Red", "Amber", "Green", "Blue", "Purple", "Pink", "Grey"][self.code() as usize],
+        }
     }
 
     pub fn from_key(key: &str) -> Self {
-        Self::ALL.into_iter().find(|a| a.key() == key).unwrap_or(Accent::Red)
+        let ready = settings::ACCENTS.iter().position(|k| *k == key).map(|i| Self::ALL[i]);
+        ready.or_else(|| settings::parse_color(key).map(Accent::Own)).unwrap_or(Accent::Red)
     }
 
     /// Hue in degrees, how much of the red's strength it has, and how much
@@ -107,19 +129,28 @@ impl Accent {
             Accent::Purple => (298.0, 1.0, 0.02),
             Accent::Pink => (350.0, 0.95, 0.05),
             Accent::Grey => (0.0, 0.0, 0.16),
+            Accent::Own(rgb) => {
+                let (red, own) = (to_oklab(RED), to_oklab(visible(rgb)));
+                let strength = own[1].hypot(own[2]) / red[1].hypot(red[2]);
+                // Stronger than the red, whole surfaces would glare.
+                (own[2].atan2(own[1]).to_degrees(), strength.min(1.0), own[0] - red[0])
+            }
         }
     }
 }
 
-static ACCENT: AtomicU8 = AtomicU8::new(0);
+/// Marks the code of an accent that isn't ready-made.
+const OWN: u32 = 1 << 24;
+
+static ACCENT: AtomicU32 = AtomicU32::new(0);
 
 pub fn accent() -> Accent {
-    Accent::ALL[ACCENT.load(Ordering::Relaxed) as usize]
+    Accent::from_code(ACCENT.load(Ordering::Relaxed))
 }
 
 /// Whether that's a change.
 pub fn set_accent(accent: Accent) -> bool {
-    ACCENT.swap(accent as u8, Ordering::Relaxed) != accent as u8
+    ACCENT.swap(accent.code(), Ordering::Relaxed) != accent.code()
 }
 
 /// A red-theme colour as it is in the picked one.
@@ -127,20 +158,20 @@ pub fn tint(v: u32) -> u32 {
     const SLOTS: usize = 128;
     thread_local! {
         /// The answers so far; the same few dozen colours come back all the time.
-        static KNOWN: [Cell<(u32, u8, u32)>; SLOTS] = const { [const { Cell::new((0, 0, 0)) }; SLOTS] };
+        static KNOWN: [Cell<(u32, u32, u32)>; SLOTS] = const { [const { Cell::new((0, 0, 0)) }; SLOTS] };
     }
-    let accent = accent();
-    if accent == Accent::Red {
-        return v;
+    let code = ACCENT.load(Ordering::Relaxed);
+    if code == 0 {
+        return v; // red
     }
     let slot = (v.wrapping_mul(0x9e37_79b1) >> 25) as usize;
     KNOWN.with(|known| {
         let (from, by, to) = known[slot].get();
-        if (from, by) == (v, accent as u8) {
+        if (from, by) == (v, code) {
             return to;
         }
-        let to = shade(v, accent);
-        known[slot].set((v, accent as u8, to));
+        let to = shade(v, Accent::from_code(code));
+        known[slot].set((v, code, to));
         to
     })
 }
@@ -151,18 +182,47 @@ pub fn shade(v: u32, accent: Accent) -> u32 {
     if accent == Accent::Red || matches!(v, DANGER | WARN | CLOSE | 0xffffff | 0x000000) {
         return v;
     }
+    if let (Accent::Own(rgb), RED) = (accent, v) {
+        return visible(rgb); // the very colour that was picked
+    }
     let (hue, strength, lighter) = accent.recipe();
     let [l, a, b] = to_oklab(v);
     let l = if matches!(v, RED | RED_HOVER) { (l + lighter).min(0.95) } else { l };
+    fit(l, a.hypot(b) * strength, hue)
+}
+
+/// The colour that's this light, as strong as a screen can show it: not every
+/// hue gets as strong as red.
+fn fit(light: f32, mut chroma: f32, hue: f32) -> u32 {
     let (sin, cos) = hue.to_radians().sin_cos();
-    let mut chroma = a.hypot(b) * strength;
-    // Screens can't show every hue as strongly as red.
     loop {
-        match from_oklab([l, chroma * cos, chroma * sin]) {
+        match from_oklab([light, chroma * cos, chroma * sin]) {
             Some(v) => return v,
             None => chroma *= 0.96,
         }
     }
+}
+
+/// `rgb`, or if it's too dark to see on the window, just light enough.
+fn visible(rgb: u32) -> u32 {
+    const LEAST: f32 = 3.0;
+    let [mut light, a, b] = to_oklab(rgb);
+    let mut v = rgb;
+    while contrast(v, MAIN) < LEAST {
+        light += 0.01;
+        v = fit(light, a.hypot(b), b.atan2(a).to_degrees());
+    }
+    v
+}
+
+/// WCAG's contrast ratio.
+fn contrast(a: u32, b: u32) -> f32 {
+    let light = |v: u32| {
+        let x = |shift: u32| (((v >> shift) & 0xff) as f32 / 255.0).powf(2.2);
+        0.2126 * x(16) + 0.7152 * x(8) + 0.0722 * x(0) + 0.05
+    };
+    let (a, b) = (light(a), light(b));
+    a.max(b) / a.min(b)
 }
 
 /// OKLab: how light a colour looks, and its hue and strength as a direction.
@@ -222,16 +282,6 @@ pub fn swatch(accent: Accent) -> Rgba {
 mod tests {
     use super::*;
 
-    /// WCAG's contrast ratio.
-    fn contrast(a: u32, b: u32) -> f32 {
-        let light = |v: u32| {
-            let x = |shift: u32| (((v >> shift) & 0xff) as f32 / 255.0).powf(2.2);
-            0.2126 * x(16) + 0.7152 * x(8) + 0.0722 * x(0) + 0.05
-        };
-        let (a, b) = (light(a), light(b));
-        a.max(b) / a.min(b)
-    }
-
     #[test]
     fn red_stays_as_it_was_drawn() {
         for v in [MAIN, RED, GO, SEL, TEXT, DIM, 0x123456] {
@@ -246,7 +296,11 @@ mod tests {
 
     #[test]
     fn every_accent_is_readable() {
-        for accent in Accent::ALL {
+        // The ready-made ones, and own ones from all over the cube.
+        let step = |i: u32| (i % 6) * 0x33;
+        let own = (0..216).map(|i| Accent::Own(step(i / 36) << 16 | step(i / 6) << 8 | step(i)));
+        for accent in Accent::ALL.into_iter().chain(own) {
+            let line = if matches!(accent, Accent::Own(_)) { 3.0 } else { 4.5 };
             let on = |text, back, least: f32| {
                 let ratio = contrast(shade(text, accent), shade(back, accent));
                 assert!(ratio >= least, "{accent:?}: {text:06x} on {back:06x} is {ratio:.1}");
@@ -255,7 +309,8 @@ mod tests {
             on(TEXT, SEL, 4.5);
             on(DIM, CARD, 4.5);
             on(DIM, MAIN, 4.5);
-            on(RED, MAIN, 4.5);
+            on(RED, MAIN, line);
+            on(RED_HOVER, MAIN, line);
             on(WARN, MAIN, 4.5);
             on(DANGER, MENU, 4.5);
         }
@@ -265,7 +320,7 @@ mod tests {
     fn accents_differ_and_leave_warnings_alone() {
         for (i, a) in Accent::ALL.into_iter().enumerate() {
             assert_eq!((shade(WARN, a), shade(DANGER, a), shade(CLOSE, a)), (WARN, DANGER, CLOSE));
-            assert_eq!(Accent::from_key(a.key()), a);
+            assert_eq!((Accent::from_key(&a.key()), Accent::from_code(a.code())), (a, a));
             for b in &Accent::ALL[i + 1..] {
                 assert_ne!(shade(RED, a), shade(RED, *b));
             }
@@ -273,5 +328,22 @@ mod tests {
         let grey = shade(SEL, Accent::Grey);
         assert_eq!((grey >> 16, (grey >> 8) & 0xff), (grey & 0xff, grey & 0xff));
         assert_eq!(Accent::from_key("plaid"), Accent::Red);
+    }
+
+    #[test]
+    fn an_own_colour_is_the_one_that_was_picked() {
+        for rgb in [0xff8800, 0x00ff7f, 0x12b5cb, 0xffffff, 0xff00ff, 0x808080] {
+            let own = Accent::from_key(&settings::format_color(rgb));
+            assert_eq!((own, shade(RED, own), Accent::from_code(own.code())), (Accent::Own(rgb), rgb, own));
+            assert_ne!(shade(RED_HOVER, own), rgb, "{rgb:06x} shows the pointer");
+        }
+        // Black can't be seen on black, and pure blue hardly.
+        let black = shade(RED, Accent::Own(0));
+        assert!(black != 0 && (black >> 16, (black >> 8) & 0xff) == (black & 0xff, black & 0xff), "{black:06x}");
+        let blue = shade(RED, Accent::Own(0x0000ff));
+        assert!(blue & 0xff > 0xf0 && blue >> 16 < 0x80 && (blue >> 8) & 0xff < 0x80, "{blue:06x}");
+        // White makes everything grey, not pink.
+        let grey = shade(SEL, Accent::Own(0xffffff));
+        assert_eq!((grey >> 16, (grey >> 8) & 0xff), (grey & 0xff, grey & 0xff));
     }
 }

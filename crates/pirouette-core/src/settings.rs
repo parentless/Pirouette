@@ -30,8 +30,21 @@ pub fn config_dir() -> PathBuf {
 /// with Nitro Basic (December 2026).
 pub const COMPRESS_SIZES: [u32; 6] = [8, 10, 20, 25, 50, 100];
 
-/// The window's colours to pick from.
+/// The window's ready-made colours. Any other is "#rrggbb".
 pub const ACCENTS: [&str; 7] = ["red", "amber", "green", "blue", "purple", "pink", "grey"];
+
+/// 0xRRGGBB of "#ff8800", in capitals or not, with or without the #.
+pub fn parse_color(text: &str) -> Option<u32> {
+    let text = text.trim();
+    let digits = text.strip_prefix('#').unwrap_or(text);
+    let hex = digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit());
+    hex.then(|| u32::from_str_radix(digits, 16).ok())?
+}
+
+/// The way config.toml has it.
+pub fn format_color(rgb: u32) -> String {
+    format!("#{rgb:06x}")
+}
 
 /// The recorder's audio bitrate per track, bits per second.
 const AUDIO_BPS: u64 = 192_000;
@@ -78,7 +91,7 @@ pub struct Config {
     pub notifications: bool,
     /// "system" | "light" | "dark": the tray icon's menu.
     pub theme: String,
-    /// One of `ACCENTS`: the window's colour.
+    /// The window's colour: one of `ACCENTS`, or "#rrggbb".
     pub accent: String,
     /// "low" | "normal" | "high": GPU scheduling priority of the capture thread.
     pub gpu_priority: String,
@@ -98,6 +111,9 @@ pub struct Config {
     pub less_video_memory: bool,
     /// Write the recorder's memory use to pirouette.log.
     pub log_memory: bool,
+    /// The editor plays every frame as sharp as the window shows it, on the
+    /// graphics card, instead of a lighter preview.
+    pub full_quality_playback: bool,
 }
 
 impl Default for Config {
@@ -124,6 +140,7 @@ impl Config {
             "tight_buffer" => &mut self.tight_buffer,
             "less_video_memory" => &mut self.less_video_memory,
             "log_memory" => &mut self.log_memory,
+            "full_quality_playback" => &mut self.full_quality_playback,
             _ => return None,
         })
     }
@@ -208,6 +225,7 @@ fn default_config(home: Option<String>) -> Config {
         tight_buffer: false,
         less_video_memory: false,
         log_memory: false,
+        full_quality_playback: false,
     }
 }
 
@@ -252,7 +270,7 @@ fn parse_config(cfg: &mut Config, text: &str) {
         match key {
             "save_folder" if !text.is_empty() => cfg.save_folder = PathBuf::from(text),
             "theme" if matches!(text.as_str(), "system" | "light" | "dark") => cfg.theme = text,
-            "accent" if ACCENTS.contains(&text.as_str()) => cfg.accent = text,
+            "accent" if ACCENTS.contains(&text.as_str()) || parse_color(&text).is_some() => cfg.accent = text,
             "video_format" if matches!(text.as_str(), "h264" | "hevc") => cfg.video_format = text,
             "gpu_priority" if matches!(text.as_str(), "low" | "normal" | "high") => cfg.gpu_priority = text,
             "system_audio_device" => cfg.system_audio_device = text,
@@ -609,6 +627,7 @@ mod tests {
             ("tight_buffer", "true".into()),
             ("less_video_memory", "true".into()),
             ("log_memory", "true".into()),
+            ("full_quality_playback", "true".into()),
         ];
         save_keys(&d, &updates).unwrap();
         let wanted = Config {
@@ -647,6 +666,7 @@ mod tests {
             tight_buffer: true,
             less_video_memory: true,
             log_memory: true,
+            full_quality_playback: true,
         };
         assert_eq!(load_config(&d), wanted);
         // Out of range is pulled back in; nonsense changes nothing.
@@ -654,6 +674,20 @@ mod tests {
         let c = load_config(&d);
         assert_eq!((c.fps, c.bitrate_mbps, c.microphone_volume, c.compress_mb, c.replay_seconds), (360, 1, 400, 1, 60));
         assert!(c.app_tracks.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_window_can_have_any_colour() {
+        assert_eq!(parse_color("#FF8800"), Some(0xff8800));
+        assert_eq!(parse_color(" 00ff7f "), Some(0x00ff7f));
+        assert_eq!(["#ff880", "#ff88000", "#ff88zz", "##ff880", "+ff880", "é1234", ""].map(parse_color), [None; 7]);
+        let d = tmp("colour");
+        save_keys(&d, &[("accent", format_color(0x0a8cff))]).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("config.toml")).unwrap(), "accent = \"#0a8cff\"\n");
+        assert_eq!(load_config(&d).accent, "#0a8cff");
+        std::fs::write(d.join("config.toml"), "accent = \"#nope\"\n").unwrap();
+        assert_eq!(load_config(&d).accent, "red");
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -58,6 +58,9 @@ pub struct Editor {
     tx: Tx,
     stop: Arc<AtomicBool>,
     player: Player,
+    /// Played at full quality, with pictures this wide if that was asked.
+    pub best: bool,
+    width: u32,
     opened: Instant,
     /// A refresh callback is on its way (see `follow_playback`).
     pub following: bool,
@@ -77,10 +80,10 @@ impl Drop for Editor {
 }
 
 impl Editor {
-    pub fn open(tx: &Tx, ver: u64, clip: ClipInfo) -> Self {
+    pub fn open(tx: &Tx, ver: u64, clip: ClipInfo, best: bool) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let duration = clip.duration_secs.max(0.0);
-        let mut player = Player::open(tx, ver, clip.path.clone());
+        let mut player = Player::open(tx, ver, clip.path.clone(), best);
         crate::trace::watchdog(stop.clone());
         let est_tx = jobs::spawn_estimator(tx, ver, clip.path.clone());
         jobs::probe(tx, ver, clip.path.clone());
@@ -107,6 +110,8 @@ impl Editor {
             tx: tx.clone(),
             stop,
             player,
+            best,
+            width: 0,
             opened: Instant::now(),
             following: false,
             est_tx,
@@ -185,6 +190,9 @@ impl Editor {
 
     /// How wide the pictures are made, in device pixels.
     pub fn set_picture_width(&mut self, width: u32) {
+        if std::mem::replace(&mut self.width, width) == width {
+            return;
+        }
         self.player.set_width(width);
         if !self.playing {
             self.player.seek(self.playhead);
@@ -363,7 +371,7 @@ mod tests {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let mut clip = backend::scan(std::path::Path::new("/nowhere")).pop().unwrap_or_else(|| crate::library::tests::clip("x"));
         clip.path = path.clone();
-        let mut e = Editor::open(&tx, 1, clip);
+        let mut e = Editor::open(&tx, 1, clip, false);
         e.on_probe(backend::probe(&path).unwrap());
         e
     }

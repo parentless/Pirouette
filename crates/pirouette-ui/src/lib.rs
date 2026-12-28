@@ -29,6 +29,7 @@ mod trouble;
 mod update;
 mod view;
 mod view_clips;
+mod view_color;
 mod view_editor;
 mod view_full;
 mod view_help;

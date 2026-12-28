@@ -22,6 +22,23 @@ pub struct Rgba {
     pub pixels: Vec<u8>,
 }
 
+/// The same with the bytes the way screens want them, always opaque.
+#[derive(Clone, Debug)]
+pub struct Bgra {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+impl From<Rgba> for Bgra {
+    fn from(Rgba { width, height, mut pixels }: Rgba) -> Self {
+        for px in pixels.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        Self { width, height, pixels }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, String>;
 
 /// A small picture of the clip (a frame about one second in), at most
@@ -64,6 +81,21 @@ impl Preview {
             Err("Windows only".into())
         }
     }
+    /// The same, but the graphics card decodes and scales, for pictures as large
+    /// and as many as the screen can show. Does without it if it has to.
+    pub fn open_on_card(path: &Path, max_width: u32) -> Result<Self> {
+        #[cfg(windows)]
+        return Ok(Self { inner: win::reader::VideoReader::open_on_card(path, max_width)? });
+        #[cfg(not(windows))]
+        Self::open(path, max_width)
+    }
+    /// Whether the graphics card does the work, or else why not.
+    pub fn how(&self) -> std::result::Result<(), &str> {
+        #[cfg(windows)]
+        return self.inner.how();
+        #[cfg(not(windows))]
+        Err("Windows only")
+    }
     pub fn duration_secs(&self) -> f64 {
         #[cfg(windows)]
         return self.inner.duration_secs();
@@ -78,7 +110,7 @@ impl Preview {
         let _ = max_width;
     }
     /// The frame shown at `secs`.
-    pub fn frame_at(&mut self, secs: f64) -> Result<Rgba> {
+    pub fn frame_at(&mut self, secs: f64) -> Result<Bgra> {
         #[cfg(windows)]
         return self.inner.frame_at(secs);
         #[cfg(not(windows))]
@@ -89,7 +121,7 @@ impl Preview {
     }
     /// The next frame's time, and its picture if `want` says so for that
     /// time (making one costs more than decoding on). None at the end.
-    pub fn next_frame(&mut self, want: impl FnOnce(f64) -> bool) -> Result<Option<(f64, Option<Rgba>)>> {
+    pub fn next_frame(&mut self, want: impl FnOnce(f64) -> bool) -> Result<Option<(f64, Option<Bgra>)>> {
         #[cfg(windows)]
         return self.inner.next_frame(want);
         #[cfg(not(windows))]
@@ -113,12 +145,21 @@ pub struct CompressJob {
     pub audio_bps: u32,
 }
 
-/// Re-encode to H.264 (hardware encoder when available, software fallback)
-/// at the planned bitrate and write `output`. Resolution and frame rate stay
-/// as they are unless the bitrate is too low for them. Reports progress 0.0..=1.0. Stops early (deleting the partial
-/// file, returning Err("cancelled")) when `cancel` is set. Returns the final
-/// file size in bytes.
-pub fn compress(job: &CompressJob, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<u64> {
+#[derive(Clone, Debug)]
+pub struct Compressed {
+    /// Of the file, in bytes.
+    pub size: u64,
+    /// Which hardware did it and how long it took, for the log.
+    pub how: String,
+}
+
+/// Re-encode to H.264 at the planned bitrate and write `output`: on the
+/// graphics card if possible, else on the processor. Resolution and frame rate
+/// stay as they are unless the bitrate is too low for them. Reports progress
+/// 0.0..=1.0. Stops early (deleting the partial file, returning
+/// Err("cancelled")) when `cancel` is set. Only an error's first line is worth
+/// showing: the ones after it say what else was tried.
+pub fn compress(job: &CompressJob, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<Compressed> {
     #[cfg(windows)]
     return win::compress::compress(job, progress, cancel);
     #[cfg(not(windows))]

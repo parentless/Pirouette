@@ -1,17 +1,20 @@
 //! Thumbnails and the editor preview: an IMFSourceReader that decodes the
 //! first video stream, and a CPU box-filter downscale to RGBA for the frames
 //! that are shown. The decoder's own NV12 is used as it is: having the reader
-//! turn every full-size frame into RGB can take longer than playing it.
+//! turn every full-size frame into RGB can take longer than playing it. For the
+//! best quality, the graphics card does both instead.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, Interface};
 
+use super::gpu::{Gpu, Viewer};
 use super::{MfGuard, ctx, ensure_com, unpack, wide};
-use crate::Rgba;
+use crate::{Bgra, Rgba};
 use crate::pure::{self, HNS_PER_SEC, Nv12Layout, Yuv};
 
 pub const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -20,8 +23,23 @@ pub const ALL: u32 = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
 pub const MEDIA_SOURCE: u32 = MF_SOURCE_READER_MEDIASOURCE.0 as u32;
 
 /// Open `path` with MF's video processing enabled (colour conversion and
-/// deinterlacing inside the reader, so we can ask for RGB32 / NV12).
+/// deinterlacing inside the reader, so we can ask for RGB32 / NV12). That's done
+/// by the processor, and so is the decoding.
 pub fn open_reader(path: &Path) -> Result<IMFSourceReader, String> {
+    open_with(path, |attrs| {
+        unsafe { attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1) }.map_err(ctx("set ENABLE_VIDEO_PROCESSING"))
+    })
+}
+
+/// Open `path` to be decoded by the graphics card, into its own memory. Gives
+/// only what the decoder does: NV12 for all but 10-bit video.
+pub fn open_reader_on(path: &Path, card: &IMFDXGIDeviceManager) -> Result<IMFSourceReader, String> {
+    open_with(path, |attrs| {
+        unsafe { attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, card) }.map_err(ctx("set SOURCE_READER_D3D_MANAGER"))
+    })
+}
+
+fn open_with(path: &Path, set: impl FnOnce(&IMFAttributes) -> Result<(), String>) -> Result<IMFSourceReader, String> {
     if !path.is_file() {
         return Err(format!("input file not found: {}", path.display()));
     }
@@ -29,7 +47,7 @@ pub fn open_reader(path: &Path) -> Result<IMFSourceReader, String> {
         let mut attrs = None;
         MFCreateAttributes(&mut attrs, 2).map_err(ctx("MFCreateAttributes"))?;
         let attrs = attrs.ok_or("MFCreateAttributes returned nothing")?;
-        attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1).map_err(ctx("set ENABLE_VIDEO_PROCESSING"))?;
+        set(&attrs)?;
         let url = wide(path);
         MFCreateSourceReaderFromURL(windows::core::PCWSTR(url.as_ptr()), &attrs)
             .map_err(|e| super::hr(&format!("open {} with IMFSourceReader", path.display()), e))
@@ -264,7 +282,21 @@ pub struct VideoReader {
     pixels: Pixels,
     max_width: u32,
     duration: i64,
+    path: PathBuf,
+    /// When the last frame that was read is shown.
+    at: i64,
+    /// Set while the graphics card does the work.
+    card: Option<Card>,
+    /// Why it doesn't, if it was meant to.
+    why_not: Option<String>,
     _mf: MfGuard,
+}
+
+/// The graphics card, at work for one reader.
+struct Card {
+    gpu: Gpu,
+    /// With the size of its pictures.
+    viewer: Option<(Viewer, (u32, u32))>,
 }
 
 /// Most frames `frame_at` will decode and discard looking for its target.
@@ -272,9 +304,37 @@ const MAX_SKIPPED_FRAMES: usize = 4000;
 
 impl VideoReader {
     pub fn open(path: &Path, max_width: u32) -> Result<Self, String> {
+        Self::open_with(path, max_width, None)
+    }
+
+    /// Decode and scale on the graphics card, or without it if it can't.
+    pub fn open_on_card(path: &Path, max_width: u32) -> Result<Self, String> {
+        Self::open_on(path, max_width, D3D_DRIVER_TYPE_HARDWARE).or_else(|why| {
+            let mut r = Self::open(path, max_width)?;
+            r.why_not = Some(why);
+            Ok(r)
+        })
+    }
+
+    fn open_on(path: &Path, max_width: u32, kind: D3D_DRIVER_TYPE) -> Result<Self, String> {
         ensure_com();
         let mf = MfGuard::acquire()?;
-        let reader = open_reader(path)?;
+        let mut r = Self::open_with(path, max_width, Some(Gpu::open(kind)?))?;
+        drop(mf);
+        // Some things only fail once there's a picture to make.
+        let Some((_, _, s)) = r.read()? else { return Err("no video frame".into()) };
+        r.view(&s)?;
+        seek(&r.reader, 0)?;
+        Ok(r)
+    }
+
+    fn open_with(path: &Path, max_width: u32, gpu: Option<Gpu>) -> Result<Self, String> {
+        ensure_com();
+        let mf = MfGuard::acquire()?;
+        let reader = match &gpu {
+            Some(gpu) => open_reader_on(path, &gpu.manager)?,
+            None => open_reader(path)?,
+        };
         unsafe {
             reader.SetStreamSelection(ALL, false).map_err(ctx("deselect all streams"))?;
             reader
@@ -282,11 +342,12 @@ impl VideoReader {
                 .map_err(|e| super::hr(&format!("select the video stream (is there one in {}?)", path.display()), e))?;
         }
         let t = request_video_type(&reader, &MFVideoFormat_NV12)
-            .or_else(|_| request_video_type(&reader, &MFVideoFormat_RGB32))?;
+            .or_else(|e| if gpu.is_some() { Err(e) } else { request_video_type(&reader, &MFVideoFormat_RGB32) })?;
         let info = VideoInfo::from_type(&t)?;
         let pixels = Pixels::from_type(&t, &info);
         let duration = duration_hns(&reader);
-        Ok(Self { reader, info, pixels, max_width, duration, _mf: mf })
+        let card = gpu.map(|gpu| Card { gpu, viewer: None });
+        Ok(Self { reader, info, pixels, max_width, duration, path: path.into(), at: 0, card, why_not: None, _mf: mf })
     }
 
     pub fn set_max_width(&mut self, max_width: u32) {
@@ -314,10 +375,14 @@ impl VideoReader {
                 let t = unsafe { self.reader.GetCurrentMediaType(VIDEO) }.map_err(ctx("GetCurrentMediaType after type change"))?;
                 self.info = VideoInfo::from_type(&t)?;
                 self.pixels = Pixels::from_type(&t, &self.info);
+                if let Some(card) = self.card.as_mut() {
+                    card.viewer = None;
+                }
             }
             if let Some(s) = sample {
                 let t = unsafe { s.GetSampleTime() }.unwrap_or(ts);
                 let d = unsafe { s.GetSampleDuration() }.ok().filter(|d| *d > 0).unwrap_or_else(|| self.info.frame_duration());
+                self.at = t;
                 return Ok(Some((t, d, s)));
             }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
@@ -330,13 +395,55 @@ impl VideoReader {
         sample_to_rgba(sample, &self.info, self.pixels, self.max_width)
     }
 
-    /// The frame on screen at `secs`.
-    pub fn frame_at(&mut self, secs: f64) -> Result<Rgba, String> {
+    /// Whether the graphics card does the work, or why it doesn't if it was
+    /// meant to.
+    pub fn how(&self) -> Result<(), &str> {
+        if self.card.is_some() { Ok(()) } else { Err(self.why_not.as_deref().unwrap_or("not asked to")) }
+    }
+
+    /// A picture for the window.
+    fn view(&mut self, sample: &IMFSample) -> Result<Bgra, String> {
+        let Some(card) = self.card.as_mut() else { return Ok(self.convert(sample)?.into()) };
+        let Pixels::Nv12 { width, height, yuv } = self.pixels else { return Err("the graphics card gave no NV12".into()) };
+        let size = pure::target_size(width, height, self.max_width);
+        if card.viewer.as_ref().is_none_or(|(_, s)| *s != size) {
+            card.viewer = Some((Viewer::new(&card.gpu, &self.info, yuv, size)?, size));
+        }
+        let Some((viewer, _)) = card.viewer.as_mut() else { unreachable!() };
+        viewer.view(sample, &self.info, (width, height))
+    }
+
+    /// The graphics card stopped working (a driver update does that): go on
+    /// without it. If it wasn't in use, `why` is the caller's to report.
+    fn leave_card(&mut self, why: String) -> Result<(), String> {
+        if self.card.is_none() {
+            return Err(why);
+        }
+        let mut new = Self::open(&self.path, self.max_width)?;
+        (new.at, new.why_not) = (self.at, Some(why));
+        *self = new;
+        Ok(())
+    }
+
+    /// The picture on screen at `secs`.
+    pub fn frame_at(&mut self, secs: f64) -> Result<Bgra, String> {
         ensure_com();
         let mut target = pure::secs_to_hns(secs);
         if self.duration > 0 {
             target = target.min(self.duration - 1).max(0);
         }
+        match self.sample_at(target).and_then(|s| self.view(&s)) {
+            Err(why) => {
+                self.leave_card(why)?;
+                let s = self.sample_at(target)?;
+                self.view(&s)
+            }
+            done => done,
+        }
+    }
+
+    /// The frame on screen at `target`.
+    fn sample_at(&mut self, target: i64) -> Result<IMFSample, String> {
         seek(&self.reader, target)?;
         let mut last: Option<IMFSample> = None;
         for _ in 0..MAX_SKIPPED_FRAMES {
@@ -344,26 +451,42 @@ impl VideoReader {
                 None => break,
                 Some((t, d, s)) => {
                     if t + d > target {
-                        return self.convert(&s);
+                        return Ok(s);
                     }
                     last = Some(s);
                 }
             }
         }
-        match last {
-            Some(s) => self.convert(&s),
-            None => Err(format!("no video frame at {secs:.3}s")),
-        }
+        last.ok_or_else(|| format!("no video frame at {:.3}s", pure::hns_to_secs(target)))
     }
 
     /// The next frame's time in seconds, and its picture if `want` says so
     /// for that time. None at the end.
-    pub fn next_frame(&mut self, want: impl FnOnce(f64) -> bool) -> Result<Option<(f64, Option<Rgba>)>, String> {
+    pub fn next_frame(&mut self, want: impl FnOnce(f64) -> bool) -> Result<Option<(f64, Option<Bgra>)>, String> {
         ensure_com();
-        let Some((t, _, s)) = self.read()? else { return Ok(None) };
-        let t = pure::hns_to_secs(t);
-        let picture = if want(t) { Some(self.convert(&s)?) } else { None };
-        Ok(Some((t, picture)))
+        let next = match self.read() {
+            Err(why) => {
+                let last = self.at;
+                self.leave_card(why)?;
+                self.sample_at(last)?;
+                self.read()?
+            }
+            Ok(next) => next,
+        };
+        let Some((at, _, s)) = next else { return Ok(None) };
+        let t = pure::hns_to_secs(at);
+        if !want(t) {
+            return Ok(Some((t, None)));
+        }
+        let picture = match self.view(&s) {
+            Err(why) => {
+                self.leave_card(why)?;
+                let s = self.sample_at(at)?;
+                self.view(&s)?
+            }
+            Ok(p) => p,
+        };
+        Ok(Some((t, Some(picture))))
     }
 
     /// First frame delivered after seeking near `secs` (no pre-roll skipping).
@@ -385,4 +508,51 @@ pub fn thumbnail(path: &Path, max_width: u32) -> Result<Rgba, String> {
         }
     }
     r.first_frame_near(0.0).map_err(|e| format!("thumbnail of {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+
+    fn far(a: &Bgra, b: &Bgra) -> f64 {
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        let sum: u64 = a.pixels.iter().zip(&b.pixels).map(|(a, b)| a.abs_diff(*b) as u64).sum();
+        sum as f64 / a.pixels.len() as f64
+    }
+
+    /// Windows' software graphics card stands in for a real one. Then it's
+    /// taken away in the middle of the clip.
+    #[test]
+    fn the_card_shows_the_same_frames_and_can_be_lost() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/quarters.mp4");
+        let mut card = match VideoReader::open_on(&path, 640, D3D_DRIVER_TYPE_WARP) {
+            Ok(r) => r,
+            Err(e) => return eprintln!("SKIPPED, the software graphics can't play clips: {e}"),
+        };
+        let mut plain = VideoReader::open(&path, 640).unwrap();
+        assert!(card.how().is_ok() && plain.how().is_err());
+        for t in [0.0, 0.5, 0.2] {
+            let d = far(&card.frame_at(t).unwrap(), &plain.frame_at(t).unwrap());
+            assert!(d < 4.0, "{t}: {d} away");
+        }
+        let mut n = 0;
+        loop {
+            if n == 5 {
+                card.leave_card("taken away".into()).unwrap();
+                card.sample_at(card.at).unwrap();
+            }
+            let (a, b) = (card.next_frame(|_| true).unwrap(), plain.next_frame(|_| true).unwrap());
+            let (Some((t, Some(a))), Some((u, Some(b)))) = (&a, &b) else {
+                assert!(a.is_none() && b.is_none());
+                break;
+            };
+            assert_eq!(t, u);
+            let d = far(a, b);
+            assert!(d < 4.0, "{t}: {d} away");
+            n += 1;
+        }
+        assert!(n > 10, "{n} frames");
+        assert_eq!(card.how(), Err("taken away"));
+    }
 }

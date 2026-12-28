@@ -15,7 +15,7 @@ use pirouette_core::sound::Levels;
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 
-use crate::backend::{self, CompressJob, PreviewHandle, Rgba};
+use crate::backend::{self, Bgra, CompressJob, PreviewHandle, Rgba};
 use crate::editor::Plan;
 use crate::msg::{Finished, Msg, SaveKind};
 use crate::platform;
@@ -66,14 +66,12 @@ pub fn latest_worker<T: Send + 'static>(mut f: impl FnMut(T) + Send + 'static) -
     tx
 }
 
-/// Straight RGBA from the media layer to a GPUI image (which wants BGRA).
-pub fn to_image(rgba: Rgba) -> Option<Arc<RenderImage>> {
-    let Rgba { width, height, mut pixels } = rgba;
+/// A picture from the media layer as a GPUI image, which has the bytes of BGRA
+/// whatever the type is called.
+pub fn to_image(picture: impl Into<Bgra>) -> Option<Arc<RenderImage>> {
+    let Bgra { width, height, pixels } = picture.into();
     if pixels.len() != (width as usize) * (height as usize) * 4 || width == 0 {
         return None;
-    }
-    for px in pixels.chunks_exact_mut(4) {
-        px.swap(0, 2);
     }
     let buf = RgbaImage::from_raw(width, height, pixels)?;
     Some(Arc::new(RenderImage::new(vec![Frame::new(buf)])))
@@ -226,8 +224,12 @@ fn compress_flow(tx: &Tx, req: &CompressReq, cancel: &AtomicBool) -> Result<Fini
                 note: note.clone(),
             });
         };
-        let reported = backend::compress(&job, &report, cancel)?;
-        let mut size = std::fs::metadata(&made).map(|m| m.len()).unwrap_or(reported);
+        let done = backend::compress(&job, &report, cancel).map_err(|e| {
+            crate::trace::log(&format!("compress: {e}"));
+            e.lines().next().unwrap_or_default().to_string()
+        })?;
+        crate::trace::log(&format!("compress: {} s of video {}", req.duration.round(), done.how));
+        let mut size = std::fs::metadata(&made).map(|m| m.len()).unwrap_or(done.size);
         let mut file = &made;
         let joined = backend::temp_path(&made);
         if let Some((aac, _)) = &sound {
@@ -266,7 +268,7 @@ fn finish(made: &Path, output: PathBuf, size: u64, lossless: bool) -> Result<Fin
 /// Fills the timeline strip with evenly spaced frames, left to right.
 pub fn spawn_strip(tx: &Tx, ver: u64, path: PathBuf, duration: f64, n: usize, stop: Arc<AtomicBool>) {
     spawn(tx, "strip", move |tx| {
-        let Ok(mut pv) = PreviewHandle::open(&path, 160) else { return };
+        let Ok(mut pv) = PreviewHandle::open(&path, 160, false) else { return };
         for (i, t) in crate::timeline::strip_times(duration, n).into_iter().enumerate() {
             if stop.load(Ordering::Relaxed) {
                 return;

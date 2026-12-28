@@ -1,27 +1,27 @@
 //! Re-encode a clip (trimmed) to H.264 + AAC: IMFSourceReader (decode) ->
-//! IMFSinkWriter (MPEG-4). Hardware encoder first, software fallback.
+//! IMFSinkWriter (MPEG-4). All of it on the graphics card if possible, see
+//! `Way`.
 //!
-//! Decoded frames are copied into buffers of our own on the way. The decoder
+//! Decoded frames are copied into pictures of our own on the way. The decoder
 //! announces a new format with its first frame (1080p comes out as 1088 rows
 //! plus a note on which part to show), which an encoder that's already set up
 //! can't follow. The copy leaves out the padding, and makes the picture
 //! smaller when the bitrate is too low for the full size.
 
+use std::cell::Cell;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
-use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::Interface;
 
+use super::gpu::{Fitter, Gpu};
 use super::reader::{self, AUDIO, Unlock1D, VIDEO, VideoInfo};
 use super::{MfGuard, ctx, ensure_com, hr, pack, wide};
-use crate::CompressJob;
 use crate::pure::{self, HNS_PER_SEC, Shape, Thin, Window};
+use crate::{CompressJob, Compressed};
 
 /// How an attempt failed.
 enum Fail {
@@ -41,13 +41,29 @@ impl Fail {
     }
 }
 
+/// Who does the work, fastest first. Each is there for when the one before
+/// fails: drivers differ, and a clip that compresses slowly beats an error.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Encoder {
+enum Way {
+    /// The graphics card, start to finish.
+    Card,
+    /// The processor decodes, the graphics card encodes.
     Hardware,
+    /// The processor, start to finish.
     Software,
 }
 
-pub fn compress(job: &CompressJob, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<u64, String> {
+impl Way {
+    fn name(self) -> &'static str {
+        match self {
+            Way::Card => "all on the graphics card",
+            Way::Hardware => "encoding on the graphics card",
+            Way::Software => "all on the processor",
+        }
+    }
+}
+
+pub fn compress(job: &CompressJob, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<Compressed, String> {
     ensure_com();
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
@@ -65,31 +81,37 @@ pub fn compress(job: &CompressJob, progress: &dyn Fn(f32), cancel: &AtomicBool) 
     }
     let _mf = MfGuard::acquire()?;
 
-    let mut hw_error = None;
-    for enc in [Encoder::Hardware, Encoder::Software] {
-        let result = attempt(job, enc, progress, cancel);
+    // Another way starts over, but the bar doesn't go back.
+    let furthest = Cell::new(0.0);
+    let progress = |p: f32| {
+        if p > furthest.get() {
+            furthest.set(p);
+            progress(p);
+        }
+    };
+    let mut failed = String::new();
+    for way in [Way::Card, Way::Hardware, Way::Software] {
+        let began = Instant::now();
+        let result = attempt(job, way, &progress, cancel);
         if result.is_err() {
             // The writer is gone by now (dropped inside `attempt`).
             remove_partial(&job.output);
         }
-        match result {
-            Ok(size) => {
+        let why = match result {
+            Ok((size, what)) => {
                 progress(1.0);
-                return Ok(size);
+                let took = began.elapsed().as_secs_f64();
+                return Ok(Compressed { size, how: format!("{}, {what}, in {took:.1} s{failed}", way.name()) });
             }
             Err(Fail::Cancelled) => return Err("cancelled".into()),
-            Err(Fail::Fatal(m)) => return Err(m),
-            Err(Fail::Retry(m)) => {
-                if enc == Encoder::Software {
-                    return Err(match hw_error {
-                        Some(h) => format!("{m} (hardware encoder had failed first: {h})"),
-                        None => m,
-                    });
-                }
-                eprintln!("{m}; trying the software encoder");
-                hw_error = Some(m);
-            }
+            // On the card, a clip it can't read may still work without.
+            Err(Fail::Fatal(m)) if way != Way::Card => return Err(m + &failed),
+            Err(Fail::Fatal(m) | Fail::Retry(m)) => m,
+        };
+        if way == Way::Software {
+            return Err(why + &failed);
         }
+        failed += &format!("\n  failed {}: {why}", way.name());
     }
     Err("compress: no encoder available".into())
 }
@@ -151,8 +173,17 @@ impl Track {
     }
 }
 
-fn attempt(job: &CompressJob, enc: Encoder, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<u64, Fail> {
-    let reader = reader::open_reader(&job.input).map_err(Fail::Fatal)?;
+/// The file's size, and what there is to say about how it was made.
+fn attempt(job: &CompressJob, way: Way, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<(u64, String), Fail> {
+    let gpu = match way {
+        Way::Card | Way::Hardware => Some(Gpu::open(D3D_DRIVER_TYPE_HARDWARE).map_err(Fail::Retry)?),
+        Way::Software => None,
+    };
+    let reader = match &gpu {
+        Some(gpu) if way == Way::Card => reader::open_reader_on(&job.input, &gpu.manager),
+        _ => reader::open_reader(&job.input),
+    }
+    .map_err(Fail::Fatal)?;
     unsafe {
         reader.SetStreamSelection(reader::ALL, false).map_err(Fail::src("deselect all streams"))?;
         reader.SetStreamSelection(VIDEO, true).map_err(Fail::src("select the video stream (does the clip have one?)"))?;
@@ -210,7 +241,13 @@ fn attempt(job: &CompressJob, enc: Encoder, progress: &dyn Fn(f32), cancel: &Ato
     // Output.
     let _ = std::fs::remove_file(&job.output);
     let picture = picture_type(&vtype, &source, video.visible, shape)?;
-    let sink = Sink::create(job, enc, &picture, &source, shape, atype.as_ref())?;
+    let sink = Sink::create(job, way, gpu.as_ref(), &picture, &source, shape, atype.as_ref())?;
+    let mut pictures = match &gpu {
+        Some(gpu) if way == Way::Card => {
+            Pictures::OnCard(Fitter::new(gpu, &source, &picture, (shape.width, shape.height)).map_err(Fail::Retry)?)
+        }
+        _ => Pictures::InMemory(Queue::new(pure::nv12_size(shape.width, shape.height))),
+    };
 
     video.sink_index = sink.video_index;
     let mut tracks = vec![video];
@@ -219,7 +256,7 @@ fn attempt(job: &CompressJob, enc: Encoder, progress: &dyn Fn(f32), cancel: &Ato
         tracks.push(Track { sink_index: idx, rate, block_align: (ch * bits / 8).max(1), ..Track::new(false) });
     }
 
-    let pump = pump(&reader, &sink.writer, &mut tracks, &range, shape, progress, cancel);
+    let pump = pump(&reader, &sink.writer, &mut tracks, &range, shape, &mut pictures, progress, cancel);
     // Always finalize once writing began (flushes the encoders, closes the file).
     let fin = unsafe { sink.writer.Finalize() };
     let frames = pump?;
@@ -227,9 +264,14 @@ fn attempt(job: &CompressJob, enc: Encoder, progress: &dyn Fn(f32), cancel: &Ato
     if frames == 0 {
         return Err(Fail::Fatal("compress: no video frames in the selected range".into()));
     }
+    let mut what = format!("{frames} frames of {}x{}, encoder: {}", shape.width, shape.height, sink.encoder());
+    if matches!(&pictures, Pictures::OnCard(f) if f.uploaded() > 0) {
+        what += ", decoded on the processor";
+    }
     drop(sink);
     drop(reader);
-    std::fs::metadata(&job.output).map(|m| m.len()).map_err(|e| Fail::Fatal(format!("compress: can't read the output size: {e}")))
+    let size = std::fs::metadata(&job.output).map(|m| m.len()).map_err(|e| Fail::Fatal(format!("compress: can't read the output size: {e}")))?;
+    Ok((size, what))
 }
 
 /// The frames as we hand them to the encoder: NV12 without padding.
@@ -265,9 +307,57 @@ fn picture_type(source: &IMFMediaType, info: &VideoInfo, visible: (u32, u32), sh
     }
 }
 
-/// A copy of a decoded frame as `picture_type` describes it.
-fn picture(sample: &IMFSample, track: &Track, shape: Shape, at: i64) -> Result<IMFSample, Fail> {
-    let info = track.layout.as_ref().ok_or_else(|| Fail::Fatal("a frame came without a format".into()))?;
+/// Where the encoder's pictures are made.
+enum Pictures {
+    OnCard(Fitter),
+    InMemory(Queue),
+}
+
+impl Pictures {
+    /// A copy of a decoded frame as `picture_type` describes it. Waits if the
+    /// encoder is far behind.
+    fn next(
+        &mut self,
+        sample: &IMFSample,
+        track: &Track,
+        shape: Shape,
+        at: i64,
+        writer: &IMFSinkWriter,
+        cancel: &AtomicBool,
+    ) -> Result<IMFSample, Fail> {
+        let info = track.layout.as_ref().ok_or_else(|| Fail::Fatal("a frame came without a format".into()))?;
+        let new = match self {
+            Pictures::InMemory(queue) => {
+                let new = picture_in_memory(sample, info, track.visible, shape)?;
+                queue.wait(writer, track.sink_index, cancel);
+                new
+            }
+            Pictures::OnCard(fitter) => {
+                let began = Instant::now();
+                loop {
+                    if let Some(new) = fitter.fit(sample, info, track.visible).map_err(Fail::Retry)? {
+                        break new;
+                    }
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(Fail::Cancelled);
+                    }
+                    if began.elapsed() > Duration::from_secs(10) {
+                        return Err(Fail::Retry("the encoder stalled for 10 s".into()));
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        let lasts = track.thin.duration().or(unsafe { sample.GetSampleDuration() }.ok().filter(|d| *d > 0));
+        unsafe {
+            new.SetSampleTime(at).map_err(Fail::src("IMFSample::SetSampleTime"))?;
+            new.SetSampleDuration(lasts.unwrap_or_else(|| info.frame_duration())).map_err(Fail::src("IMFSample::SetSampleDuration(video)"))?;
+        }
+        Ok(new)
+    }
+}
+
+fn picture_in_memory(sample: &IMFSample, info: &VideoInfo, visible: (u32, u32), shape: Shape) -> Result<IMFSample, Fail> {
     let size = pure::nv12_size(shape.width, shape.height);
     unsafe {
         let buffer = MFCreateMemoryBuffer(size as u32).map_err(Fail::src("MFCreateMemoryBuffer(video)"))?;
@@ -283,17 +373,13 @@ fn picture(sample: &IMFSample, track: &Track, shape: Shape, at: i64) -> Result<I
             std::ptr::write_bytes(p, 0, size);
             let out = std::slice::from_raw_parts_mut(p, size);
             reader::with_nv12(sample, info, |src, layout| {
-                pure::nv12_fit(src, layout, track.visible, (shape.width, shape.height), out)
+                pure::nv12_fit(src, layout, visible, (shape.width, shape.height), out)
             })
             .map_err(Fail::Fatal)?;
         }
         buffer.SetCurrentLength(size as u32).map_err(Fail::src("IMFMediaBuffer::SetCurrentLength(video)"))?;
         let new = MFCreateSample().map_err(Fail::src("MFCreateSample(video)"))?;
         new.AddBuffer(&buffer).map_err(Fail::src("IMFSample::AddBuffer(video)"))?;
-        new.SetSampleTime(at).map_err(Fail::src("IMFSample::SetSampleTime"))?;
-        let lasts = track.thin.duration().or(sample.GetSampleDuration().ok().filter(|d| *d > 0));
-        new.SetSampleDuration(lasts.unwrap_or_else(|| info.frame_duration()))
-            .map_err(Fail::src("IMFSample::SetSampleDuration(video)"))?;
         Ok(new)
     }
 }
@@ -335,50 +421,21 @@ struct Sink {
     writer: IMFSinkWriter,
     video_index: u32,
     audio_index: Option<u32>,
-    // Keep the device alive as long as the writer uses its manager.
-    _d3d: Option<(ID3D11Device, IMFDXGIDeviceManager)>,
-}
-
-fn d3d_manager() -> Result<(ID3D11Device, IMFDXGIDeviceManager), String> {
-    unsafe {
-        let mut device = None;
-        D3D11CreateDevice(
-            None::<&IDXGIAdapter>,
-            D3D_DRIVER_TYPE_HARDWARE,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            None,
-        )
-        .map_err(ctx("D3D11CreateDevice(VIDEO_SUPPORT)"))?;
-        let device = device.ok_or("D3D11CreateDevice returned no device")?;
-        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-            let _ = mt.SetMultithreadProtected(true);
-        }
-        let (mut token, mut manager) = (0u32, None);
-        MFCreateDXGIDeviceManager(&mut token, &mut manager).map_err(ctx("MFCreateDXGIDeviceManager"))?;
-        let manager = manager.ok_or("MFCreateDXGIDeviceManager returned nothing")?;
-        manager.ResetDevice(&device, token).map_err(ctx("IMFDXGIDeviceManager::ResetDevice"))?;
-        Ok((device, manager))
-    }
 }
 
 impl Sink {
     fn create(
         job: &CompressJob,
-        enc: Encoder,
+        way: Way,
+        gpu: Option<&Gpu>,
         vtype: &IMFMediaType,
         vinfo: &VideoInfo,
         shape: Shape,
         atype: Option<&IMFMediaType>,
     ) -> Result<Self, Fail> {
-        let retry = |m: String| Fail::Retry(m);
-        let d3d = if enc == Encoder::Hardware { Some(d3d_manager().map_err(retry)?) } else { None };
-        let writer = Self::open_writer(job, enc, d3d.as_ref().map(|d| &d.1)).map_err(retry)?;
-        let name = |e: windows::core::Error, what: &str| Fail::Retry(format!("{} encoder: {}", if enc == Encoder::Hardware { "hardware" } else { "software" }, hr(what, e)));
+        let writer = Self::open_writer(job, gpu).map_err(Fail::Retry)?;
+        let kind = if gpu.is_some() { "hardware" } else { "software" };
+        let name = |e: windows::core::Error, what: &str| Fail::Retry(format!("{kind} encoder: {}", hr(what, e)));
 
         unsafe {
             // Video out: H.264 High, same size and rate as the frames going in.
@@ -400,7 +457,7 @@ impl Sink {
             let video_index = writer.AddStream(&out).map_err(|e| name(e, "IMFSinkWriter::AddStream(video)"))?;
 
             // Encoder knobs ride along as attributes on the input type call.
-            let params = Self::codec_params(job, enc, fps_num, fps_den);
+            let params = Self::codec_params(job, way, fps_num, fps_den);
             let with_params = match &params {
                 Some(p) => writer.SetInputMediaType(video_index, vtype, p),
                 None => writer.SetInputMediaType(video_index, vtype, None::<&IMFAttributes>),
@@ -438,14 +495,14 @@ impl Sink {
             };
 
             writer.BeginWriting().map_err(|e| name(e, "IMFSinkWriter::BeginWriting"))?;
-            Ok(Self { writer, video_index, audio_index, _d3d: d3d })
+            Ok(Self { writer, video_index, audio_index })
         }
     }
 
     /// The index stays at the end of the file. Windows can put it in front
     /// (MF_MPEG4SINK_MOOV_BEFORE_MDAT), but that either fails at the very end
     /// with "access denied" or leaves a file nothing can play.
-    fn open_writer(job: &CompressJob, enc: Encoder, manager: Option<&IMFDXGIDeviceManager>) -> Result<IMFSinkWriter, String> {
+    fn open_writer(job: &CompressJob, gpu: Option<&Gpu>) -> Result<IMFSinkWriter, String> {
         let url = wide(&job.output);
         unsafe {
             let mut attrs = None;
@@ -454,10 +511,10 @@ impl Sink {
             attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4).map_err(ctx("set container type"))?;
             attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1).map_err(ctx("set DISABLE_THROTTLING"))?;
             attrs
-                .SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, (enc == Encoder::Hardware) as u32)
+                .SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, gpu.is_some() as u32)
                 .map_err(ctx("set ENABLE_HARDWARE_TRANSFORMS"))?;
-            if let Some(m) = manager {
-                attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, m).map_err(ctx("set SINK_WRITER_D3D_MANAGER"))?;
+            if let Some(gpu) = gpu {
+                attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &gpu.manager).map_err(ctx("set SINK_WRITER_D3D_MANAGER"))?;
             }
             MFCreateSinkWriterFromURL(windows::core::PCWSTR(url.as_ptr()), None::<&IMFByteStream>, &attrs)
                 .map_err(|e| hr(&format!("MFCreateSinkWriterFromURL({})", job.output.display()), e))
@@ -465,7 +522,7 @@ impl Sink {
     }
 
     /// CODECAPI settings as attributes (rate control, bitrate, GOP).
-    fn codec_params(job: &CompressJob, enc: Encoder, fps_num: u32, fps_den: u32) -> Option<IMFAttributes> {
+    fn codec_params(job: &CompressJob, way: Way, fps_num: u32, fps_den: u32) -> Option<IMFAttributes> {
         unsafe {
             let mut a = None;
             MFCreateAttributes(&mut a, 6).ok()?;
@@ -475,10 +532,37 @@ impl Sink {
             a.SetUINT32(&CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR.0 as u32).ok()?;
             a.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, bps).ok()?;
             a.SetUINT32(&CODECAPI_AVEncMPVGOPSize, pure::gop_frames(fps_num, fps_den)).ok()?;
-            if enc == Encoder::Software {
+            if way == Way::Software {
                 a.SetUINT32(&CODECAPI_AVEncCommonQualityVsSpeed, 80).ok()?;
             }
             Some(a)
+        }
+    }
+
+    /// The encoder Windows picked: it may be its own, on the processor, even
+    /// when it was offered the graphics card.
+    fn encoder(&self) -> String {
+        let find = || unsafe {
+            let writer: IMFSinkWriterEx = self.writer.cast().ok()?;
+            for i in 0.. {
+                let (mut category, mut transform) = (windows::core::GUID::zeroed(), None);
+                writer.GetTransformForStream(self.video_index, i, Some(&mut category), &mut transform).ok()?;
+                if category == MFT_CATEGORY_VIDEO_ENCODER {
+                    return transform;
+                }
+            }
+            None::<IMFTransform>
+        };
+        let Some(encoder) = find() else { return "unknown".into() };
+        // Hardware encoders have to carry these; Windows' own has neither.
+        let Ok(attrs) = (unsafe { encoder.GetAttributes() }) else { return "software".into() };
+        if unsafe { attrs.GetStringLength(&MFT_ENUM_HARDWARE_URL_Attribute) }.is_err() {
+            return "software".into();
+        }
+        let (mut name, mut len) = ([0u16; 128], 0);
+        match unsafe { attrs.GetString(&MFT_FRIENDLY_NAME_Attribute, &mut name, Some(&mut len)) } {
+            Ok(()) => format!("hardware, {}", String::from_utf16_lossy(&name[..(len as usize).min(name.len())])),
+            Err(_) => "hardware".into(),
         }
     }
 }
@@ -491,12 +575,12 @@ fn pump(
     tracks: &mut [Track],
     range: &Range,
     shape: Shape,
+    pictures: &mut Pictures,
     progress: &dyn Fn(f32),
     cancel: &AtomicBool,
 ) -> Result<u64, Fail> {
     let mut frames = 0u64;
     let mut last_reported = -1.0f32;
-    let mut queue = Queue::new(pure::nv12_size(shape.width, shape.height));
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(Fail::Cancelled);
@@ -516,8 +600,7 @@ fn pump(
         };
         let (out_t, src_t, mut sample) = tracks[i].pending.take().unwrap_or_else(|| unreachable!());
         if tracks[i].is_video {
-            sample = picture(&sample, &tracks[i], shape, out_t)?;
-            queue.wait(writer, tracks[i].sink_index, cancel);
+            sample = pictures.next(&sample, &tracks[i], shape, out_t, writer, cancel)?;
         }
         write_sample(writer, tracks[i].sink_index, &sample, cancel)?;
         if tracks[i].is_video {
@@ -616,7 +699,8 @@ fn slice_pcm(s: &IMFSample, skip: u64, keep: u64, t: &Track) -> Result<IMFSample
 }
 
 /// Keeps the decoder from running far ahead of a slower encoder: the frames
-/// waiting in between are full pictures and would fill the memory.
+/// waiting in between are full pictures and would fill the memory. On the
+/// graphics card, the number of pictures there are does that.
 struct Queue {
     most: u64,
     /// Off once the counts turn out to be of no use.

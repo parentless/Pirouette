@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pirouette_core::mp4::{Probe, probe};
-use pirouette_media::{CompressJob, Preview, can_play_hevc, compress};
+use pirouette_media::{CompressJob, Compressed, Preview, can_play_hevc, compress};
 
 /// 3 s of 640x360 at 60 fps, silent.
 const SMALL: &str = "quarters.mp4";
@@ -44,11 +44,11 @@ fn run(job: &CompressJob) -> Option<Probe> {
         last.set(p);
     };
     match compress(job, &progress, &AtomicBool::new(false)) {
-        Ok(size) => {
+        Ok(Compressed { size, how }) => {
             assert_eq!(last.get(), 1.0);
             let p = probe(&job.output).unwrap();
             assert_eq!(p.file_size, size);
-            say(&format!("{:?} -> {}x{} at {:.1} fps, {:.2} s, {size} bytes", job.output.file_name().unwrap(), p.width, p.height, p.fps, p.duration_secs));
+            say(&format!("{:?} -> {}x{} at {:.1} fps, {:.2} s, {size} bytes, {how}", job.output.file_name().unwrap(), p.width, p.height, p.fps, p.duration_secs));
             Some(p)
         }
         // MF_E_TOPO_CODEC_NOT_FOUND, MF_E_UNSUPPORTED_BYTESTREAM_TYPE
@@ -122,7 +122,7 @@ fn cancelling_leaves_no_file() {
     let cancel = AtomicBool::new(false);
     match compress(&job, &|_| cancel.store(true, Ordering::Relaxed), &cancel) {
         Err(e) if e.contains("C00D5212") || e.contains("C00D36C4") => return,
-        result => assert_eq!(result, Err("cancelled".to_string())),
+        result => assert_eq!(result.unwrap_err(), "cancelled"),
     }
     assert!(!job.output.exists());
 }

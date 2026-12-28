@@ -244,6 +244,7 @@ impl Render for PirouetteApp {
             .child(main)
             .children(self.render_menu(window, cx))
             .children(self.render_pick(window, cx))
+            .children(self.render_color(window, cx))
             .children(self.render_help(window, cx))
             .children(self.render_toast())
             // Outer frame, drawn last so it sits on top of everything.
@@ -296,6 +297,10 @@ impl PirouetteApp {
         }
         if self.pick.is_some() {
             self.pick_key(k, cx);
+            return;
+        }
+        if self.color.is_some() {
+            self.color_key(k, m.shift, window, cx);
             return;
         }
         if self.help.is_some() {
@@ -667,6 +672,79 @@ mod window_tests {
         open_list(&app, Pick::Replay, cx);
         cx.simulate_click(point(px(300.), px(300.)), Default::default());
         assert!(cx.update(|_, cx| app.read(cx).pick.is_none() && app.read(cx).config.replay_seconds == 30));
+    }
+
+    #[gpui::test]
+    fn the_window_gets_any_colour(cx: &mut TestAppContext) {
+        use crate::view_settings::Part;
+        crate::backend::use_demo();
+        let (app, cx) = cx.add_window_view(|window, cx| PirouetteApp::new(window, cx));
+        app.update(cx, |app, cx| {
+            app.show_settings(cx);
+            app.show_part(Part::App, cx);
+        });
+        cx.run_until_parked();
+        let accent = |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| app.read(cx).config.accent.clone());
+        let open = |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| app.read(cx).color.is_some());
+        let texts = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| app.read(cx).color.as_ref().unwrap().fields.each_ref().map(|f| f.read(cx).text.clone()))
+        };
+        let button = cx.update(|_, cx| app.read(cx).color_place.get());
+        cx.simulate_click(button.center(), Default::default());
+        assert!(open(cx));
+        assert_eq!((accent(cx).as_str(), texts(cx)), ("red", ["#f14d58", "241", "77", "88"].map(String::from)), "nothing changes yet");
+
+        let (square, strip) = cx.update(|_, cx| app.read(cx).color.as_ref().unwrap().places());
+        let at = |b: gpui::Bounds<gpui::Pixels>, x: f32, y: f32| point(b.origin.x + b.size.width * x, b.origin.y + b.size.height * y);
+        // Top right: the pure hue. Then the strip, dragged on past its end and off it.
+        cx.simulate_mouse_down(at(square, 0.5, 0.5), MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(at(square, 1.3, -0.4), MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(at(square, 1.3, -0.4), MouseButton::Left, Default::default());
+        assert_eq!(texts(cx)[1], "255");
+        cx.simulate_mouse_move(at(square, 0.1, 0.9), None, Default::default());
+        assert_eq!(texts(cx)[1], "255", "let go");
+        cx.simulate_mouse_down(at(strip, 0.1, 0.5), MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(at(strip, 2.0 / 3.0, 9.0), MouseButton::Left, Default::default());
+        assert_eq!((accent(cx).as_str(), texts(cx)), ("#0000ff", ["#0000ff", "0", "0", "255"].map(String::from)));
+        // Let go outside the window: the next move has no button down.
+        cx.simulate_mouse_move(at(strip, 0.0, 0.5), None, Default::default());
+        assert_eq!(accent(cx), "#0000ff");
+        // Grey and black don't forget the hue.
+        for (x, y, wanted) in [(-1.0, 2.0, "#000000"), (-1.0, -1.0, "#ffffff"), (2.0, -1.0, "#0000ff")] {
+            cx.simulate_mouse_down(at(square, 0.5, 0.5), MouseButton::Left, Default::default());
+            cx.simulate_mouse_move(at(square, x, y), MouseButton::Left, Default::default());
+            cx.simulate_mouse_up(at(square, x, y), MouseButton::Left, Default::default());
+            assert_eq!(accent(cx), wanted);
+        }
+        assert!(open(cx));
+
+        // Typed: Tab goes to Hex, then R, G and B.
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("ff880");
+        let before = accent(cx);
+        assert_ne!(before, "#ff8800", "not complete yet");
+        cx.simulate_input("0");
+        assert_eq!((accent(cx).as_str(), &texts(cx)[1..]), ("#ff8800", &["255", "136", "0"].map(String::from)[..]));
+        cx.simulate_keystrokes("tab tab");
+        cx.simulate_input("999");
+        assert_eq!(accent(cx), "#ffff00", "more than there is");
+        cx.simulate_keystrokes("shift-tab shift-tab shift-tab");
+        cx.simulate_input("x");
+        assert_eq!(accent(cx), "#ffff00");
+        // Escape keeps the colour, and the page.
+        cx.simulate_keystrokes("escape");
+        assert!(!open(cx) && cx.update(|_, cx| app.read(cx).tab == Tab::Settings));
+        assert_eq!(accent(cx), "#ffff00");
+        // It opens where it was, and a click elsewhere closes it.
+        cx.simulate_click(button.center(), Default::default());
+        assert_eq!(texts(cx)[0], "#ffff00");
+        cx.simulate_click(point(px(300.), px(100.)), Default::default());
+        assert!(!open(cx));
+        // A ready-made one, two to the left, is still a click away.
+        cx.simulate_click(button.center() - point(px(64.), px(0.)), Default::default());
+        assert_eq!(accent(cx), "pink");
+        app.update(cx, |app, _| app.config.accent = "red".into());
+        crate::theme::set_accent(crate::theme::Accent::Red);
     }
 
     #[gpui::test]

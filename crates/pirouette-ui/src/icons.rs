@@ -18,6 +18,8 @@ pub enum Icon {
     Peak,
     Screen,
     Gear,
+    Gauge,
+    Window,
     Play,
     Pause,
     Cut,
@@ -40,8 +42,8 @@ pub enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Icon; 25] = [
-        Icon::Search, Icon::Grid, Icon::Cross, Icon::Bomb, Icon::Peak, Icon::Screen, Icon::Gear, Icon::Play,
+    pub const ALL: [Icon; 27] = [
+        Icon::Search, Icon::Grid, Icon::Cross, Icon::Bomb, Icon::Peak, Icon::Screen, Icon::Gear, Icon::Gauge, Icon::Window, Icon::Play,
         Icon::Pause, Icon::Cut, Icon::Shrink, Icon::Back, Icon::Folder, Icon::Copy, Icon::Trash, Icon::Down, Icon::Close,
         Icon::Pad, Icon::Voice, Icon::Mic, Icon::Loud, Icon::Mute, Icon::Warn,
         Icon::Full, Icon::Unfull,
@@ -59,7 +61,8 @@ impl Icon {
         }
     }
 
-    /// f = filled rect, r = outline rect, l = line, c = circle.
+    /// f = filled rect, r = outline rect, l = line, c = circle, b = the rows as
+    /// they are.
     fn recipe(self) -> &'static str {
         match self {
             Icon::Search => "c6,6,4.6 l10,10,13,13 l9,10,12,13",
@@ -68,7 +71,21 @@ impl Icon {
             Icon::Bomb => "c6,9,4.6 l9,5,11,3 l11,3,12,3 f13,1,1,1 f14,4,1,1 f11,0,1,1 f4,7,2,1 f4,7,1,2",
             Icon::Peak => "l7,1,1,13 l7,1,13,13 l1,13,4,13 l10,13,13,13 l4,13,7,8 l10,13,7,8",
             Icon::Screen => "r1,2,13,9 l7,11,7,13 l4,13,10,13",
-            Icon::Gear => "c7,7,4.2 c7,7,1.6 f6,0,3,2 f6,13,3,2 f0,6,2,3 f13,6,2,3 f2,2,2,2 f11,2,2,2 f2,11,2,2 f11,11,2,2",
+            Icon::Gear => {
+                "b......###....../......###....../..##.#####.##../..###########../...#########.../..####...####../\
+                 #####.....#####/#####.....#####/#####.....#####/\
+                 ..####...####../...#########.../..###########../..##.#####.##../......###....../......###......"
+            }
+            Icon::Gauge => {
+                "b.............../.....#####...../...##.....##.../..#.........#../.#.....#.....#./.#..#......#.#./\
+                 #.........##..#/#........##...#/#.#....###..#.#/#.....###.....#/#.....###.....#/\
+                 .#...........#./.#...........#./..###########../..............."
+            }
+            Icon::Window => {
+                "b.............../.#############./###############/##.#.#.########/###############/\
+                 #.............#/#.............#/#.............#/#.............#/#.............#/#.............#/\
+                 #.............#/#.............#/.#############./..............."
+            }
             Icon::Play => "f3,1,2,13 f5,2,2,11 f7,3,2,9 f9,5,2,5 f11,6,2,3",
             Icon::Pause => "f3,2,3,11 f9,2,3,11",
             Icon::Cut => "c3,3,2 c3,11,2 l5,4,13,12 l5,10,13,2",
@@ -107,6 +124,14 @@ impl Icon {
         };
         for part in self.recipe().split(' ') {
             let (kind, rest) = part.split_at(1);
+            if kind == "b" {
+                for (y, row) in rest.split('/').enumerate() {
+                    for (x, _) in row.bytes().enumerate().filter(|(_, b)| *b == b'#') {
+                        put(x as f32, y as f32);
+                    }
+                }
+                continue;
+            }
             let mut a = [0.0f32; 4];
             for (slot, v) in a.iter_mut().zip(rest.split(',')) {
                 *slot = v.parse().unwrap_or(0.0);
