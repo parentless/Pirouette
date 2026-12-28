@@ -2,12 +2,12 @@
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, BoxShadow, Context, Div, FontWeight, MouseButton, SharedString, Window, canvas, div, point, px};
+use gpui::{AnyElement, BoxShadow, Context, Div, FontWeight, MouseButton, SharedString, TextRun, Window, canvas, div, point, px};
 
 use crate::anim::{self, Tween};
 use crate::app::PirouetteApp;
 use crate::gfx::{self, Kind};
-use crate::icons::Icon;
+use crate::icons::{GRID, Icon};
 use crate::recorder::Hevc;
 use crate::settings::{self, Hotkey, Pick};
 use crate::theme::*;
@@ -72,16 +72,42 @@ const PARTS: [(Part, Icon, &str); 6] = [
 const SIDES: f32 = 26.0;
 const TAB_H: f32 = 36.0;
 const TAB_GAP: f32 = 4.0;
-/// Where a tab has room for its icon and the longest name.
-const TAB_NAMED: f32 = 116.0;
+/// On both sides of what's in a tab, the same for all of them.
+const TAB_PAD: f32 = 14.0;
+/// Between a tab's icon and its name.
+const TAB_INNER: f32 = 8.0;
 const TAB_ICON: f32 = 44.0;
 
-/// How wide each tab is on a page of this width. They're all the same, like
-/// the sidebar's rows, so the highlight keeps its shape on the way.
-fn tab_width(page: f32) -> f32 {
-    let count = PARTS.len() as f32;
-    let room = (page - 2.0 * SIDES - (count - 1.0) * TAB_GAP) / count;
-    if room >= TAB_NAMED { TAB_NAMED } else { TAB_ICON }
+pub struct Tabs {
+    /// Whether there's room for their names.
+    named: bool,
+    /// Where each one starts, and its width.
+    pub places: [(f32, f32); PARTS.len()],
+}
+
+/// The tabs side by side, on a page of this width. Each is as wide as its name
+/// needs, or the long ones would look cramped next to the short ones.
+pub fn tabs(page: f32, window: &Window) -> Tabs {
+    let mut font = gpui::font(if crate::has_inter() { "Inter" } else { ".SystemUIFont" });
+    font.weight = FontWeight::MEDIUM;
+    let widths = PARTS.map(|(_, _, name)| {
+        let run = TextRun { len: name.len(), font: font.clone(), color: c(TEXT).into(), background_color: None, underline: None, strikethrough: None };
+        let text = window.text_system().shape_line(name.into(), px(13.), &[run], None).width;
+        (2.0 * TAB_PAD + GRID as f32 + TAB_INNER + f32::from(text)).ceil()
+    });
+    row_of_tabs(page, widths)
+}
+
+fn row_of_tabs(page: f32, widths: [f32; PARTS.len()]) -> Tabs {
+    let all = widths.iter().sum::<f32>() + (PARTS.len() - 1) as f32 * TAB_GAP;
+    let named = all <= page - 2.0 * SIDES;
+    let widths = if named { widths } else { [TAB_ICON; PARTS.len()] };
+    let mut x = 0.0;
+    let places = widths.map(|w| {
+        x += w + TAB_GAP;
+        (x - w - TAB_GAP, w)
+    });
+    Tabs { named, places }
 }
 
 const RESTARTS: &str = "Changing these starts the replay buffer over, and ends a recording that's running.";
@@ -98,7 +124,7 @@ impl PirouetteApp {
         self.stop_recording_hotkey();
         let now = Instant::now();
         self.part = part;
-        self.part_pill.retarget(now, part as usize as f32, Duration::from_millis(260));
+        self.part_moved = Some(now);
         self.part_spread = Tween::new(0.0, 1.0, Duration::from_millis(300), now);
         self.settings_scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
@@ -128,8 +154,8 @@ impl PirouetteApp {
                 .child(self.windows_options(now, cx))
                 .child(group("Updates", "", [self.render_update(self.narrow, cx)])),
         };
-        let tabs = self.render_parts(now, cx);
-        let moving = !(self.part_pill.done(now) && self.part_spread.done(now));
+        let tabs = self.render_parts(now, window, cx);
+        let moving = !self.part_pill.iter().chain([&self.part_spread]).all(|t| t.done(now));
         if moving || !self.slides.values().all(|s| s.done(now)) {
             window.request_animation_frame();
         }
@@ -146,15 +172,26 @@ impl PirouetteApp {
     }
 
     /// The tabs, with a highlight that slides like the sidebar's.
-    fn render_parts(&self, now: Instant, cx: &mut Context<Self>) -> Div {
-        let width = tab_width(self.main_w);
-        let named = width == TAB_NAMED;
+    fn render_parts(&mut self, now: Instant, window: &Window, cx: &mut Context<Self>) -> Div {
+        let Tabs { named, places } = tabs(self.main_w, window);
+        let (left, width) = places[self.part as usize];
+        // It slides to another tab, and changes its width on the way. When the
+        // window is what changed, it's simply there.
+        let slides = self.part_moved.take().is_some();
+        for (tween, to) in self.part_pill.iter_mut().zip([left, width]) {
+            if tween.target() != to {
+                match slides {
+                    true => tween.retarget(now, to, Duration::from_millis(260)),
+                    false => *tween = Tween::at(to),
+                }
+            }
+        }
         let step = (self.part_spread.value(now) * gfx::PILL_STEPS as f32).round() as u8;
         let highlight = gfx::fill(Kind::Pill(step), 7.)
             .absolute()
             .top_0()
-            .left(px(self.part_pill.value(now) * (width + TAB_GAP)))
-            .w(px(width))
+            .left(px(self.part_pill[0].value(now)))
+            .w(px(self.part_pill[1].value(now)))
             .h(px(TAB_H));
         let mut tabs = div().relative().flex().gap(px(TAB_GAP)).child(highlight);
         for (part, icon, name) in PARTS {
@@ -167,8 +204,8 @@ impl PirouetteApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap(px(8.))
-                    .w(px(width))
+                    .gap(px(TAB_INNER))
+                    .w(px(places[part as usize].1))
                     .h(px(TAB_H))
                     .rounded(px(7.))
                     .cursor_pointer()
@@ -247,7 +284,7 @@ impl PirouetteApp {
             self.pick_row(
                 Pick::CompressSize,
                 "Compress to",
-                "The size Compress stays under. The sound stays as recorded, the picture loses some detail to fit. Trimming loses nothing.",
+                "Compress makes a copy as close to this size as it can, and never over it. For another size, right-click a clip and pick Compress to.",
                 cx,
             ),
             self.sound_row(now, cx),
@@ -682,5 +719,26 @@ impl PirouetteApp {
                 }
             })),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tabs_have_the_same_room_around_their_names() {
+        let widths = [93., 87., 87., 82., 129., 76.];
+        let all: f32 = widths.iter().sum::<f32>() + 5. * TAB_GAP;
+        let row = row_of_tabs(all + 2. * SIDES, widths);
+        assert!(row.named);
+        assert_eq!(row.places.map(|p| p.1), widths);
+        for two in row.places.windows(2) {
+            assert_eq!(two[0].0 + two[0].1 + TAB_GAP, two[1].0);
+        }
+        // Too narrow for the names: icons, all the same.
+        let row = row_of_tabs(all + 2. * SIDES - 1., widths);
+        assert!(!row.named && row.places.iter().all(|p| p.1 == TAB_ICON));
+        assert_eq!(row.places[2].0, 2. * (TAB_ICON + TAB_GAP));
     }
 }

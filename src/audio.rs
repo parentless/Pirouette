@@ -16,19 +16,22 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::rt::{Mutex, OnceLock};
 
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED};
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::KernelStreaming::{SPEAKER_FRONT_LEFT, SPEAKER_FRONT_RIGHT, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::Threading::CreateEventW;
-use windows::core::{HSTRING, Interface, Result};
+use windows::Win32::System::Threading::{
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, GetCurrentThread, SetThreadPriority,
+    THREAD_PRIORITY_TIME_CRITICAL, WaitForSingleObject,
+};
+use windows::core::{HSTRING, Interface, Result, w};
 
 use crate::clock::{self, SECOND};
 use crate::follow::{self, Follow};
-use crate::line::{self, Faults, Line};
+use crate::line::{self, Faults, Inbox, Line};
 use crate::log;
 use crate::mux::{AUDIO_BITRATE, AUDIO_CHANNELS, AUDIO_RATE};
 use crate::ring::{Packet, Ring};
@@ -42,11 +45,15 @@ const MIX_DELAY: i64 = AUDIO_RATE as i64 / 10;
 /// The same with tracks for single apps, whose packets can be a lot later.
 const APP_MIX_DELAY: i64 = AUDIO_RATE as i64 * 3 / 10;
 /// WASAPI's buffer for each stream, 100ns units. Long enough that no sound is
-/// lost while a busy CPU keeps us from reading.
+/// lost while a busy CPU keeps us from reading. Only devices stick to it: the
+/// stream of a single app holds a few packets at most, see `Reader`.
 const DEVICE_BUFFER: i64 = SECOND;
 /// How often the devices are drained. A packet read this late still makes its
 /// block, as long as this stays well under `MIX_DELAY` (100 ms).
 const POLL_MS: u32 = 40;
+/// An app's stream is read when Windows says there's sound, every 10 ms. If it
+/// doesn't say so, it's read this often anyway.
+const APP_WAIT_MS: u32 = 10;
 
 /// How long after a launch at sign-in the audio devices are left alone.
 const LOGIN_DELAY: i64 = 25 * SECOND;
@@ -280,12 +287,11 @@ struct Source {
     /// app streams.
     device: String,
     client: IAudioClient,
-    capture: IAudioCaptureClient,
+    input: Input,
+    /// Packets that were read but aren't in `line` yet.
+    inbox: Inbox,
     gain: f32,
     line: Line,
-    /// Windows signals this for every packet of an app stream. Nobody waits
-    /// for it: the devices are drained every `POLL_MS` anyway.
-    _ready: Option<Event>,
     /// This source's samples for the frame being mixed.
     block: Vec<f32>,
     /// Only used for the microphone.
@@ -311,6 +317,142 @@ impl Drop for Event {
             let _ = CloseHandle(self.0);
         }
     }
+}
+
+/// Where a source's packets come from.
+enum Input {
+    /// It keeps a second of sound, so it's read in passing.
+    Device(IAudioCaptureClient),
+    App(Reader),
+}
+
+/// Reads the stream of a single app on a thread of its own, the moment there's
+/// something, like OBS and Windows' own sample do. Windows doesn't seem to give
+/// such a stream the buffer it's asked for (others got 10 ms for the second
+/// they wanted). So reading it in passing like a device, between encoding and
+/// listing processes, can lose packets, and then the app's track skips. The
+/// test `reads_the_sound_of_an_app_in_time` measures it.
+struct Reader {
+    shared: Arc<Mutex<Taken>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<crate::rt::thread::JoinHandle>,
+}
+
+/// What a `Reader` has for the mixer.
+#[derive(Default)]
+struct Taken {
+    inbox: Inbox,
+    /// Why it stopped reading.
+    error: Option<windows::core::Error>,
+    /// The longest it took from one read to the next, in 100 ns.
+    slowest: i64,
+}
+
+/// What a `Reader`'s thread works with.
+struct Reading {
+    capture: IAudioCaptureClient,
+    ready: Event,
+    shared: Arc<Mutex<Taken>>,
+    stop: Arc<AtomicBool>,
+}
+
+// WASAPI's objects may be used from any thread that has set up COM the way all
+// of ours do.
+unsafe impl Send for Reading {}
+
+impl Reader {
+    fn start(capture: IAudioCaptureClient, ready: Event) -> Self {
+        let shared = Arc::new(Mutex::new(Taken::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let reading = Reading { capture, ready, shared: shared.clone(), stop: stop.clone() };
+        let thread = Some(crate::rt::thread::spawn("app-audio", move || reading.run()));
+        Self { shared, stop, thread }
+    }
+
+    /// Everything since the last time, in exchange for an empty inbox.
+    fn hand_over(&self, inbox: &mut Inbox, slowest: &mut i64) -> Result<()> {
+        let mut taken = self.shared.lock();
+        core::mem::swap(&mut taken.inbox, inbox);
+        *slowest = taken.slowest;
+        taken.error.take().map_or(Ok(()), Err)
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            thread.join();
+        }
+    }
+}
+
+impl Reading {
+    fn run(self) {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            // It has a few microseconds of work to do, but on time, however
+            // busy the game keeps the CPU.
+            let mut task = 0;
+            let urgent = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task);
+            if urgent.is_err() {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+            }
+            self.read_all();
+            // The stream has to go before COM does.
+            drop(self);
+            if let Ok(task) = urgent {
+                let _ = AvRevertMmThreadCharacteristics(task);
+            }
+            CoUninitialize();
+        }
+    }
+
+    fn read_all(&self) {
+        let mut last = clock::now();
+        while !self.stop.load(Ordering::Relaxed) {
+            if unsafe { WaitForSingleObject(self.ready.0, APP_WAIT_MS) } == WAIT_FAILED {
+                crate::rt::thread::sleep_ms(APP_WAIT_MS);
+            }
+            // The mixer only ever holds this for a swap.
+            let mut taken = self.shared.lock();
+            let now = clock::now();
+            taken.slowest = taken.slowest.max(now - last);
+            last = now;
+            if let Err(e) = drain(&self.capture, &mut taken.inbox) {
+                taken.error = Some(e);
+                return;
+            }
+        }
+    }
+}
+
+/// Take everything WASAPI has for us.
+fn drain(capture: &IAudioCaptureClient, inbox: &mut Inbox) -> Result<()> {
+    unsafe {
+        while capture.GetNextPacketSize()? > 0 {
+            let mut data = core::ptr::null_mut();
+            let mut frames = 0u32;
+            let mut flags = 0u32;
+            let mut qpc = 0u64;
+            capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
+            let flag = |f: _AUDCLNT_BUFFERFLAGS| flags & f.0 as u32 != 0;
+            let packet = line::Packet {
+                time: (qpc != 0 && !flag(AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)).then_some(qpc as i64),
+                now: clock::now(),
+                frames: frames as usize,
+                gap: flag(AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY),
+            };
+            let samples: &[f32] = if flag(AUDCLNT_BUFFERFLAGS_SILENT) || data.is_null() {
+                &[]
+            } else {
+                core::slice::from_raw_parts(data as *const f32, frames as usize * CH)
+            };
+            inbox.push(packet, samples);
+            capture.ReleaseBuffer(frames)?;
+        }
+    }
+    Ok(())
 }
 
 /// Which step of opening a device failed, and why.
@@ -373,6 +515,8 @@ struct Health {
     bad_times: u32,
     /// The longest a packet took to get here after its end, in frames.
     latest: i64,
+    /// The longest an app's stream went without being read, in 100 ns.
+    slowest: i64,
     /// Loudest sample, 0 to 1, and the same for left and right.
     peak: f32,
     sides: [f32; CH],
@@ -384,7 +528,7 @@ struct Health {
 impl Health {
     fn new() -> Self {
         let now = clock::now();
-        Self { opened: now, packets: 0, gaps: 0, bad_times: 0, latest: 0, peak: 0.0, sides: [0.0; CH], heard: now, reported: false }
+        Self { opened: now, packets: 0, gaps: 0, bad_times: 0, latest: 0, slowest: 0, peak: 0.0, sides: [0.0; CH], heard: now, reported: false }
     }
 
     fn text(&self, faults: &Faults) -> String {
@@ -393,8 +537,12 @@ impl Health {
             (_, 0.0) => ", only silence",
             _ => "",
         };
+        let reads = match self.slowest * 1000 / SECOND {
+            0 => String::new(),
+            ms => format!(", read every {ms} ms or sooner"),
+        };
         format!(
-            "{} packets, loudest {}% left and {}% right{quiet}, {} gaps, {} bad timestamps, up to {} ms late{}",
+            "{} packets, loudest {}% left and {}% right{quiet}, {} gaps, {} bad timestamps, up to {} ms late{reads}{}",
             self.packets,
             (self.sides[0] * 100.0) as u32,
             (self.sides[1] * 100.0) as u32,
@@ -476,10 +624,13 @@ impl Source {
             kind,
             device,
             client,
-            capture,
+            input: match ready {
+                Some(ready) => Input::App(Reader::start(capture, ready)),
+                None => Input::Device(capture),
+            },
+            inbox: Inbox::default(),
             gain: if kind == Kind::Mic { cfg.mic_volume } else { 1.0 },
             line: Line::new(if app { line::APP } else { line::DEVICE }),
-            _ready: ready,
             block: vec![0.0; FRAME * CH],
             sides: Sides::default(),
             one_sided: 0,
@@ -488,65 +639,63 @@ impl Source {
         })
     }
 
-    /// Drain everything WASAPI has for us into the fifo, placed on the timeline.
+    /// Put everything that came in since the last time on the timeline.
     fn read(&mut self, origin: i64) -> Result<()> {
-        unsafe {
-            while self.capture.GetNextPacketSize()? > 0 {
-                let mut data = core::ptr::null_mut();
-                let mut frames = 0u32;
-                let mut flags = 0u32;
-                let mut qpc = 0u64;
-                self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
-                let bad_time = qpc == 0 || flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0;
-                // The very first packet always counts as one.
-                let gap = flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 && self.health.packets > 0;
-                self.health.packets = self.health.packets.wrapping_add(1);
-                self.health.gaps += gap as u32;
-                self.health.bad_times = self.health.bad_times.saturating_add(bad_time as u32);
-                let frame = |t: i64| ((t - origin) as i128 * AUDIO_RATE as i128 / SECOND as i128) as i64;
-                let (at, now) = ((!bad_time).then(|| frame(qpc as i64)), frame(clock::now()));
-                if let Some(at) = at {
-                    self.health.latest = self.health.latest.max(now - at - frames as i64);
-                }
+        let mut inbox = core::mem::take(&mut self.inbox);
+        let result = match &self.input {
+            Input::Device(capture) => drain(capture, &mut inbox),
+            Input::App(reader) => reader.hand_over(&mut inbox, &mut self.health.slowest),
+        };
+        // An error doesn't take away what came before it.
+        for (packet, samples) in inbox.iter() {
+            self.place(packet, samples, origin);
+        }
+        inbox.clear();
+        self.inbox = inbox;
+        result
+    }
 
-                let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
-                let samples: &[f32] = if silent || data.is_null() {
-                    &[]
-                } else {
-                    core::slice::from_raw_parts(data as *const f32, frames as usize * CH)
-                };
+    /// `samples`: none for a silent packet.
+    fn place(&mut self, packet: line::Packet, samples: &[f32], origin: i64) {
+        let frames = packet.frames;
+        // The very first packet always counts as a gap.
+        let gap = packet.gap && self.health.packets > 0;
+        self.health.packets = self.health.packets.wrapping_add(1);
+        self.health.gaps += gap as u32;
+        self.health.bad_times = self.health.bad_times.saturating_add(packet.time.is_none() as u32);
+        let frame = |t: i64| ((t - origin) as i128 * AUDIO_RATE as i128 / SECOND as i128) as i64;
+        let (at, now) = (packet.time.map(frame), frame(packet.now));
+        if let Some(at) = at {
+            self.health.latest = self.health.latest.max(now - at - frames as i64);
+        }
 
-                let skip = self.line.place(at, now, frames as usize);
-                if self.kind == Kind::Mic
-                    && self.sides.listen(samples)
-                    && let Some(side) = self.sides.only()
-                {
-                    self.one_sided += 1;
-                    if self.one_sided <= 3 {
-                        log!("audio: the microphone only has sound on the {side}, putting it in both ears");
-                    }
-                }
-                let mut peak = 0f32;
-                for f in skip..frames as usize {
-                    let mut pair = [0, 1].map(|c| samples.get(f * CH + c).copied().unwrap_or(0.0));
-                    for (most, s) in self.health.sides.iter_mut().zip(pair) {
-                        *most = most.max(s.abs());
-                        peak = peak.max(s.abs());
-                    }
-                    if self.kind == Kind::Mic {
-                        pair = self.sides.place(pair);
-                    }
-                    self.line.listen(pair);
-                    self.line.push(pair.map(|s| s * self.gain));
-                }
-                self.health.peak = self.health.peak.max(peak);
-                if peak > follow::QUIET {
-                    self.health.heard = clock::now();
-                }
-                self.capture.ReleaseBuffer(frames)?;
+        let skip = self.line.place(at, now, frames);
+        if self.kind == Kind::Mic
+            && self.sides.listen(samples)
+            && let Some(side) = self.sides.only()
+        {
+            self.one_sided += 1;
+            if self.one_sided <= 3 {
+                log!("audio: the microphone only has sound on the {side}, putting it in both ears");
             }
         }
-        Ok(())
+        let mut peak = 0f32;
+        for f in skip..frames {
+            let mut pair = [0, 1].map(|c| samples.get(f * CH + c).copied().unwrap_or(0.0));
+            for (most, s) in self.health.sides.iter_mut().zip(pair) {
+                *most = most.max(s.abs());
+                peak = peak.max(s.abs());
+            }
+            if self.kind == Kind::Mic {
+                pair = self.sides.place(pair);
+            }
+            self.line.listen(pair);
+            self.line.push(pair.map(|s| s * self.gain));
+        }
+        self.health.peak = self.health.peak.max(peak);
+        if peak > follow::QUIET {
+            self.health.heard = clock::now();
+        }
     }
 }
 
@@ -1298,6 +1447,58 @@ mod tests {
         }
         for _ in 0..3 {
             open(Some(&Event::new().unwrap())).unwrap();
+        }
+    }
+
+    /// How much sound Windows keeps for an app's stream that isn't read for
+    /// half a second, and that a `Reader` gets all of it. Only measured, as
+    /// there may be no sound at all on a test machine, or a busy one.
+    #[test]
+    fn reads_the_sound_of_an_app_in_time() {
+        use std::io::Write;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let ms = |t: i64| t * 1000 / SECOND;
+        let say = |text: String| {
+            let _ = writeln!(std::io::stderr(), "app sound test: {text}");
+        };
+        let sum = |inbox: &Inbox| {
+            let mut line = Line::new(line::APP);
+            let (mut packets, mut frames, mut span) = (0, 0, 0);
+            let first = inbox.iter().find_map(|(p, _)| p.time).unwrap_or(0);
+            for (p, _) in inbox.iter() {
+                line.place(p.time.map(|t| (t - first) * AUDIO_RATE as i64 / SECOND), 0, p.frames);
+                (0..p.frames).for_each(|_| line.push([0.0; CH]));
+                (packets, frames) = (packets + 1, frames + p.frames);
+                span = p.time.map_or(span, |t| ms(t - first));
+            }
+            format!("{packets} packets, {} ms of sound over {span} ms{}", frames * 1000 / AUDIO_RATE as usize, line.faults.text())
+        };
+        for reader in [false, true] {
+            let ready = Event::new().unwrap();
+            let opened = process_loopback::activate(std::process::id())
+                .and_then(|client| start_client(&client, true, Some(&ready)).map(|c| (client, c)).map_err(|(_, e)| e));
+            let (client, capture) = match opened {
+                Ok(o) => o,
+                Err(e) => return say(format!("SKIPPED, no stream: {e}")),
+            };
+            let mut inbox = Inbox::default();
+            if reader {
+                let reader = Reader::start(capture, ready);
+                crate::rt::thread::sleep_ms(1000);
+                let mut slowest = 0;
+                reader.hand_over(&mut inbox, &mut slowest).unwrap();
+                say(format!("on its own thread for 1 s, every {} ms or sooner: {}", ms(slowest), sum(&inbox)));
+            } else {
+                crate::rt::thread::sleep_ms(200);
+                drain(&capture, &mut inbox).unwrap();
+                inbox.clear();
+                crate::rt::thread::sleep_ms(500);
+                drain(&capture, &mut inbox).unwrap();
+                say(format!("not read for 500 ms: {}", sum(&inbox)));
+            }
+            let _ = unsafe { client.Stop() };
         }
     }
 

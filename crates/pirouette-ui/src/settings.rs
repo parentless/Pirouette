@@ -78,7 +78,7 @@ impl Pick {
         })
     }
 
-    fn describe(self, v: u32) -> (String, &'static str) {
+    pub fn describe(self, v: u32) -> (String, &'static str) {
         match self {
             Pick::Replay => (length(v), ""),
             Pick::Resolution if v == 0 => ("Same as display".into(), ""),

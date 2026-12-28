@@ -57,10 +57,10 @@ The picture is never re-encoded, so saving is quick and looks exactly like the o
 ## Right-click, done
 
 <p align="center">
-  <img src="docs/menu.webp" alt="Right-click menu on a clip: Play, Edit, Show in folder, Compress for Discord, Copy file, Delete" width="720">
+  <img src="docs/menu.webp" alt="Right-click menu on a clip: Play, Edit, Show in folder, Compress, Compress to with a menu of sizes next to it, Copy file, Delete" width="720">
 </p>
 
-**Compress for Discord** gets a clip under the size you pick in the settings: 8, 10, 20, 25, 50 or 100 MB. It starts at 50. If the clip already fits, it's copied as it is. If not, or if it's an HEVC clip that Discord may not play, it's re-encoded to H.264 at the best quality that fits. Your graphics card does all of it if it can, from reading the clip to writing the new one. The sound stays exactly as recorded, unless a long clip needs the room. The picture does lose some quality, and more so for long clips and small sizes, where it gets smaller too. Trimming first helps, and the editor can do both in one go.
+**Compress** makes a copy as close as it can get to the size you pick in the settings, and never over it: 8, 10, 15, 20, 25, 50 or 100 MB. It starts at 50. **Compress to** lets you pick another size for just this clip. If the first pass comes out too small or too big, it takes another, up to four in all, so no quality is given away. Only a clip where little happens can end up smaller, when more wouldn't make a difference. If the clip already fits, it's copied as it is. If not, or if it's an HEVC clip that Discord may not play, it's re-encoded to H.264 at the best quality that fits. Your graphics card does all of it if it can, from reading the clip to writing the new one. The sound stays exactly as recorded, unless a long clip needs the room. The picture does lose some quality, and more so for long clips and small sizes, where it gets smaller too. Trimming first helps, and the editor can do both in one go.
 
 **Copy file** puts the clip on the clipboard, ready to paste into a chat. **Delete** moves it to the Recycle Bin.
 
@@ -72,7 +72,7 @@ The picture is never re-encoded, so saving is quick and looks exactly like the o
 | Arrow keys | Pick a clip | <kbd>Space</kbd> | Play or pause |
 | <kbd>Enter</kbd> | Play | <kbd>I</kbd> / <kbd>O</kbd> | Set start / end |
 | <kbd>E</kbd> | Edit | <kbd>←</kbd> / <kbd>→</kbd> | Small step |
-| <kbd>Ctrl</kbd>+<kbd>D</kbd> | Compress for Discord | <kbd>Shift</kbd>+<kbd>←</kbd> / <kbd>→</kbd> | Bigger step |
+| <kbd>Ctrl</kbd>+<kbd>D</kbd> | Compress | <kbd>Shift</kbd>+<kbd>←</kbd> / <kbd>→</kbd> | Bigger step |
 | <kbd>Ctrl</kbd>+<kbd>C</kbd> | Copy file | <kbd>Esc</kbd> | Back to the library |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | Search | <kbd>F</kbd> | Full screen |
 | <kbd>Delete</kbd> | Move to the Recycle Bin | | |

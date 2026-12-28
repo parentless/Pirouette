@@ -1,4 +1,5 @@
 //! Small text formatters shared by the views.
+use pirouette_core::discord::MB;
 
 /// "0:58.0": minutes, seconds and tenths.
 pub fn time_tenths(secs: f64) -> String {
@@ -14,14 +15,16 @@ pub fn time_whole(secs: f64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-/// Decimal megabytes like Discord counts them: "142 MB", "49.6 MB", "820 KB".
+/// Megabytes the way Windows and Discord count them: "142 MB", "49.6 MB",
+/// "820 KB".
 pub fn size(bytes: u64) -> String {
-    if bytes >= 100_000_000 {
-        format!("{} MB", (bytes as f64 / 1e6).round() as u64)
-    } else if bytes >= 1_000_000 {
-        format!("{:.1} MB", bytes as f64 / 1e6)
+    let mb = bytes as f64 / MB as f64;
+    if mb >= 100.0 {
+        format!("{} MB", mb.round() as u64)
+    } else if mb >= 1.0 {
+        format!("{mb:.1} MB")
     } else {
-        format!("{} KB", (bytes as f64 / 1e3).round() as u64)
+        format!("{} KB", (mb * 1024.0).round() as u64)
     }
 }
 
@@ -79,8 +82,10 @@ mod tests {
 
     #[test]
     fn sizes() {
-        assert_eq!(size(142_000_000), "142 MB");
-        assert_eq!(size(49_600_000), "49.6 MB");
-        assert_eq!(size(820_000), "820 KB");
+        assert_eq!(size(142 * MB), "142 MB");
+        assert_eq!(size(MB * 496 / 10), "49.6 MB");
+        assert_eq!(size(820 * 1024), "820 KB");
+        // As Explorer shows it.
+        assert_eq!(size(20_000_000), "19.1 MB");
     }
 }

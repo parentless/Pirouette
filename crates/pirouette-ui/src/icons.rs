@@ -29,6 +29,7 @@ pub enum Icon {
     Copy,
     Trash,
     Down,
+    Right,
     Close,
     Pad,
     Voice,
@@ -42,9 +43,9 @@ pub enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Icon; 27] = [
+    pub const ALL: [Icon; 28] = [
         Icon::Search, Icon::Grid, Icon::Cross, Icon::Bomb, Icon::Peak, Icon::Screen, Icon::Gear, Icon::Gauge, Icon::Window, Icon::Play,
-        Icon::Pause, Icon::Cut, Icon::Shrink, Icon::Back, Icon::Folder, Icon::Copy, Icon::Trash, Icon::Down, Icon::Close,
+        Icon::Pause, Icon::Cut, Icon::Shrink, Icon::Back, Icon::Folder, Icon::Copy, Icon::Trash, Icon::Down, Icon::Right, Icon::Close,
         Icon::Pad, Icon::Voice, Icon::Mic, Icon::Loud, Icon::Mute, Icon::Warn,
         Icon::Full, Icon::Unfull,
     ];
@@ -95,6 +96,7 @@ impl Icon {
             Icon::Copy => "r1,4,9,10 l4,1,13,1 l13,1,13,10 l12,10,13,10 l4,1,4,2",
             Icon::Trash => "l1,3,13,3 l5,1,9,1 l3,3,3,13 l11,3,11,13 l3,13,11,13 l6,6,6,10 l8,6,8,10",
             Icon::Down => "l3,5,7,9 l11,5,7,9",
+            Icon::Right => "l5,3,9,7 l5,11,9,7",
             Icon::Close => "l3,3,11,11 l11,3,3,11",
             Icon::Pad => {
                 "l3,3,11,3 l1,5,1,10 l13,5,13,10 l2,4,2,4 l12,4,12,4 l2,11,3,11 l11,11,12,11 l4,10,5,9 l10,10,9,9 \

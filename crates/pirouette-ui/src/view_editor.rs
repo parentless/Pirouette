@@ -550,7 +550,7 @@ impl PirouetteApp {
 
         let compress: Option<AnyElement> = (!fits).then(|| {
             let on = busy.is_none() && ready;
-            let b = action("discord-trim", "Trim + compress for Discord", Some(Icon::Shrink), Look::Quiet, on, false);
+            let b = action("discord-trim", "Trim + compress", Some(Icon::Shrink), Look::Quiet, on, false);
             let b = if on {
                 b.on_click(cx.listener(|this, _, _, cx| this.editor_save(SaveKind::Discord, cx)))
             } else {

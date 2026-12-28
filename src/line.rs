@@ -32,6 +32,9 @@ pub struct Rules {
 pub const DEVICE: Rules = Rules { slack: RATE / 100, room: 0 };
 pub const APP: Rules = Rules { slack: RATE * 7 / 100, room: RATE / 5 };
 
+/// Times that are off by less than this are only rounded.
+const EXACT: i64 = RATE / 500;
+
 /// Moved back by this much more than it was late, so that the next packet
 /// isn't late as well.
 const MARGIN: i64 = RATE / 50;
@@ -40,7 +43,49 @@ const MARGIN: i64 = RATE / 50;
 /// Windows ran out of it (it's known to, for single apps).
 const HOLE: core::ops::RangeInclusive<u32> = 240..=2880;
 
-/// What went wrong, for the log. In frames, except for `holes`.
+/// A packet as it came in.
+#[derive(Clone, Copy)]
+pub struct Packet {
+    /// When its first frame was heard, in 100 ns, if Windows knows.
+    pub time: Option<i64>,
+    /// When it was read.
+    pub now: i64,
+    pub frames: usize,
+    /// Windows says that it lost some sound right before this.
+    pub gap: bool,
+}
+
+/// Packets on their way from a stream to the mixer.
+#[derive(Default)]
+pub struct Inbox {
+    /// With how many of the samples are each one's: none for a silent one.
+    packets: Vec<(Packet, usize)>,
+    samples: Vec<f32>,
+}
+
+impl Inbox {
+    pub fn push(&mut self, packet: Packet, samples: &[f32]) {
+        self.packets.push((packet, samples.len()));
+        self.samples.extend_from_slice(samples);
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (Packet, &[f32])> {
+        let mut rest = self.samples.as_slice();
+        self.packets.iter().map(move |&(packet, n)| {
+            let (samples, after) = rest.split_at(n);
+            rest = after;
+            (packet, samples)
+        })
+    }
+
+    /// Keeps its memory, for the next ones.
+    pub fn clear(&mut self) {
+        self.packets.clear();
+        self.samples.clear();
+    }
+}
+
+/// What went wrong, for the log. In frames, except for `holes` and `jumps`.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct Faults {
     /// Silence put in where no sound came.
@@ -53,6 +98,10 @@ pub struct Faults {
     pub moved: i64,
     /// How many holes there were in the sound as Windows gave it.
     pub holes: u32,
+    /// How often a packet's time was later than the end of the one before,
+    /// and by how much in all: a pause, or sound we never got.
+    pub jumps: u32,
+    pub jumped: i64,
 }
 
 impl Faults {
@@ -73,6 +122,9 @@ impl Faults {
         if self.holes > 0 {
             out += &format!(", {} short holes from Windows", self.holes);
         }
+        if self.jumps > 0 {
+            out += &format!(", {} jumps in time of {} ms in all", self.jumps, ms(self.jumped));
+        }
         out
     }
 }
@@ -86,11 +138,13 @@ pub struct Line {
     /// Frames of pure silence so far, and the level right before them.
     zeros: u32,
     before: f32,
+    /// When the last packet ended, by its own time.
+    ended: Option<i64>,
 }
 
 impl Line {
     pub fn new(rules: Rules) -> Self {
-        Self { rules, fifo: VecDeque::new(), start: 0, faults: Faults::default(), zeros: 0, before: 0.0 }
+        Self { rules, fifo: VecDeque::new(), start: 0, faults: Faults::default(), zeros: 0, before: 0.0, ended: None }
     }
 
     fn end(&self) -> i64 {
@@ -101,6 +155,13 @@ impl Line {
     /// has no usable time) and is read at `now`. Returns how many frames at its
     /// front to leave out; the rest is to be `push`ed.
     pub fn place(&mut self, at: Option<i64>, now: i64, frames: usize) -> usize {
+        if let (Some(at), Some(ended)) = (at, self.ended)
+            && at - ended > EXACT
+        {
+            self.faults.jumps += 1;
+            self.faults.jumped += at - ended;
+        }
+        self.ended = at.map(|a| a + frames as i64);
         let at = at.map(|a| a + self.faults.moved);
         if self.fifo.is_empty() {
             self.start = at.unwrap_or(now - frames as i64);
@@ -233,7 +294,8 @@ mod tests {
             for wobble in [0, 200, 400] {
                 let (out, faults) = record(APP, APP_DELAY, late, |i| Some(i % 7 * wobble));
                 assert_eq!(skips(&out), 0, "{late} late, {wobble} off");
-                assert_eq!(faults, Faults::default());
+                assert_eq!(faults.jumps > 0, wobble > 0);
+                assert_eq!(Faults { jumps: 0, jumped: 0, ..faults }, Faults::default());
             }
         }
     }
@@ -265,7 +327,7 @@ mod tests {
                 assert_eq!(line.place(Some(at), at + 480, 480), 0);
                 (0..480).for_each(|_| line.push([1.0; CH]));
             }
-            assert_eq!(line.faults.filled, 4800);
+            assert_eq!((line.faults.filled, line.faults.jumps, line.faults.jumped), (4800, 1, 4800));
             let mut block = vec![0.0; 6240 * CH];
             line.take(0, &mut block);
             let heard = |frame: usize| block[frame * CH] == 1.0;
@@ -287,10 +349,46 @@ mod tests {
         assert_eq!(count(&[(500, 0.3), (1, 0.0), (500, 0.3)]), 0);
     }
 
+    /// Lost packets that are too short to be filled in still have to show up in
+    /// the log: that's how an app's track can skip without any other fault.
+    #[test]
+    fn lost_packets_are_counted() {
+        let mut line = Line::new(APP);
+        for i in (0..100).filter(|i| i % 4 != 3) {
+            line.place(Some(i * PACKET), i * PACKET, PACKET as usize);
+            (0..PACKET).for_each(|_| line.push([1.0; CH]));
+        }
+        assert_eq!((line.faults.jumps, line.faults.jumped), (24, 24 * PACKET));
+        // Rounding and a time that's missing aren't jumps.
+        let mut line = Line::new(APP);
+        for at in [Some(0), Some(490), None, Some(5000), Some(5480)] {
+            line.place(at, 0, PACKET as usize);
+        }
+        assert_eq!(line.faults.jumps, 0);
+    }
+
+    #[test]
+    fn the_inbox_keeps_packets_and_their_samples_together() {
+        let mut inbox = Inbox::default();
+        let packet = |frames| Packet { time: Some(frames as i64), now: 0, frames, gap: false };
+        for _ in 0..2 {
+            inbox.push(packet(2), &[1.0, 2.0, 3.0, 4.0]);
+            inbox.push(packet(480), &[]);
+            inbox.push(packet(1), &[5.0, 6.0]);
+            let got: Vec<_> = inbox.iter().map(|(p, s)| (p.frames, s.to_vec())).collect();
+            assert_eq!(got, [(2, vec![1.0, 2.0, 3.0, 4.0]), (480, vec![]), (1, vec![5.0, 6.0])]);
+            inbox.clear();
+            assert_eq!(inbox.iter().count(), 0);
+        }
+    }
+
     #[test]
     fn says_what_went_wrong() {
         assert_eq!(Faults::default().text(), "");
-        let faults = Faults { filled: 480, missed: 48_000, holes: 3, ..Default::default() };
-        assert_eq!(faults.text(), ", 10 ms of pauses filled, 1000 ms came too late, 3 short holes from Windows");
+        let faults = Faults { filled: 480, missed: 48_000, holes: 3, jumps: 2, jumped: 960, ..Default::default() };
+        assert_eq!(
+            faults.text(),
+            ", 10 ms of pauses filled, 1000 ms came too late, 3 short holes from Windows, 2 jumps in time of 20 ms in all"
+        );
     }
 }

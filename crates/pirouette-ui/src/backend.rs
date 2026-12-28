@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use pirouette_core::clips::{ClipInfo, Stamp};
-use pirouette_core::discord::Plan;
+use pirouette_core::discord::{AIM, Plan};
 use pirouette_core::mp4::{Aac, Movie, Probe, Sound, TrimRange, TrimResult};
 use pirouette_core::settings::{AudioTrouble, Config, RecorderStatus};
 use pirouette_core::sound::{Action, Levels};
@@ -165,12 +165,7 @@ pub fn temp_path(original: &Path) -> PathBuf {
 }
 
 pub fn plan(duration_secs: f64, audio_bps: u32, limit: u64) -> Option<Plan> {
-    if is_demo() {
-        let total = limit as f64 * 8.0 * 0.93 / duration_secs.max(1.0);
-        let v = total - audio_bps as f64;
-        return (v > 100_000.0).then_some(Plan { video_bps: v as u32, audio_bps, safety: 0.93 });
-    }
-    pirouette_core::discord::plan(duration_secs, audio_bps, limit)
+    pirouette_core::discord::plan(duration_secs, audio_bps, limit, AIM)
 }
 
 pub fn probe(path: &Path) -> io::Result<Probe> {
@@ -331,15 +326,15 @@ mod demo {
     }
 
     const CLIPS: [(&str, u64); 9] = [
-        ("cs2 2026-12-16 21-14-03", 142_000_000),
-        ("valorant 2026-12-16 20-31-44", 98_000_000),
-        ("apex 2026-12-16 19-02-10", 151_000_000),
-        ("cs2 2026-12-15 22-47-31", 44_000_000),
-        ("desktop 2026-12-15 18-20-09", 21_000_000),
-        ("fortnite 2026-12-14 23-05-55", 133_000_000),
-        ("valorant 2026-12-14 20-10-02", 76_000_000),
-        ("cs2 2026-12-13 19-58-40", 118_000_000),
-        ("apex 2026-12-12 21-33-17", 64_000_000),
+        ("cs2 2026-12-16 21-14-03", 142),
+        ("valorant 2026-12-16 20-31-44", 98),
+        ("apex 2026-12-16 19-02-10", 151),
+        ("cs2 2026-12-15 22-47-31", 44),
+        ("desktop 2026-12-15 18-20-09", 21),
+        ("fortnite 2026-12-14 23-05-55", 133),
+        ("valorant 2026-12-14 20-10-02", 76),
+        ("cs2 2026-12-13 19-58-40", 118),
+        ("apex 2026-12-12 21-33-17", 64),
     ];
 
     pub fn seed() {
@@ -357,7 +352,7 @@ mod demo {
             let (name, size) = CLIPS[i % CLIPS.len()];
             let name = if i < CLIPS.len() { name.to_string() } else { format!("{name} ({i})") };
             if let Ok(f) = File::create(d.join(format!("{name}.mp4"))) {
-                let _ = f.set_len(size);
+                let _ = f.set_len(size * pirouette_core::discord::MB);
             }
         }
     }
@@ -374,7 +369,7 @@ mod demo {
         p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
     }
 
-    /// 15..=60 s, stable per name; "(discord)" copies keep their parent's length.
+    /// 15..=60 s, stable per name; "(20 MB)" copies keep their parent's length.
     fn duration(p: &Path) -> f64 {
         let s = stem(p);
         let base = s.split(" (").next().unwrap_or(&s).to_string();
@@ -544,7 +539,8 @@ mod demo {
             std::thread::sleep(Duration::from_millis(40));
         }
         let secs = (job.end - job.start).max(1.0);
-        let size = ((job.video_bps + job.audio_bps) as f64 / 8.0 * secs * 0.99) as u64;
+        // It misses the bitrate by a bit, like real encoders.
+        let size = ((job.video_bps as f64 * 0.9 + job.audio_bps as f64) / 8.0 * secs) as u64;
         File::create(&job.output).and_then(|f| f.set_len(size)).map_err(|e| e.to_string())?;
         Ok(Compressed { size, how: "demo".into() })
     }

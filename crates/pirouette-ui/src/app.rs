@@ -64,7 +64,10 @@ pub enum Act {
     Play,
     Edit,
     Show,
+    /// To the size from the settings.
     Compress,
+    /// Opens the menu of sizes next to it.
+    CompressTo,
     Copy,
     Delete,
 }
@@ -72,7 +75,13 @@ pub enum Act {
 pub struct Menu {
     pub path: PathBuf,
     pub pos: Point<Pixels>,
+    /// One of the menu's items, or after those one of the sizes.
     pub sel: Option<usize>,
+    /// How far the sizes are open, 0 to 1.
+    pub sizes: Tween,
+    /// Counts what the mouse did last, so that a wait that's out of date does
+    /// nothing.
+    hover: u64,
     /// False for keyboard-opened menus (no motion on keyboard actions).
     pub animate: bool,
     pub ver: u64,
@@ -168,7 +177,10 @@ pub struct PirouetteApp {
     pub settings_scroll: ScrollHandle,
     /// The settings' tab, and its highlight like the sidebar's.
     pub part: Part,
-    pub part_pill: Tween,
+    /// The highlight's left edge and its width.
+    pub part_pill: [Tween; 2],
+    /// Another tab was picked, and the highlight hasn't set off yet.
+    pub part_moved: Option<Instant>,
     pub part_spread: Tween,
     pub editor_scroll: ScrollHandle,
     renders: u64,
@@ -281,7 +293,8 @@ impl PirouetteApp {
             settings_fade: Tween::at(0.0),
             settings_scroll: ScrollHandle::new(),
             part: Part::Saving,
-            part_pill: Tween::at(0.0),
+            part_pill: [Tween::at(0.0); 2],
+            part_moved: None,
             part_spread: Tween::at(1.0),
             editor_scroll: ScrollHandle::new(),
             renders: 0,
@@ -383,7 +396,10 @@ impl PirouetteApp {
                         app.config.app_tracks = vec!["Voice chat: Discord.exe".into(), "Game: cs2.exe".into()];
                         app.show_part(Part::Audio, cx);
                     }
-                    ("menu", Some(p)) => app.open_menu(p, gpui::point(gpui::px(260.), gpui::px(330.)), true, cx),
+                    ("menu", Some(p)) => {
+                        app.open_menu(p, gpui::point(gpui::px(260.), gpui::px(330.)), true, cx);
+                        app.show_sizes(true, cx);
+                    }
                     ("editor", Some(p)) => app.open_editor(&p, cx),
                     ("trim", _) => {
                         // The sixth clip, cut down to about half, with the
@@ -833,7 +849,7 @@ impl PirouetteApp {
     pub fn open_menu(&mut self, path: PathBuf, pos: Point<Pixels>, animate: bool, cx: &mut Context<Self>) {
         let ver = self.next_id();
         self.selected = Some(path.clone());
-        self.menu = Some(Menu { path, pos, sel: if animate { None } else { Some(0) }, animate, ver, closing: false });
+        self.menu = Some(Menu { path, pos, sel: if animate { None } else { Some(0) }, sizes: Tween::at(0.0), hover: 0, animate, ver, closing: false });
         cx.notify();
     }
 
@@ -861,7 +877,44 @@ impl PirouetteApp {
         cx.notify();
     }
 
+    /// Open or close the menu of sizes next to "Compress to".
+    pub fn show_sizes(&mut self, open: bool, cx: &mut Context<Self>) {
+        let Some(m) = self.menu.as_mut() else { return };
+        m.hover += 1;
+        let to = if open { 1.0 } else { 0.0 };
+        if m.sizes.target() != to {
+            // No motion on keyboard actions.
+            let ms = if m.animate { 130 } else { 0 };
+            m.sizes.retarget(Instant::now(), to, Duration::from_millis(ms));
+            cx.notify();
+        }
+    }
+
+    /// The same once the mouse has rested on something for a moment: it may
+    /// only be passing, or cross another item on its way to the sizes.
+    pub fn rest_on(&mut self, open: bool, cx: &mut Context<Self>) {
+        let Some(m) = self.menu.as_mut() else { return };
+        m.hover += 1;
+        if m.closing || (m.sizes.target() == 1.0) == open {
+            return;
+        }
+        let (ver, hover) = (m.ver, m.hover);
+        let wait = Duration::from_millis(if open { 90 } else { 260 });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.menu.as_ref().is_some_and(|m| m.ver == ver && m.hover == hover && !m.closing) {
+                    app.show_sizes(open, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn run_act(&mut self, act: Act, path: PathBuf, cx: &mut Context<Self>) {
+        if act == Act::CompressTo {
+            return self.show_sizes(true, cx);
+        }
         self.close_menu(false, cx);
         self.selected = Some(path.clone());
         match act {
@@ -873,6 +926,7 @@ impl PirouetteApp {
                 }
             }
             Act::Compress => self.compress_clip(&path, cx),
+            Act::CompressTo => {}
             Act::Copy => self.copy_clip(&path, cx),
             Act::Delete => self.delete_clip(&path, cx),
         }
@@ -924,13 +978,31 @@ impl PirouetteApp {
     // ------------------------------------------------------------ compress
 
     pub fn compress_clip(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.compress(path, self.config.compress_mb, cx);
+    }
+
+    /// Whether "Compress to" can make a copy of this clip that's `mb` big: it
+    /// can't add to it, and there's only so much that a long clip can lose.
+    pub fn can_get_to(clip: &ClipInfo, mb: u32) -> Result<(), &'static str> {
+        let limit = pirouette_core::discord::limit_bytes(mb);
+        if clip.size <= limit {
+            Err("The clip is smaller already")
+        } else if backend::plan(clip.duration_secs, crate::squeeze::AUDIO_BPS, limit).is_none() {
+            Err("Too small for a clip this long")
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Make a copy that's just under `mb`.
+    pub fn compress(&mut self, path: &Path, mb: u32, cx: &mut Context<Self>) {
         let Some(clip) = self.clip(path).cloned() else { return };
         if self.jobs.contains_key(path) {
             self.say("Already compressing this clip", true, cx);
             return;
         }
-        let limit = self.limit();
-        if self.fits(clip.size) {
+        if clip.size <= pirouette_core::discord::limit_bytes(mb) {
+            let limit = format!("{mb} MB");
             let p = clip.path.clone();
             jobs::spawn(&self.tx, "copy", move |tx| match platform::copy_file(&p) {
                 Ok(()) => jobs::toast(tx, format!("Already under {limit}, copied as-is. No re-encode."), false),
@@ -954,7 +1026,7 @@ impl PirouetteApp {
                 input: clip.path.clone(),
                 naming: clip.path.clone(),
                 duration: clip.duration_secs,
-                limit_mb: self.config.compress_mb,
+                limit_mb: mb,
                 cleanup: None,
             },
             cancel,
@@ -979,7 +1051,7 @@ impl PirouetteApp {
                 self.scanning = false;
                 self.rescan();
                 let lossless = if f.lossless { ", nothing lost" } else { "" };
-                let head = format!("Discord copy ready · {}{lossless}", crate::fmt::size(f.size));
+                let head = format!("Copy ready · {}{lossless}", crate::fmt::size(f.size));
                 match f.copied {
                     Ok(()) => self.say(format!("{head} · copied to clipboard"), false, cx),
                     Err(e) => self.say(format!("{head} · {e}"), false, cx),
@@ -1074,7 +1146,7 @@ impl PirouetteApp {
                 jobs::trim_then_compress(&self.tx, path.clone(), range, levels, self.config.compress_mb, cancel);
                 self.pending_select = Some(path);
                 self.close_editor(cx);
-                self.say("Trimming, then compressing for Discord", false, cx);
+                self.say("Trimming, then compressing", false, cx);
             }
             _ => {
                 e.busy = Some(kind);

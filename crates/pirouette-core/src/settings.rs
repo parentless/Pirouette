@@ -28,7 +28,7 @@ pub fn config_dir() -> PathBuf {
 
 /// Sizes offered for "Compress", in MB. Discord takes 20 MB for free and 50 MB
 /// with Nitro Basic (December 2026).
-pub const COMPRESS_SIZES: [u32; 6] = [8, 10, 20, 25, 50, 100];
+pub const COMPRESS_SIZES: [u32; 7] = [8, 10, 15, 20, 25, 50, 100];
 
 /// The window's ready-made colours. Any other is "#rrggbb".
 pub const ACCENTS: [&str; 7] = ["red", "amber", "green", "blue", "purple", "pink", "grey"];
