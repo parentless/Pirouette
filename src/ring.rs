@@ -237,6 +237,12 @@ impl Ring {
         self.trim(false);
     }
 
+    /// Whether every audio track with sound in it reaches `t`.
+    pub fn heard_until(&self, t: i64) -> bool {
+        const PACKET: i64 = 1024 * SECOND / 48_000;
+        self.audio.iter().filter_map(|a| a.back()).all(|p| p.pts + PACKET >= t)
+    }
+
     /// What the buffer takes in memory.
     pub fn bytes(&self) -> usize {
         self.bytes
@@ -646,8 +652,12 @@ mod tests {
         let clip = ring.snapshot(5, 20 * SECOND).unwrap();
         assert_eq!(clip.video.last().unwrap().pts, 199 * SECOND / 10);
         assert_eq!(clip.audio[0].last().unwrap().pts, 199 * SECOND / 10 + SECOND / 20);
+        // The last packet goes on for another 21 ms.
+        assert!(ring.heard_until(199 * SECOND / 10 + SECOND / 20 + SECOND / 50));
+        assert!(!ring.heard_until(20 * SECOND));
         // Nothing from before the buffer, say after it was cleared.
         ring.clear();
+        assert!(ring.heard_until(20 * SECOND));
         fill(&mut ring, 30, 2);
         assert!(ring.snapshot(5, 25 * SECOND).is_none());
     }

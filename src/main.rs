@@ -19,6 +19,7 @@ mod follow;
 mod games;
 mod hotkeys;
 mod icon;
+mod line;
 mod logging;
 mod memory;
 mod mux;

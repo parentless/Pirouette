@@ -9,7 +9,6 @@
 
 use crate::prelude::*;
 
-use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -17,16 +16,19 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::rt::{Mutex, OnceLock};
 
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::KernelStreaming::{SPEAKER_FRONT_LEFT, SPEAKER_FRONT_RIGHT, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Threading::CreateEventW;
 use windows::core::{HSTRING, Interface, Result};
 
 use crate::clock::{self, SECOND};
 use crate::follow::{self, Follow};
+use crate::line::{self, Faults, Line};
 use crate::log;
 use crate::mux::{AUDIO_BITRATE, AUDIO_CHANNELS, AUDIO_RATE};
 use crate::ring::{Packet, Ring};
@@ -37,8 +39,8 @@ const CH: usize = AUDIO_CHANNELS as usize;
 const FRAME: usize = 1024; // AAC frame size in samples per channel
 /// How far behind real time the mixer runs, so late device packets still make it in.
 const MIX_DELAY: i64 = AUDIO_RATE as i64 / 10;
-/// Timestamp discrepancy we tolerate before resyncing a source (10ms).
-const RESYNC: i64 = AUDIO_RATE as i64 / 100;
+/// The same with tracks for single apps, whose packets can be a lot later.
+const APP_MIX_DELAY: i64 = AUDIO_RATE as i64 * 3 / 10;
 /// WASAPI's buffer for each stream, 100ns units. Long enough that no sound is
 /// lost while a busy CPU keeps us from reading.
 const DEVICE_BUFFER: i64 = SECOND;
@@ -280,9 +282,10 @@ struct Source {
     client: IAudioClient,
     capture: IAudioCaptureClient,
     gain: f32,
-    /// Interleaved stereo samples; `fifo[0]` is frame number `start`.
-    fifo: VecDeque<f32>,
-    start: i64,
+    line: Line,
+    /// Windows signals this for every packet of an app stream. Nobody waits
+    /// for it: the devices are drained every `POLL_MS` anyway.
+    _ready: Option<Event>,
     /// This source's samples for the frame being mixed.
     block: Vec<f32>,
     /// Only used for the microphone.
@@ -294,6 +297,22 @@ struct Source {
     health: Health,
 }
 
+struct Event(HANDLE);
+
+impl Event {
+    fn new() -> Result<Self> {
+        unsafe { CreateEventW(None, false, false, None).map(Self) }
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 /// Which step of opening a device failed, and why.
 type Step<T> = core::result::Result<T, (&'static str, windows::core::Error)>;
 
@@ -302,7 +321,9 @@ fn step(name: &'static str) -> impl FnOnce(windows::core::Error) -> (&'static st
 }
 
 /// Ask WASAPI to hand us 48k stereo float whatever the device runs at.
-fn start_client(client: &IAudioClient, loopback: bool) -> Step<IAudioCaptureClient> {
+/// `ready`: for a single app's stream, which Windows' own sample and OBS only
+/// ever open with an event to signal. Devices do without.
+fn start_client(client: &IAudioClient, loopback: bool, ready: Option<&Event>) -> Step<IAudioCaptureClient> {
     let format = WAVEFORMATEXTENSIBLE {
         Format: WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_EXTENSIBLE as u16,
@@ -321,6 +342,9 @@ fn start_client(client: &IAudioClient, loopback: bool) -> Step<IAudioCaptureClie
     if loopback {
         flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
     }
+    if ready.is_some() {
+        flags |= AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+    }
     unsafe {
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
@@ -331,6 +355,9 @@ fn start_client(client: &IAudioClient, loopback: bool) -> Step<IAudioCaptureClie
             None,
         )
         .map_err(step("setting it up"))?;
+        if let Some(e) = ready {
+            client.SetEventHandle(e.0).map_err(step("giving it an event"))?;
+        }
         let capture: IAudioCaptureClient = client.GetService().map_err(step("asking for its sound"))?;
         client.Start().map_err(step("starting it"))?;
         Ok(capture)
@@ -344,6 +371,8 @@ struct Health {
     /// Places where Windows lost some sound before we got it.
     gaps: u32,
     bad_times: u32,
+    /// The longest a packet took to get here after its end, in frames.
+    latest: i64,
     /// Loudest sample, 0 to 1, and the same for left and right.
     peak: f32,
     sides: [f32; CH],
@@ -355,30 +384,32 @@ struct Health {
 impl Health {
     fn new() -> Self {
         let now = clock::now();
-        Self { opened: now, packets: 0, gaps: 0, bad_times: 0, peak: 0.0, sides: [0.0; CH], heard: now, reported: false }
+        Self { opened: now, packets: 0, gaps: 0, bad_times: 0, latest: 0, peak: 0.0, sides: [0.0; CH], heard: now, reported: false }
     }
 
-    fn text(&self) -> String {
+    fn text(&self, faults: &Faults) -> String {
         let quiet = match (self.packets, self.peak) {
             (0, _) => ", nothing arrived",
             (_, 0.0) => ", only silence",
             _ => "",
         };
         format!(
-            "{} packets, loudest {}% left and {}% right{quiet}, {} gaps, {} bad timestamps",
+            "{} packets, loudest {}% left and {}% right{quiet}, {} gaps, {} bad timestamps, up to {} ms late{}",
             self.packets,
             (self.sides[0] * 100.0) as u32,
             (self.sides[1] * 100.0) as u32,
             self.gaps,
-            self.bad_times
+            self.bad_times,
+            self.latest * 1000 / AUDIO_RATE as i64,
+            faults.text()
         )
     }
 
     /// Once, a while after opening: shows whether any sound came in at all.
-    fn report(&mut self, kind: Kind) {
+    fn report(&mut self, kind: Kind, faults: &Faults) {
         if !self.reported && clock::now() - self.opened > 10 * SECOND {
             self.reported = true;
-            log!("audio: {}, first 10 s: {}", kind.describe(), self.text());
+            log!("audio: {}, first 10 s: {}", kind.describe(), self.text(faults));
             if kind == Kind::System && self.peak == 0.0 {
                 // Maybe nothing is playing, or it's playing on another output.
                 crate::rt::thread::spawn("audio-report", log_devices);
@@ -430,7 +461,9 @@ impl Source {
             },
             Kind::App { pid, .. } => (process_loopback::activate(pid).map_err(step("opening it"))?, String::new()),
         };
-        let capture = start_client(&client, kind != Kind::Mic)?;
+        let app = matches!(kind, Kind::App { .. });
+        let ready = if app { Some(Event::new().map_err(step("making an event"))?) } else { None };
+        let capture = start_client(&client, kind != Kind::Mic, ready.as_ref())?;
         if !name.is_empty() {
             let which = match kind {
                 _ if chosen.is_empty() => "the default",
@@ -445,18 +478,14 @@ impl Source {
             client,
             capture,
             gain: if kind == Kind::Mic { cfg.mic_volume } else { 1.0 },
-            fifo: VecDeque::new(),
-            start: 0,
+            line: Line::new(if app { line::APP } else { line::DEVICE }),
+            _ready: ready,
             block: vec![0.0; FRAME * CH],
             sides: Sides::default(),
             one_sided: 0,
             lost: false,
             health: Health::new(),
         })
-    }
-
-    fn end(&self) -> i64 {
-        self.start + (self.fifo.len() / CH) as i64
     }
 
     /// Drain everything WASAPI has for us into the fifo, placed on the timeline.
@@ -468,14 +497,17 @@ impl Source {
                 let mut flags = 0u32;
                 let mut qpc = 0u64;
                 self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
-                let bad_time = flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0;
+                let bad_time = qpc == 0 || flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0;
                 // The very first packet always counts as one.
                 let gap = flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 && self.health.packets > 0;
                 self.health.packets = self.health.packets.wrapping_add(1);
                 self.health.gaps += gap as u32;
                 self.health.bad_times = self.health.bad_times.saturating_add(bad_time as u32);
-                let at = if qpc != 0 && !bad_time { qpc as i64 } else { clock::now() };
-                let idx = ((at - origin) as i128 * AUDIO_RATE as i128 / SECOND as i128) as i64;
+                let frame = |t: i64| ((t - origin) as i128 * AUDIO_RATE as i128 / SECOND as i128) as i64;
+                let (at, now) = ((!bad_time).then(|| frame(qpc as i64)), frame(clock::now()));
+                if let Some(at) = at {
+                    self.health.latest = self.health.latest.max(now - at - frames as i64);
+                }
 
                 let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
                 let samples: &[f32] = if silent || data.is_null() {
@@ -484,20 +516,7 @@ impl Source {
                     core::slice::from_raw_parts(data as *const f32, frames as usize * CH)
                 };
 
-                let mut skip = 0usize;
-                if self.fifo.is_empty() {
-                    self.start = idx;
-                } else {
-                    // Without a good timestamp, carry on where we are.
-                    let gap = if bad_time { 0 } else { idx - self.end() };
-                    if gap > RESYNC {
-                        self.fifo.extend(core::iter::repeat_n(0.0, gap as usize * CH));
-                    } else if gap < -RESYNC {
-                        // Overlap: drop the part of this packet we already have.
-                        skip = ((-gap) as usize).min(frames as usize);
-                    }
-                    // Otherwise it's jitter: append contiguously.
-                }
+                let skip = self.line.place(at, now, frames as usize);
                 if self.kind == Kind::Mic
                     && self.sides.listen(samples)
                     && let Some(side) = self.sides.only()
@@ -517,7 +536,8 @@ impl Source {
                     if self.kind == Kind::Mic {
                         pair = self.sides.place(pair);
                     }
-                    self.fifo.extend(pair.map(|s| s * self.gain));
+                    self.line.listen(pair);
+                    self.line.push(pair.map(|s| s * self.gain));
                 }
                 self.health.peak = self.health.peak.max(peak);
                 if peak > follow::QUIET {
@@ -528,27 +548,6 @@ impl Source {
         }
         Ok(())
     }
-
-    /// Move frames [pos, pos + FRAME) into `block` (silence where there are none).
-    fn take_block(&mut self, pos: i64) {
-        self.block.fill(0.0);
-        let n = FRAME as i64;
-        // Throw away anything that arrived too late to be mixed.
-        if self.start < pos {
-            let stale = ((pos - self.start) as usize * CH).min(self.fifo.len());
-            self.fifo.drain(..stale);
-            self.start = pos;
-        }
-        let offset = self.start - pos;
-        if offset >= n {
-            return;
-        }
-        let take = ((n - offset) as usize * CH).min(self.fifo.len());
-        for (i, s) in self.fifo.drain(..take).enumerate() {
-            self.block[offset as usize * CH + i] = s;
-        }
-        self.start += (take / CH) as i64;
-    }
 }
 
 impl Drop for Source {
@@ -557,7 +556,7 @@ impl Drop for Source {
             let _ = self.client.Stop();
         }
         let secs = (clock::now() - self.health.opened) / SECOND;
-        log!("audio: closed {} after {secs} s: {}", self.kind.describe(), self.health.text());
+        log!("audio: closed {} after {secs} s: {}", self.kind.describe(), self.health.text(&self.line.faults));
     }
 }
 
@@ -1042,6 +1041,7 @@ fn session(
 
     let mut mix = vec![0f32; FRAME * CH];
     let mut pcm = vec![0i16; FRAME * CH];
+    let delay = if tracks.iter().any(|t| matches!(t, TrackKind::App(_))) { APP_MIX_DELAY } else { MIX_DELAY };
     let mut last_device_check = clock::now();
     let mut last_app_check = clock::now();
 
@@ -1061,7 +1061,7 @@ fn session(
                     return Err(e);
                 }
             }
-            s.health.report(s.kind);
+            s.health.report(s.kind, &s.line.faults);
         }
 
         let now = clock::now();
@@ -1080,10 +1080,10 @@ fn session(
             sources.update_apps(cfg, &tracks);
         }
 
-        let target = (now - origin) as i128 * AUDIO_RATE as i128 / SECOND as i128 - MIX_DELAY as i128;
+        let target = (now - origin) as i128 * AUDIO_RATE as i128 / SECOND as i128 - delay as i128;
         while *pos + FRAME as i64 <= target as i64 {
             for s in sources.list.iter_mut() {
-                s.take_block(*pos);
+                s.line.take(*pos, &mut s.block);
             }
             let pts = origin + *pos * SECOND / AUDIO_RATE as i64;
             for (i, (&track, encoder)) in tracks.iter().zip(encoders.iter_mut()).enumerate() {
@@ -1280,17 +1280,24 @@ mod notifications {
 mod tests {
     use super::*;
 
-    /// Needs Windows 11 and an audio device, so it's opt-in:
-    /// `cargo test -- --ignored`.
+    /// Test machines may have no sound at all. But where an app's stream opens
+    /// in the plain way, it has to open the way the recorder does it too.
     #[test]
-    #[ignore]
-    fn activates_process_loopback() {
+    fn opens_the_sound_of_an_app() {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
+        let open = |ready: Option<&Event>| {
+            let client = process_loopback::activate(std::process::id()).map_err(|e| ("activating it", e))?;
+            start_client(&client, true, ready).map(|_| ())
+        };
+        if let Err((step, e)) = open(None) {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "app sound test: SKIPPED, {step} failed: {e}");
+            return;
+        }
         for _ in 0..3 {
-            let client = process_loopback::activate(std::process::id()).unwrap();
-            start_client(&client, true).unwrap();
+            open(Some(&Event::new().unwrap())).unwrap();
         }
     }
 

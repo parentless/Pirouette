@@ -51,10 +51,6 @@ fn pause_hotkeys_message() -> u32 {
     unsafe { RegisterWindowMessageW(w!("Pirouette.PauseHotkeys")) }
 }
 
-/// How long after the key press a clip is collected from the buffer. Audio is
-/// mixed about 100 ms behind, plus polling and encoding.
-const SAVE_DELAY_MS: u32 = 250;
-
 const TIMER_STATUS: usize = 1;
 /// Brings paused hotkeys back should the window never do it.
 const TIMER_HOTKEYS: usize = 2;
@@ -508,9 +504,7 @@ impl App {
         let hwnd = self.hwnd.0 as usize;
         let (ring, seconds) = (self.ring.clone(), self.cfg.replay_seconds);
         rt::thread::spawn("save", move || {
-            // The sound up to the press is still on its way through the mixer
-            // and encoder.
-            rt::thread::sleep_ms(SAVE_DELAY_MS);
+            record::wait_for_sound(&ring, end);
             let start = clock::now();
             let clip = ring.lock().snapshot(seconds, end);
             // Only now, so the lock isn't held by a thread that can be starved.

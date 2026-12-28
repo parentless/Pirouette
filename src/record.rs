@@ -85,6 +85,20 @@ impl Drop for Recording {
     }
 }
 
+/// Audio is mixed and encoded a little behind real time, more so with tracks
+/// for single apps. Wait until the buffer has it up to `until`, but not for
+/// long: a device may have stopped sending any.
+pub fn wait_for_sound(ring: &Mutex<Ring>, until: i64) {
+    // The last picture takes a moment too.
+    thread::sleep_ms(250);
+    for _ in 0..20 {
+        if ring.lock().heard_until(until) {
+            break;
+        }
+        thread::sleep_ms(20);
+    }
+}
+
 fn write(ring: &Mutex<Ring>, file: &str, stop: &AtomicBool) -> Outcome {
     let names = ring.lock().audio_names();
     let mut w = Mp4Writer::create(file, names).map_err(|e| e.to_string())?;
@@ -93,8 +107,7 @@ fn write(ring: &Mutex<Ring>, file: &str, stop: &AtomicBool) -> Outcome {
     loop {
         if stop_at.is_none() && stop.load(Ordering::Relaxed) {
             stop_at = Some(clock::now());
-            // Audio is mixed a little behind real time; let it catch up.
-            thread::sleep_ms(300);
+            wait_for_sound(ring, clock::now());
         }
         let batch = ring.lock().take_recorded();
         // After an early end the ring may already hold the next format.
