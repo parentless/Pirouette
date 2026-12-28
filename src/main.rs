@@ -15,6 +15,7 @@ mod clock;
 mod config;
 mod cursor;
 mod encoder;
+mod follow;
 mod games;
 mod hotkeys;
 mod icon;

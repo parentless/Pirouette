@@ -17,6 +17,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::rt::{Mutex, OnceLock};
 
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::KernelStreaming::{SPEAKER_FRONT_LEFT, SPEAKER_FRONT_RIGHT, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::MediaFoundation::*;
@@ -25,6 +26,7 @@ use windows::Win32::System::Com::*;
 use windows::core::{HSTRING, Interface, Result};
 
 use crate::clock::{self, SECOND};
+use crate::follow::{self, Follow};
 use crate::log;
 use crate::mux::{AUDIO_BITRATE, AUDIO_CHANNELS, AUDIO_RATE};
 use crate::ring::{Packet, Ring};
@@ -130,13 +132,13 @@ impl AudioConfig {
             .collect()
     }
 
-    /// Whether a source is heard on a track. The mix is system audio and mic,
-    /// or the apps when neither of those is recorded.
+    /// Whether a source is heard on a track. The mix has everything, and as
+    /// system audio already includes the apps, they're only added without it.
     fn feeds(&self, track: TrackKind, source: Kind) -> bool {
         match (track, source) {
-            (TrackKind::Mix, Kind::System | Kind::Mic) => true,
-            (TrackKind::Mix, Kind::App { .. }) => !self.system && !self.mic,
-            (TrackKind::System, Kind::System) | (TrackKind::Mic, Kind::Mic) => true,
+            (TrackKind::Mix, Kind::System | Kind::Elsewhere | Kind::Mic) => true,
+            (TrackKind::Mix, Kind::App { .. }) => !self.system,
+            (TrackKind::System, Kind::System | Kind::Elsewhere) | (TrackKind::Mic, Kind::Mic) => true,
             (TrackKind::App(t), Kind::App { track, .. }) => t == track,
             _ => false,
         }
@@ -210,23 +212,9 @@ pub fn apps_with_audio() -> Vec<String> {
         let Ok(e) = enumerator() else { return out };
         let Ok(list) = e.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else { return out };
         for i in 0..list.GetCount().unwrap_or(0) {
-            let Ok(manager) = list.Item(i).and_then(|d| d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)) else {
-                continue;
-            };
-            let Ok(sessions) = manager.GetSessionEnumerator() else { continue };
-            for j in 0..sessions.GetCount().unwrap_or(0) {
-                let Ok(session) = sessions.GetSession(j).and_then(|s| s.cast::<IAudioSessionControl2>()) else {
-                    continue;
-                };
-                let pid = session.GetProcessId().unwrap_or(0);
-                if pid == 0 || session.IsSystemSoundsSession() == windows::Win32::Foundation::S_OK {
-                    continue;
-                }
-                let Some(exe) = crate::util::process_path(pid) else { continue };
-                let exe = crate::rt::path::file_name(&exe).to_string();
-                if !["pirouette.exe", "pirouette-small.exe", "pirouette-ui.exe"].iter().any(|n| exe.eq_ignore_ascii_case(n))
-                    && !out.iter().any(|o| o.eq_ignore_ascii_case(&exe))
-                {
+            let Ok(d) = list.Item(i) else { continue };
+            for exe in apps_on(&d) {
+                if !out.iter().any(|o| o.eq_ignore_ascii_case(&exe)) {
                     out.push(exe);
                 }
             }
@@ -236,9 +224,37 @@ pub fn apps_with_audio() -> Vec<String> {
     out
 }
 
+/// The same for one output.
+fn apps_on(output: &IMMDevice) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    unsafe {
+        let Ok(manager) = output.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { return out };
+        let Ok(sessions) = manager.GetSessionEnumerator() else { return out };
+        for j in 0..sessions.GetCount().unwrap_or(0) {
+            let Ok(session) = sessions.GetSession(j).and_then(|s| s.cast::<IAudioSessionControl2>()) else {
+                continue;
+            };
+            let pid = session.GetProcessId().unwrap_or(0);
+            if pid == 0 || session.IsSystemSoundsSession() == windows::Win32::Foundation::S_OK {
+                continue;
+            }
+            let Some(exe) = crate::util::process_path(pid) else { continue };
+            let exe = crate::rt::path::file_name(&exe).to_string();
+            if !["pirouette.exe", "pirouette-small.exe", "pirouette-ui.exe"].iter().any(|n| exe.eq_ignore_ascii_case(n))
+                && !out.iter().any(|o| o.eq_ignore_ascii_case(&exe))
+            {
+                out.push(exe);
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
     System,
+    /// Another output, while the default one is silent (see follow.rs).
+    Elsewhere,
     Mic,
     /// One app's process tree, for app track `track`.
     App { track: usize, pid: u32 },
@@ -248,6 +264,7 @@ impl Kind {
     fn describe(self) -> String {
         match self {
             Kind::System => "system audio".into(),
+            Kind::Elsewhere => "the output that has sound".into(),
             Kind::Mic => "microphone".into(),
             Kind::App { pid, .. } => format!("app audio (pid {pid})"),
         }
@@ -324,12 +341,15 @@ struct Health {
     bad_times: u32,
     /// Loudest sample, 0 to 1.
     peak: f32,
+    /// When there was last something to hear, or when it was opened.
+    heard: i64,
     reported: bool,
 }
 
 impl Health {
     fn new() -> Self {
-        Self { opened: clock::now(), packets: 0, gaps: 0, bad_times: 0, peak: 0.0, reported: false }
+        let now = clock::now();
+        Self { opened: now, packets: 0, gaps: 0, bad_times: 0, peak: 0.0, heard: now, reported: false }
     }
 
     fn text(&self) -> String {
@@ -352,6 +372,10 @@ impl Health {
         if !self.reported && clock::now() - self.opened > 10 * SECOND {
             self.reported = true;
             log!("audio: {}, first 10 s: {}", kind.describe(), self.text());
+            if kind == Kind::System && self.peak == 0.0 {
+                // Maybe nothing is playing, or it's playing on another output.
+                crate::rt::thread::spawn("audio-report", log_devices);
+            }
         }
     }
 }
@@ -369,17 +393,26 @@ fn device_format(client: &IAudioClient) -> String {
 
 impl Source {
     /// Fails with the device's name, if it was found.
-    fn open(kind: Kind, cfg: &AudioConfig) -> core::result::Result<Self, (String, &'static str, windows::core::Error)> {
+    /// `elsewhere`: the output's id for `Kind::Elsewhere`.
+    fn open(
+        kind: Kind,
+        cfg: &AudioConfig,
+        elsewhere: &str,
+    ) -> core::result::Result<Self, (String, &'static str, windows::core::Error)> {
         let mut name = String::new();
-        Self::open_named(kind, cfg, &mut name).map_err(|(step, e)| (name, step, e))
+        Self::open_named(kind, cfg, elsewhere, &mut name).map_err(|(step, e)| (name, step, e))
     }
 
-    fn open_named(kind: Kind, cfg: &AudioConfig, name: &mut String) -> Step<Self> {
+    fn open_named(kind: Kind, cfg: &AudioConfig, elsewhere: &str, name: &mut String) -> Step<Self> {
+        let chosen = match kind {
+            Kind::Mic => cfg.mic_device.as_str(),
+            Kind::Elsewhere => elsewhere,
+            _ => cfg.system_device.as_str(),
+        };
         let (client, device) = match kind {
-            Kind::System | Kind::Mic => unsafe {
+            Kind::System | Kind::Elsewhere | Kind::Mic => unsafe {
                 let e = enumerator().map_err(step("asking Windows for its devices"))?;
-                let (flow, chosen) =
-                    if kind == Kind::Mic { (eCapture, &cfg.mic_device) } else { (eRender, &cfg.system_device) };
+                let flow = if kind == Kind::Mic { eCapture } else { eRender };
                 let device = if chosen.is_empty() {
                     e.GetDefaultAudioEndpoint(flow, eConsole).map_err(step("finding the default device"))?
                 } else {
@@ -392,8 +425,11 @@ impl Source {
         };
         let capture = start_client(&client, kind != Kind::Mic)?;
         if !name.is_empty() {
-            let chosen = if kind == Kind::Mic { &cfg.mic_device } else { &cfg.system_device };
-            let which = if chosen.is_empty() { "the default" } else { "chosen in the settings" };
+            let which = match kind {
+                _ if chosen.is_empty() => "the default",
+                Kind::Elsewhere => "as the default one is silent",
+                _ => "chosen in the settings",
+            };
             log!("audio: {} is \"{name}\", {which}, {}", kind.describe(), device_format(&client));
         }
         Ok(Self {
@@ -453,12 +489,17 @@ impl Source {
                     }
                     // Otherwise it's jitter: append contiguously.
                 }
+                let mut peak = 0f32;
                 for f in skip..frames as usize {
                     for c in 0..CH {
                         let s = samples.get(f * CH + c).copied().unwrap_or(0.0);
-                        self.health.peak = self.health.peak.max(s.abs());
+                        peak = peak.max(s.abs());
                         self.fifo.push_back(s * self.gain);
                     }
+                }
+                self.health.peak = self.health.peak.max(peak);
+                if peak > follow::QUIET {
+                    self.health.heard = clock::now();
                 }
                 self.capture.ReleaseBuffer(frames)?;
             }
@@ -743,6 +784,27 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, stop: Arc<AtomicBool>, prob
     }
 }
 
+/// The id of the output that's playing the loudest right now, if any is.
+fn loudest_output(except: &[&str]) -> Option<String> {
+    let mut best = (follow::QUIET, None);
+    unsafe {
+        let list = enumerator().ok()?.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).ok()?;
+        for i in 0..list.GetCount().unwrap_or(0) {
+            let Ok(d) = list.Item(i) else { continue };
+            let id = device_id(&d);
+            if except.contains(&id.as_str()) {
+                continue;
+            }
+            let meter = d.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None);
+            let peak = meter.and_then(|m| m.GetPeakValue()).unwrap_or(0.0);
+            if peak > best.0 {
+                best = (peak, Some(id));
+            }
+        }
+    }
+    best.1
+}
+
 fn default_device(kind: Kind) -> Option<String> {
     let flow = if kind == Kind::Mic { eCapture } else { eRender };
     unsafe { enumerator().ok()?.GetDefaultAudioEndpoint(flow, eConsole).ok().map(|d| device_id(&d)) }
@@ -757,6 +819,7 @@ struct Sources {
     failed: Vec<Kind>,
     /// When to try the system and mic devices again, and why they failed.
     retry: Vec<Retry>,
+    follow: Follow,
 }
 
 struct Retry {
@@ -776,7 +839,11 @@ fn backoff(attempts: u32) -> i64 {
 
 impl Sources {
     fn open(&mut self, kind: Kind, cfg: &AudioConfig) {
-        match Source::open(kind, cfg) {
+        self.open_on(kind, cfg, "");
+    }
+
+    fn open_on(&mut self, kind: Kind, cfg: &AudioConfig, elsewhere: &str) {
+        match Source::open(kind, cfg, elsewhere) {
             Ok(s) => {
                 match self.retry.iter().find(|r| r.kind == kind) {
                     Some(r) => log!("audio: opened {} on try {}", kind.describe(), r.attempts + 2),
@@ -789,8 +856,8 @@ impl Sources {
             Err((device, step, e)) => {
                 let code = e.code().0 as u32;
                 let on = if device.is_empty() { String::new() } else { format!(" (\"{device}\")") };
-                if matches!(kind, Kind::App { .. }) {
-                    // Tried once per process.
+                if matches!(kind, Kind::App { .. } | Kind::Elsewhere) {
+                    // Tried once per process, or until the devices change.
                     log!("audio: couldn't open {}, {step} failed: {}", kind.describe(), trouble::describe(&e));
                     self.failed.push(kind);
                     return;
@@ -857,6 +924,43 @@ impl Sources {
         }
     }
 
+    /// Once a second, for "default" as the output: also record another one
+    /// while the default is silent and that one isn't.
+    fn update_elsewhere(&mut self, cfg: &AudioConfig, changed: bool) {
+        if changed {
+            self.failed.retain(|&k| k != Kind::Elsewhere);
+        }
+        self.list.retain(|s| s.kind != Kind::Elsewhere || !s.lost);
+        if !cfg.system || !cfg.system_device.is_empty() || self.failed.contains(&Kind::Elsewhere) {
+            return;
+        }
+        let Some(system) = self.list.iter().find(|s| s.kind == Kind::System) else { return };
+        let (default, heard, peak) = (system.device.clone(), system.health.heard, system.health.peak);
+        // It may have become the default.
+        self.list.retain(|s| s.kind != Kind::Elsewhere || s.device != default);
+        let other = self.list.iter().find(|s| s.kind == Kind::Elsewhere);
+        let latest = other.map_or(heard, |s| s.health.heard.max(heard));
+        let never = other.is_none() && peak <= follow::QUIET;
+        let now = clock::now();
+        let loudest = if Follow::should_look((now - latest) / SECOND, never) {
+            loudest_output(&[&default, other.map_or("", |s| &s.device)])
+        } else {
+            None
+        };
+        let default_plays = peak > follow::QUIET && now - heard < SECOND;
+        match self.follow.check(other.is_some(), default_plays, loudest) {
+            follow::Step::Stay => {}
+            follow::Step::Follow(id) => {
+                self.list.retain(|s| s.kind != Kind::Elsewhere);
+                self.open_on(Kind::Elsewhere, cfg, &id);
+            }
+            follow::Step::Return => {
+                log!("audio: the default output has sound again");
+                self.list.retain(|s| s.kind != Kind::Elsewhere);
+            }
+        }
+    }
+
     fn update_apps(&mut self, cfg: &AudioConfig, tracks: &[TrackKind]) {
         // Listing every process isn't free, and most setups have no app tracks.
         if !tracks.iter().any(|t| matches!(t, TrackKind::App(_))) {
@@ -901,7 +1005,7 @@ fn session(
     let tracks = cfg.tracks();
     let encoders = tracks.iter().map(|_| AacEncoder::new()).collect::<Result<Vec<_>>>();
     let mut encoders = encoders.inspect_err(|_| log!("audio: couldn't set up Windows' AAC encoder"))?;
-    let mut sources = Sources { list: Vec::new(), failed: Vec::new(), retry: Vec::new() };
+    let mut sources = Sources { list: Vec::new(), failed: Vec::new(), retry: Vec::new(), follow: Follow::default() };
     // Windows tells us when devices come and go. If that's unavailable, fall
     // back to checking every second.
     let watch = DeviceWatch::new().map_err(|e| log!("audio: no device notifications, polling instead: {e}")).ok();
@@ -925,6 +1029,11 @@ fn session(
                 if e.code() == AUDCLNT_E_DEVICE_INVALIDATED {
                     log!("audio: {} went away: {}", s.kind.describe(), trouble::describe(&e));
                     s.lost = true;
+                } else if s.kind == Kind::Elsewhere {
+                    // Only an extra: the others carry on.
+                    log!("audio: reading {} failed: {}", s.kind.describe(), trouble::describe(&e));
+                    s.lost = true;
+                    sources.failed.push(s.kind);
                 } else {
                     log!("audio: reading {} failed", s.kind.describe());
                     return Err(e);
@@ -941,6 +1050,7 @@ fn session(
                 log!("audio: Windows reported a device change");
             }
             sources.update_devices(cfg, changed || watch.is_none(), settled);
+            sources.update_elsewhere(cfg, changed);
             set_problem(problem, sources.problem());
         }
         if now - last_app_check > 2 * SECOND {
@@ -989,8 +1099,8 @@ fn set_problem(problem: &Mutex<Vec<Trouble>>, now: Vec<Trouble>) {
 /// Voicemeeter and friends fire dozens while they start up.
 const SETTLE: i64 = SECOND * 3 / 2;
 
-/// Every audio device and the apps using sound, to go with an error. One of
-/// them may be what holds the device.
+/// Every audio device and which apps use it, to go with an error or silence.
+/// One of them may be what holds the device, or play on another one.
 fn log_devices() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -1016,10 +1126,11 @@ fn log_devices() {
                     _ => continue,
                 };
                 let is_default = if device_id(&d) == default { ", the default" } else { "" };
-                log!("audio:   {what} \"{}\": {state}{is_default}", device_name(&d));
+                let apps = if flow == eRender && state == "ready" { apps_on(&d) } else { Vec::new() };
+                let apps = if apps.is_empty() { String::new() } else { format!(", used by {}", apps.join(", ")) };
+                log!("audio:   {what} \"{}\": {state}{is_default}{apps}", device_name(&d));
             }
         }
-        log!("audio:   apps using sound: {}", apps_with_audio().join(", "));
         CoUninitialize();
     }
 }
@@ -1173,7 +1284,12 @@ mod tests {
             let code = if in_use { AUDCLNT_E_DEVICE_IN_USE } else { windows::Win32::Foundation::E_FAIL };
             Retry { kind, attempts, next: 0, code: code.0 as u32, device: "Headset".into() }
         };
-        let mut sources = Sources { list: Vec::new(), failed: Vec::new(), retry: vec![retry(Kind::System, 1, true)] };
+        let mut sources = Sources {
+            list: Vec::new(),
+            failed: Vec::new(),
+            retry: vec![retry(Kind::System, 1, true)],
+            follow: Follow::default(),
+        };
         let line = |s: &Sources| trouble::line(&s.problem());
         assert_eq!(line(&sources), "");
         sources.retry = vec![retry(Kind::System, 2, true)];
@@ -1182,6 +1298,30 @@ mod tests {
         assert_eq!(line(&sources), "Audio error: output locked by another app, mic won't open (0x80004005)");
         sources.retry = vec![retry(Kind::Mic, 5, false)];
         assert_eq!(line(&sources), "Audio error: mic won't open (0x80004005)");
+    }
+
+    #[test]
+    fn the_first_track_has_every_sound_once() {
+        let config = |system, mic| AudioConfig {
+            system,
+            system_device: String::new(),
+            mic,
+            mic_device: String::new(),
+            mic_volume: 1.0,
+            separate: true,
+            apps: vec![AppTrack::parse("Discord: discord.exe").unwrap()],
+        };
+        let heard = |c: AudioConfig| {
+            [Kind::System, Kind::Mic, Kind::App { track: 0, pid: 1 }].map(|kind| c.feeds(TrackKind::Mix, kind))
+        };
+        // System audio has the app already.
+        assert_eq!(heard(config(true, true)), [true, true, false]);
+        assert!(config(true, true).feeds(TrackKind::Mix, Kind::Elsewhere));
+        assert!(config(true, true).feeds(TrackKind::System, Kind::Elsewhere));
+        assert!(!config(true, true).feeds(TrackKind::Mic, Kind::Elsewhere));
+        // Without it, the app was missing when the microphone was on.
+        assert_eq!(heard(config(false, true)), [true, true, true]);
+        assert_eq!(heard(config(false, false)), [true, true, true]);
     }
 
     #[test]
