@@ -29,6 +29,7 @@ mod record;
 mod ring;
 mod rt;
 mod settings;
+mod sides;
 mod spill;
 mod status;
 mod theme;

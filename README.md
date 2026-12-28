@@ -116,7 +116,7 @@ A replay recorder runs all the time, for the few moments you want to keep. So ev
 
 - **Hotkeys:** any key with Ctrl, Alt or Shift, like <kbd>Ctrl</kbd>+<kbd>\\</kbd>, even if another app already uses it or blocks it. Then both apps react. Holding <kbd>Shift</kbd> as well, to run in a game, doesn't get in the way. One limit: if the app in front runs as administrator, and another app has the same hotkey, Pirouette has to run as administrator too.
 - **Video:** monitor, resolution, 10 to 360 fps, H.264 or HEVC, bitrate, and whether the cursor is drawn.
-- **Audio:** system sound from the default or a chosen output (if the default is silent and another output isn't, Pirouette records that one too), plus a microphone with its own volume. Each can get a separate track. On Windows 11, single apps can too (`Discord: discord.exe`).
+- **Audio:** system sound from the default or a chosen output (if the default is silent and another output isn't, Pirouette records that one too), plus a microphone with its own volume. If your voice is only on one side of it, like with many audio interfaces, it still goes to both ears. Each can get a separate track. On Windows 11, single apps can too (`Discord: discord.exe`).
 - **Clip names:** after the app on screen, like `cs2 2026-12-26 21-14-03.mp4`. That's how the window sorts them by game.
 - **Audio trouble:** if a device can't be recorded, a warning sign shows up at the bottom of the window. Click it for what's wrong and how to fix it, and for details to send to someone who helps you.
 

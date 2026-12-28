@@ -30,6 +30,7 @@ use crate::follow::{self, Follow};
 use crate::log;
 use crate::mux::{AUDIO_BITRATE, AUDIO_CHANNELS, AUDIO_RATE};
 use crate::ring::{Packet, Ring};
+use crate::sides::Sides;
 use crate::trouble::{self, Part, Trouble};
 
 const CH: usize = AUDIO_CHANNELS as usize;
@@ -284,6 +285,10 @@ struct Source {
     start: i64,
     /// This source's samples for the frame being mixed.
     block: Vec<f32>,
+    /// Only used for the microphone.
+    sides: Sides,
+    /// How often that was found, so it isn't logged forever.
+    one_sided: u32,
     /// The device went away; drop this source and reopen it.
     lost: bool,
     health: Health,
@@ -339,8 +344,9 @@ struct Health {
     /// Places where Windows lost some sound before we got it.
     gaps: u32,
     bad_times: u32,
-    /// Loudest sample, 0 to 1.
+    /// Loudest sample, 0 to 1, and the same for left and right.
     peak: f32,
+    sides: [f32; CH],
     /// When there was last something to hear, or when it was opened.
     heard: i64,
     reported: bool,
@@ -349,7 +355,7 @@ struct Health {
 impl Health {
     fn new() -> Self {
         let now = clock::now();
-        Self { opened: now, packets: 0, gaps: 0, bad_times: 0, peak: 0.0, heard: now, reported: false }
+        Self { opened: now, packets: 0, gaps: 0, bad_times: 0, peak: 0.0, sides: [0.0; CH], heard: now, reported: false }
     }
 
     fn text(&self) -> String {
@@ -359,9 +365,10 @@ impl Health {
             _ => "",
         };
         format!(
-            "{} packets, loudest {}%{quiet}, {} gaps, {} bad timestamps",
+            "{} packets, loudest {}% left and {}% right{quiet}, {} gaps, {} bad timestamps",
             self.packets,
-            (self.peak * 100.0) as u32,
+            (self.sides[0] * 100.0) as u32,
+            (self.sides[1] * 100.0) as u32,
             self.gaps,
             self.bad_times
         )
@@ -441,6 +448,8 @@ impl Source {
             fifo: VecDeque::new(),
             start: 0,
             block: vec![0.0; FRAME * CH],
+            sides: Sides::default(),
+            one_sided: 0,
             lost: false,
             health: Health::new(),
         })
@@ -489,13 +498,26 @@ impl Source {
                     }
                     // Otherwise it's jitter: append contiguously.
                 }
+                if self.kind == Kind::Mic
+                    && self.sides.listen(samples)
+                    && let Some(side) = self.sides.only()
+                {
+                    self.one_sided += 1;
+                    if self.one_sided <= 3 {
+                        log!("audio: the microphone only has sound on the {side}, putting it in both ears");
+                    }
+                }
                 let mut peak = 0f32;
                 for f in skip..frames as usize {
-                    for c in 0..CH {
-                        let s = samples.get(f * CH + c).copied().unwrap_or(0.0);
+                    let mut pair = [0, 1].map(|c| samples.get(f * CH + c).copied().unwrap_or(0.0));
+                    for (most, s) in self.health.sides.iter_mut().zip(pair) {
+                        *most = most.max(s.abs());
                         peak = peak.max(s.abs());
-                        self.fifo.push_back(s * self.gain);
                     }
+                    if self.kind == Kind::Mic {
+                        pair = self.sides.place(pair);
+                    }
+                    self.fifo.extend(pair.map(|s| s * self.gain));
                 }
                 self.health.peak = self.health.peak.max(peak);
                 if peak > follow::QUIET {
