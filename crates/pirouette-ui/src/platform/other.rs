@@ -1,5 +1,5 @@
 //! Stand-ins for non-Windows development builds.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub fn single_instance() -> bool {
@@ -29,6 +29,13 @@ pub fn reveal(path: &Path) -> Result<(), String> {
 pub fn trash(path: &Path) -> Result<bool, String> {
     std::fs::remove_file(path).map(|_| false).map_err(|e| e.to_string())
 }
+
+/// Only Windows has one whose files say where they came from.
+pub fn recycle_bin(_folder: &Path) -> Option<PathBuf> {
+    None
+}
+
+pub fn recycle_bin_changed(_bin: &Path) {}
 
 pub fn copy_file(_path: &Path) -> Result<(), String> {
     Err("Copying files to the clipboard is Windows only".into())

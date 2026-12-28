@@ -253,7 +253,7 @@ impl Render for PirouetteApp {
             // Holds the keyboard focus; its keys bubble up to `on_key`.
             .child(div().absolute().size_0().track_focus(&self.focus));
         if let Some(full) = self.render_full(cx) {
-            return root.child(full).children(self.render_toast()).into_any_element();
+            return root.child(full).children(self.render_toast(cx)).into_any_element();
         }
 
         let settings = self.editor.is_none() && self.tab == Tab::Settings;
@@ -263,6 +263,9 @@ impl Render for PirouetteApp {
         } else if settings {
             // Nothing scrolls into its top strip.
             (self.render_settings(window, cx).into_any_element(), true)
+        } else if self.tab == Tab::Deleted {
+            let at_top = self.deleted_at_top();
+            (self.render_deleted(cx).into_any_element(), at_top)
         } else {
             let at_top = self.clips_at_top();
             (self.render_clips(window, cx).into_any_element(), at_top)
@@ -301,7 +304,7 @@ impl Render for PirouetteApp {
             .children(self.render_pick(window, cx))
             .children(self.render_color(window, cx))
             .children(self.render_help(window, cx))
-            .children(self.render_toast())
+            .children(self.render_toast(cx))
             // Outer frame, drawn last so it sits on top of everything.
             .child(div().absolute().top_0().left_0().size_full().border_1().border_color(c(EDGE)))
             .into_any_element()
@@ -388,6 +391,12 @@ impl PirouetteApp {
             }
             self.editor_key(k, m.shift, cx);
             return;
+        }
+        if k == "z" && m.secondary() {
+            return self.undo_delete(cx);
+        }
+        if self.tab == Tab::Deleted {
+            return self.deleted_key(ev, cx);
         }
         if self.tab != Tab::Clips {
             if k == "escape" {
@@ -660,11 +669,14 @@ impl PirouetteApp {
         Some(layer.child(panel).children(sizes).into_any_element())
     }
 
-    fn render_toast(&self) -> Option<AnyElement> {
+    fn render_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = self.toast.as_ref()?;
         let bottom = if self.editor.is_some() { FOOT_H + 12.0 } else { 14.0 };
         let pill = div()
             .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(12.))
             .px(px(14.))
             .py(px(9.))
             .rounded(px(9.))
@@ -678,7 +690,28 @@ impl PirouetteApp {
                 blur_radius: px(20.),
                 spread_radius: px(0.),
             }])
-            .child(t.text.clone());
+            .child(div().min_w_0().child(t.text.clone()))
+            .when(t.undo.is_some(), |d| {
+                d.py(px(5.)).pr(px(6.)).child(
+                    div()
+                        .id("undo")
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .h(px(26.))
+                        .px(px(10.))
+                        .rounded(px(6.))
+                        .bg(c(BTN))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c(BTN_HOVER)))
+                        .active(|s| s.bg(c(BTN_PRESS)))
+                        .child(crate::gfx::icon(Icon::Undo, TEXT))
+                        .child("Undo")
+                        .on_click(cx.listener(|this, _, _, cx| this.undo_delete(cx))),
+                )
+            });
         let pill: AnyElement = if t.closing {
             anim::exit(pill, ("toast-out", t.id), 150, 6.0).into_any_element()
         } else {
@@ -980,6 +1013,25 @@ mod window_tests {
     }
 
     #[gpui::test]
+    fn only_a_change_of_a_tracks_app_redraws(cx: &mut TestAppContext) {
+        crate::backend::use_demo();
+        let (app, cx) = cx.add_window_view(|window, cx| PirouetteApp::new(window, cx));
+        let running = |names: &[&str]| names.iter().map(|n| n.to_string()).collect();
+        app.update(cx, |app, cx| {
+            app.config.app_tracks = vec!["Voice: Discord.exe".into(), "Game: cs2".into()];
+            app.config.separate_audio_tracks = false;
+            app.show_audio_settings(cx);
+            assert!(!app.on_running(running(&["discord.exe"])), "the list isn't shown");
+            app.config.separate_audio_tracks = true;
+            app.running = None;
+            assert!(!app.on_running(running(&["discord.exe", "cs2.exe"])), "both open, as assumed");
+            assert!(app.on_running(running(&["discord.exe"])), "the game was closed");
+            assert!(!app.on_running(running(&["discord.exe", "notepad.exe"])), "not a track");
+            assert!(app.on_running(running(&["cs2.exe"])));
+        });
+    }
+
+    #[gpui::test]
     fn sounds_are_turned_down_and_off_with_the_mouse(cx: &mut TestAppContext) {
         crate::backend::use_demo();
         let (app, cx) = cx.add_window_view(|window, cx| PirouetteApp::new(window, cx));
@@ -1149,8 +1201,8 @@ mod window_tests {
             cx.run_until_parked();
             cx.update(|_, cx| app.read(cx).help.is_some())
         };
-        // Right above Settings, at the end of the line.
-        let sign = cx.update(|window, _| point(px(SIDE_W - 28.), window.viewport_size().height - px(66.)));
+        // Right above Deleted and Settings, at the end of the line.
+        let sign = cx.update(|window, _| point(px(SIDE_W - 28.), window.viewport_size().height - px(104.)));
         set(status(vec![]), cx);
         cx.simulate_click(sign, Default::default());
         assert!(!open(cx), "nothing is wrong");

@@ -127,6 +127,7 @@ impl PirouetteApp {
         self.part_moved = Some(now);
         self.part_spread = Tween::new(0.0, 1.0, Duration::from_millis(300), now);
         self.settings_scroll.set_offset(point(px(0.), px(0.)));
+        self.ask_running();
         cx.notify();
     }
 
@@ -553,13 +554,14 @@ impl PirouetteApp {
     /// The apps that get a track of their own.
     fn app_tracks(&self, cx: &mut Context<Self>) -> Div {
         let intro = if self.devices.app_capture {
-            "Give single apps a track of their own, like voice chat. Several apps can share one: \"Voice: discord.exe, ts3client.exe\"."
+            "Give single apps a track of their own, like voice chat. An app is only in clips made while it was open. Several apps can share one: \"Voice: discord.exe, ts3client.exe\"."
         } else {
             "Recording single apps needs Windows 11."
         };
         let mut rows = div().flex().flex_col().gap(px(6.)).mt(px(10.));
         for (i, track) in self.config.app_tracks.iter().enumerate() {
             let (name, apps) = settings::track_parts(track);
+            let closed = self.running.as_ref().is_some_and(|r| !settings::track_is_open(track, r));
             rows = rows.child(
                 div()
                     .flex()
@@ -570,8 +572,9 @@ impl PirouetteApp {
                     .pr(px(5.))
                     .rounded(px(7.))
                     .bg(c(BTN2))
-                    .child(div().flex_none().max_w(px(180.)).truncate().font_weight(FontWeight::MEDIUM).child(name.to_string()))
-                    .child(div().flex_1().min_w_0().truncate().text_color(c(DIM)).child(apps.to_string()))
+                    .child(div().flex_none().max_w(px(180.)).truncate().font_weight(FontWeight::MEDIUM).when(closed, |d| d.text_color(c(DIM)).opacity(0.7)).child(name.to_string()))
+                    .child(div().flex_1().min_w_0().truncate().text_color(c(DIM)).when(closed, |d| d.opacity(0.7)).child(apps.to_string()))
+                    .when(closed, |d| d.child(div().flex_none().text_size(px(12.)).text_color(c(DIM)).child("Not open")))
                     .child(
                         div()
                             .id(("untrack", i))

@@ -52,7 +52,7 @@ The picture there is a light preview, so the clip itself looks smoother and shar
 
 The picture is never re-encoded, so saving is quick and looks exactly like the original. In return, the start snaps back to the nearest keyframe before it, about one a second.
 
-**Every sound gets a lane.** Turn the game down, your friends up, or your microphone off, and hear it while the clip plays. Sounds that are off aren't left in the saved file. Clips from before, and clips with a single track, have one lane for everything. For one lane each, turn on **Separate tracks** in the settings, and on Windows 11 add apps like your game or Discord.
+**Every sound gets a lane.** Turn the game down, your friends up, or your microphone off, and hear it while the clip plays. Sounds that are off aren't left in the saved file. Clips from before, and clips with a single track, have one lane for everything. For one lane each, turn on **Separate tracks** in the settings, and on Windows 11 add apps like your game or Discord. An app only gets a lane in clips made while it was open.
 
 ## Right-click, done
 
@@ -62,7 +62,15 @@ The picture is never re-encoded, so saving is quick and looks exactly like the o
 
 **Compress** makes a copy as close as it can get to the size you pick in the settings, and never over it: 8, 10, 15, 20, 25, 50 or 100 MB. It starts at 50. **Compress to** lets you pick another size for just this clip. If the first pass comes out too small or too big, it takes another, up to four in all, so no quality is given away. Only a clip where little happens can end up smaller, when more wouldn't make a difference. If the clip already fits, it's copied as it is. If not, or if it's an HEVC clip that Discord may not play, it's re-encoded to H.264 at the best quality that fits. Your graphics card does all of it if it can, from reading the clip to writing the new one. The sound stays exactly as recorded, unless a long clip needs the room. The picture does lose some quality, and more so for long clips and small sizes, where it gets smaller too. Trimming first helps, and the editor can do both in one go.
 
-**Copy file** puts the clip on the clipboard, ready to paste into a chat. **Delete** moves it to the Recycle Bin.
+**Copy file** puts the clip on the clipboard, ready to paste into a chat. **Delete** moves it to the Recycle Bin, and **Undo** in the message that follows brings it straight back.
+
+## Deleted isn't gone yet
+
+<p align="center">
+  <img src="docs/deleted.webp" alt="The Deleted clips page: faded clips with their size and when they were deleted, a Restore button on one of them, and Delete all for good at the top" width="860">
+</p>
+
+**Deleted** in the sidebar shows your clips that are in the Windows Recycle Bin, the newest deletion first, and how much space they take. Hover one to restore it or to delete it for good, or clear them all at once. Deleting for good asks first, because it can't be undone. Only clips that came from your clips folder are listed or deleted here. Everything else in the Recycle Bin is left alone.
 
 <details>
 <summary><b>Keyboard shortcuts in the window</b></summary>
@@ -76,6 +84,9 @@ The picture is never re-encoded, so saving is quick and looks exactly like the o
 | <kbd>Ctrl</kbd>+<kbd>C</kbd> | Copy file | <kbd>Esc</kbd> | Back to the library |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | Search | <kbd>F</kbd> | Full screen |
 | <kbd>Delete</kbd> | Move to the Recycle Bin | | |
+| <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Undo a delete, while its message is up | | |
+
+On the **Deleted** page, <kbd>Enter</kbd> restores the clip you picked, and <kbd>Delete</kbd> twice deletes it for good.
 
 </details>
 
@@ -118,7 +129,7 @@ A replay recorder runs all the time, for the few moments you want to keep. So ev
 
 - **Hotkeys:** any key with Ctrl, Alt or Shift, like <kbd>Ctrl</kbd>+<kbd>\\</kbd>, even if another app already uses it or blocks it. Then both apps react. Holding <kbd>Shift</kbd> as well, to run in a game, doesn't get in the way. One limit: if the app in front runs as administrator, and another app has the same hotkey, Pirouette has to run as administrator too.
 - **Video:** monitor, resolution, 10 to 360 fps, H.264 or HEVC, bitrate, and whether the cursor is drawn.
-- **Audio:** system sound from the default or a chosen output (if the default is silent and another output isn't, Pirouette records that one too), plus a microphone with its own volume. If your voice is only on one side of it, like with many audio interfaces, it still goes to both ears. Each can get a separate track. On Windows 11, single apps can too (`Discord: discord.exe`).
+- **Audio:** system sound from the default or a chosen output (if the default is silent and another output isn't, Pirouette records that one too), plus a microphone with its own volume. If your voice is only on one side of it, like with many audio interfaces, it still goes to both ears. Each can get a separate track. On Windows 11, single apps can too (`Discord: discord.exe`), and an app that's closed is left out of the clip.
 - **Clip names:** after the app on screen, like `cs2 2026-12-26 21-14-03.mp4`. That's how the window sorts them by game.
 - **Audio trouble:** if a device can't be recorded, a warning sign shows up at the bottom of the window. Click it for what's wrong and how to fix it, and for details to send to someone who helps you.
 

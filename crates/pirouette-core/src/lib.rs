@@ -6,6 +6,7 @@
 pub mod clips;
 pub mod discord;
 pub mod mp4;
+pub mod recycled;
 pub mod settings;
 pub mod sound;
 

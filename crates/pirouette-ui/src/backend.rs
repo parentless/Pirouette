@@ -3,19 +3,22 @@
 //! Every call the UI makes goes through here, so the demo backend
 //! (`PIROUETTE_DEMO=1`, for developing on a Mac) can stand in for the real one.
 //! Nothing in this file touches GPUI.
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use pirouette_core::clips::{ClipInfo, Stamp};
 use pirouette_core::discord::{AIM, Plan};
+use pirouette_core::recycled::{self, Deleted, Known};
 use pirouette_core::mp4::{Aac, Movie, Probe, Sound, TrimRange, TrimResult};
 use pirouette_core::settings::{AudioTrouble, Config, RecorderStatus};
 use pirouette_core::sound::{Action, Levels};
 pub use pirouette_media::{Bgra, CompressJob, Compressed, Playback, Rgba};
 
+use crate::platform;
 use crate::recorder::{Devices, Hevc, Recorder};
 
 static DEMO: OnceLock<bool> = OnceLock::new();
@@ -107,6 +110,12 @@ pub fn apps_with_audio() -> Vec<String> {
     (recorder().apps_with_audio)()
 }
 
+/// Everything that's running, as lowercase exe names.
+pub fn running_apps() -> HashSet<String> {
+    let names = if is_demo() { vec!["Discord.exe".into(), "explorer.exe".into()] } else { (recorder().running_apps)() };
+    names.into_iter().map(|n| n.to_lowercase()).collect()
+}
+
 pub fn hotkey_name(modifiers: u32, key: u32) -> String {
     (recorder().hotkey_name)(modifiers, key)
 }
@@ -131,7 +140,7 @@ pub fn read_status() -> Option<RecorderStatus> {
         });
     }
     // The file stays behind if the recorder is killed.
-    if !crate::platform::recorder_running() {
+    if !platform::recorder_running() {
         return None;
     }
     pirouette_core::settings::read_status(&config_dir())
@@ -148,6 +157,73 @@ pub fn scan(folder: &Path) -> Vec<ClipInfo> {
     let mut v = if is_demo() { demo::scan(folder) } else { pirouette_core::clips::scan(folder) };
     v.retain(|c| !c.file_name.contains(TEMP_MARK));
     v
+}
+
+/// What was deleted from the clips folder.
+#[derive(Default)]
+pub struct Bin {
+    /// Where that is, and when something last came or went.
+    pub dir: Option<PathBuf>,
+    pub modified: Option<SystemTime>,
+    /// The newest deletion first.
+    pub clips: Vec<Deleted>,
+}
+
+pub fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+pub fn deleted(folder: &Path) -> Bin {
+    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+    let Some(dir) = (if is_demo() { Some(demo::bin(folder)) } else { platform::recycle_bin(folder) }) else {
+        return Bin::default();
+    };
+    // Before looking: what changes from here on is found the next time.
+    let modified = modified(&dir);
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut clips = recycled::scan(&dir, folder, known.get_or_insert_default());
+    clips.retain(|d| !d.clip.file_name.contains(TEMP_MARK));
+    if is_demo() {
+        clips.iter_mut().for_each(|d| d.clip.duration_secs = demo::duration(&d.original));
+    }
+    Bin { dir: Some(dir), modified, clips }
+}
+
+/// Ok(true) = moved to the Recycle Bin, Ok(false) = deleted for good.
+pub fn trash(path: &Path) -> Result<bool, String> {
+    if !is_demo() {
+        return platform::trash(path);
+    }
+    let bin = demo::bin(path.parent().unwrap_or(path));
+    recycled::put(&bin, path, SystemTime::now()).map(|_| true).map_err(|e| e.to_string())
+}
+
+/// Put a deleted clip back; says where it is then.
+pub fn restore(d: &Deleted) -> io::Result<PathBuf> {
+    let result = d.restore();
+    bin_changed(std::slice::from_ref(d));
+    result
+}
+
+/// Delete for good. Says how many bytes that freed, and what's in the way of
+/// the rest. One that's gone already is fine.
+pub fn erase(list: &[Deleted]) -> (u64, Vec<io::Error>) {
+    let (mut freed, mut errors) = (0, Vec::new());
+    for d in list {
+        match d.erase() {
+            Ok(()) => freed += d.clip.size,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => errors.push(e),
+        }
+    }
+    bin_changed(list);
+    (freed, errors)
+}
+
+fn bin_changed(list: &[Deleted]) {
+    if let Some(dir) = list.first().and_then(|d| d.clip.path.parent()).filter(|_| !is_demo()) {
+        platform::recycle_bin_changed(dir);
+    }
 }
 
 pub fn games(clips: &[ClipInfo]) -> Vec<(String, usize)> {
@@ -208,8 +284,10 @@ pub fn peaks(path: &Path, track: usize, duration: f64, n: usize, progress: &mut 
     if is_demo() { Ok(demo::peaks(track, n)) } else { pirouette_media::peaks(path, track, duration, n, progress) }
 }
 
-pub fn thumbnail(path: &Path, max_width: u32) -> pirouette_media::Result<Rgba> {
-    if is_demo() { demo::thumbnail(path, max_width) } else { pirouette_media::thumbnail(path, max_width) }
+/// `name`: what the clip is called, or was before it was deleted. The demo goes
+/// by that.
+pub fn thumbnail(path: &Path, name: &Path, max_width: u32) -> pirouette_media::Result<Rgba> {
+    if is_demo() { demo::thumbnail(name, max_width) } else { pirouette_media::thumbnail(path, max_width) }
 }
 
 pub fn compress(job: &CompressJob, progress: &dyn Fn(f32), cancel: &AtomicBool) -> pirouette_media::Result<Compressed> {
@@ -325,6 +403,11 @@ mod demo {
         std::env::temp_dir().join("pirouette-demo")
     }
 
+    /// Stands in for the Recycle Bin.
+    pub fn bin(folder: &Path) -> PathBuf {
+        folder.join("bin")
+    }
+
     const CLIPS: [(&str, u64); 9] = [
         ("cs2 2026-12-16 21-14-03", 142),
         ("valorant 2026-12-16 20-31-44", 98),
@@ -370,7 +453,7 @@ mod demo {
     }
 
     /// 15..=60 s, stable per name; "(20 MB)" copies keep their parent's length.
-    fn duration(p: &Path) -> f64 {
+    pub fn duration(p: &Path) -> f64 {
         let s = stem(p);
         let base = s.split(" (").next().unwrap_or(&s).to_string();
         15.0 + (hash(&base) % 46) as f64

@@ -142,7 +142,7 @@ mod tests {
             data.extend((0..size).map(|n| (n as i64 * 7 + i) as u8 | 1));
             let mut ring = ring.lock();
             ring.push_video(Packet { pts: i * SECOND / FPS, key, data });
-            ring.push_audio(0, Packet { pts: i * SECOND / FPS, key: true, data: vec![i as u8; 100] });
+            ring.push_audio(0, Packet { pts: i * SECOND / FPS, key: true, data: vec![i as u8; 100] }, true);
         }
     }
 

@@ -1,4 +1,5 @@
 //! Clips: the hero and a virtualised grid of cards, in one scrolling list.
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
@@ -19,12 +20,12 @@ use crate::theme::*;
 use crate::view_side::Tip;
 use crate::widgets::{Look, Tnum, action, bar, length_badge};
 
-const PAD: f32 = 26.0;
+pub const PAD: f32 = 26.0;
 
 /// Card entrance delays on first show, ms.
 const DELAYS: [u64; 7] = [260, 300, 335, 365, 390, 410, 420];
 
-fn recent(t: Option<Instant>, ms: u64) -> bool {
+pub fn recent(t: Option<Instant>, ms: u64) -> bool {
     t.is_some_and(|t| t.elapsed() < Duration::from_millis(ms))
 }
 
@@ -276,25 +277,25 @@ impl PirouetteApp {
         line.into_any_element()
     }
 
+    /// The clip's picture, or a sign that there's none (yet). Fills its parent.
+    pub fn thumb_picture(&self, path: &Path) -> AnyElement {
+        match self.thumbs.get(path).map(|t| &t.state) {
+            Some(ThumbState::Ready(i)) => {
+                img(i.clone()).absolute().top_0().left_0().size_full().rounded(px(7.)).object_fit(ObjectFit::Cover).into_any_element()
+            }
+            _ => crate::widgets::missing_media(30.).into_any_element(),
+        }
+    }
+
     fn render_card(&mut self, pos: usize, clip: &ClipInfo, cw: f32, ch: f32, cx: &mut Context<Self>) -> AnyElement {
-        self.want_thumb(clip);
+        self.want_thumb(clip, &clip.path);
         let path = clip.path.clone();
         let selected = self.selected.as_ref() == Some(&path);
         let job = self.jobs.get(&path).map(|j| (j.shown, j.note.clone()));
-        let thumb_img = match self.thumbs.get(&path).map(|t| &t.state) {
-            Some(ThumbState::Ready(i)) => Some(i.clone()),
-            _ => None,
-        };
         let group: SharedString = format!("card-{pos}").into();
         let th = (cw * 9.0 / 16.0).round();
 
-        let mut thumb = div().relative().flex_none().w_full().h(px(th)).rounded(px(7.)).bg(c(FIELD));
-        thumb = match thumb_img {
-            Some(i) => thumb.child(
-                img(i).absolute().top_0().left_0().size_full().rounded(px(7.)).object_fit(ObjectFit::Cover),
-            ),
-            None => thumb.child(crate::widgets::missing_media(30.)),
-        };
+        let mut thumb = div().relative().flex_none().w_full().h(px(th)).rounded(px(7.)).bg(c(FIELD)).child(self.thumb_picture(&path));
         let mut outline = div()
             .absolute()
             .top_0()

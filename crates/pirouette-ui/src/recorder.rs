@@ -36,6 +36,8 @@ pub struct Recorder {
     pub devices: fn() -> Devices,
     /// Exe names of the apps with sound open.
     pub apps_with_audio: fn() -> Vec<String>,
+    /// Exe names of everything that's running.
+    pub running_apps: fn() -> Vec<String>,
     /// "Ctrl+Alt+F9" for modifier flags and a virtual key code.
     pub hotkey_name: fn(u32, u32) -> String,
     /// Play a .wav file, or the built-in chime for "".
@@ -49,6 +51,7 @@ impl Default for Recorder {
             set_autostart: |_| false,
             devices: Devices::default,
             apps_with_audio: Vec::new,
+            running_apps: Vec::new,
             hotkey_name: crate::hotkey::plain_name,
             play_sound: |_| {},
         }

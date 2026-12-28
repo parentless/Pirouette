@@ -99,18 +99,20 @@ impl PirouetteApp {
         let narrow = self.narrow;
         self.search.update(cx, |s, _| s.narrow = narrow);
         let now = Instant::now();
-        let in_settings = self.tab == Tab::Settings && self.editor.is_none();
+        let on_page = self.tab != Tab::Clips && self.editor.is_none();
 
         // Highlight positions. Anything but a click (a game vanishing) jumps.
         let row = self.filter_row();
         if self.nav_pill.target() != row as f32 {
             self.nav_pill = Tween::at(row as f32);
         }
-        let shade = if in_settings { 1.0 } else { 0.0 };
-        if self.settings_fade.target() != shade {
-            self.settings_fade.retarget(now, shade, Duration::from_millis(150));
+        for (tab, fade) in [(Tab::Settings, &mut self.settings_fade), (Tab::Deleted, &mut self.deleted_fade)] {
+            let shade = if on_page && self.tab == tab { 1.0 } else { 0.0 };
+            if fade.target() != shade {
+                fade.retarget(now, shade, Duration::from_millis(150));
+            }
         }
-        if !(self.nav_pill.done(now) && self.pill_spread.done(now) && self.settings_fade.done(now)) {
+        if ![self.nav_pill, self.pill_spread, self.settings_fade, self.deleted_fade].iter().all(|t| t.done(now)) {
             window.request_animation_frame();
         }
 
@@ -137,7 +139,7 @@ impl PirouetteApp {
         }
 
         let mut nav = div().relative().flex().flex_col().gap(px(2.));
-        if !in_settings {
+        if !on_page {
             let step = (self.pill_spread.value(now) * gfx::PILL_STEPS as f32).round() as u8;
             nav = nav.child(
                 gfx::fill(Kind::Pill(step), 7.)
@@ -149,40 +151,37 @@ impl PirouetteApp {
             );
         }
         for (i, (name, label, icon, count)) in entries.into_iter().enumerate() {
-            let on = !in_settings && i == row;
+            let on = !on_page && i == row;
             nav = nav.child(
                 nav_row(("nav", i), icon, label, on, narrow)
-                    .when(!narrow, |d| {
-                        d.child(
-                            div()
-                                .ml_auto()
-                                .flex_none()
-                                .text_size(px(11.5))
-                                .text_color(c(if on { 0xd8a9ab } else { DIM }))
-                                .tnum()
-                                .child(count.to_string()),
-                        )
-                    })
+                    .when(!narrow, |d| d.child(nav_count(count, on)))
                     .on_click(cx.listener(move |this, _, _, cx| this.pick_filter(i, &name, cx))),
             );
         }
 
-        let settings = div()
-            .relative()
-            .flex_none()
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .opacity(self.settings_fade.value(now))
-                    .child(gfx::fill(Kind::Pill(gfx::PILL_STEPS), 7.).size_full()),
-            )
-            .child(
-                nav_row("set-row", Icon::Gear, "Settings".into(), in_settings, narrow)
-                    .on_click(cx.listener(|this, _, _, cx| this.show_settings(cx))),
-            );
+        // A row for a page of its own, with a highlight that only fades.
+        let page = |fade: &Tween, row: gpui::Stateful<gpui::Div>| {
+            div()
+                .relative()
+                .flex_none()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .opacity(fade.value(now))
+                        .child(gfx::fill(Kind::Pill(gfx::PILL_STEPS), 7.).size_full()),
+                )
+                .child(row)
+        };
+        let (on, count) = (on_page && self.tab == Tab::Deleted, self.bin.clips().len());
+        let deleted = nav_row("bin-row", Icon::Trash, "Deleted".into(), on, narrow)
+            .when(!narrow && count > 0, |d| d.child(nav_count(count, on)))
+            .on_click(cx.listener(|this, _, _, cx| this.show_deleted(cx)));
+        let settings = nav_row("set-row", Icon::Gear, "Settings".into(), on_page && self.tab == Tab::Settings, narrow)
+            .on_click(cx.listener(|this, _, _, cx| this.show_settings(cx)));
+        let (deleted, settings) = (page(&self.deleted_fade, deleted), page(&self.settings_fade, settings));
 
         div()
             .flex_none()
@@ -197,6 +196,7 @@ impl PirouetteApp {
             .child(div().flex_none().mt(px(4.)).mb(px(14.)).child(self.search.clone()))
             .child(div().id("nav-scroll").flex_1().min_h_0().overflow_y_scroll().child(nav))
             .child(self.render_status(cx))
+            .child(deleted.mb(px(2.)))
             .child(settings)
     }
 
@@ -252,6 +252,11 @@ impl PirouetteApp {
             .on_click(cx.listener(|this, _, _, cx| this.toggle_help(cx)))
             .into_any_element()
     }
+}
+
+/// How many clips a row stands for.
+fn nav_count(n: usize, on: bool) -> gpui::Div {
+    div().ml_auto().flex_none().text_size(px(11.5)).text_color(c(if on { 0xd8a9ab } else { DIM })).tnum().child(n.to_string())
 }
 
 fn nav_row(

@@ -11,17 +11,19 @@ pub const GAP_Y: f32 = 18.0;
 /// Everything under a card's picture: gap, bar, gap, title, details.
 pub const META_H: f32 = 48.0;
 
+/// Whether a search for `query` finds this clip: by its file name or its game.
+pub fn matches(clip: &ClipInfo, query: &str) -> bool {
+    query.is_empty() || format!("{} {}", crate::fmt::stem(&clip.file_name), clip.game).to_lowercase().contains(&query.to_lowercase())
+}
+
 /// Indices of the clips shown for `filter` ("All" or a game, case-insensitive)
 /// whose file name or game contains `query`.
 pub fn visible(clips: &[ClipInfo], filter: &str, query: &str) -> Vec<usize> {
-    let q = query.to_lowercase();
     clips
         .iter()
         .enumerate()
         .filter(|(_, c)| filter == ALL || c.game.eq_ignore_ascii_case(filter))
-        .filter(|(_, c)| {
-            q.is_empty() || format!("{} {}", crate::fmt::stem(&c.file_name), c.game).to_lowercase().contains(&q)
-        })
+        .filter(|(_, c)| matches(c, query))
         .map(|(i, _)| i)
         .collect()
 }

@@ -122,7 +122,7 @@ fn load(dir: &std::path::Path, s: &Source) -> Option<Rgba> {
         let (width, height) = rgba.dimensions();
         return Some(Rgba { width, height, pixels: rgba.into_raw() });
     }
-    let rgba = backend::thumbnail(&s.path, SOURCE_W).ok()?;
+    let rgba = backend::thumbnail(&s.path, &s.path, SOURCE_W).ok()?;
     let _ = image::save_buffer(&file, &rgba.pixels, rgba.width, rgba.height, image::ColorType::Rgba8);
     Some(rgba)
 }

@@ -1,13 +1,16 @@
 //! Messages that background threads send to the UI.
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use pirouette_core::clips::ClipInfo;
 use pirouette_core::mp4::Probe;
+use pirouette_core::recycled::Deleted;
 use pirouette_core::settings::RecorderStatus;
 use gpui::RenderImage;
 
+use crate::backend::Bin;
 use crate::editor::Plan;
 use crate::hotkey::Press;
 use crate::recorder::{Devices, Hevc};
@@ -30,6 +33,12 @@ pub struct Finished {
 
 pub enum Msg {
     Scanned { folder: PathBuf, clips: Vec<ClipInfo> },
+    /// What's in the Recycle Bin.
+    Bin { ver: u64, bin: Bin },
+    /// A clip was deleted. With `undo` it's in the Recycle Bin.
+    Trashed { undo: Option<Box<Deleted>> },
+    /// A clip is back from the Recycle Bin (or why not).
+    Restored(Result<PathBuf, String>),
     Status(Option<RecorderStatus>),
     UpdateChecked(Result<Option<String>, String>),
     UpdateInstalled(Result<PathBuf, String>),
@@ -43,6 +52,8 @@ pub enum Msg {
     Hevc(Hevc),
     /// Apps that have sound open.
     Apps(Vec<String>),
+    /// Everything that's running, as lowercase exe names.
+    Running(HashSet<String>),
     /// A key, while a new hotkey is being recorded.
     Key(Press),
     Progress { key: PathBuf, p: f32, note: Option<String> },

@@ -98,6 +98,9 @@ pub const THUMB_W: u32 = 320;
 
 struct ThumbReq {
     path: PathBuf,
+    /// Where the clip was made: its picture is kept under that path, also
+    /// while it's in the Recycle Bin.
+    home: PathBuf,
     modified: SystemTime,
     size: u64,
 }
@@ -133,16 +136,16 @@ impl ThumbPool {
         pool
     }
 
-    pub fn request(&self, path: PathBuf, modified: SystemTime, size: u64) {
+    pub fn request(&self, path: PathBuf, home: PathBuf, modified: SystemTime, size: u64) {
         let mut q = self.q.lock().unwrap_or_else(|e| e.into_inner());
         q.retain(|r| r.path != path);
-        q.push(ThumbReq { path, modified, size });
+        q.push(ThumbReq { path, home, modified, size });
         self.cv.notify_one();
     }
 }
 
 fn load_thumb(dir: &Path, req: &ThumbReq) -> Option<Arc<RenderImage>> {
-    let file = dir.join(format!("{}.png", crate::library::thumb_key(&req.path, req.modified, req.size)));
+    let file = dir.join(format!("{}.png", crate::library::thumb_key(&req.home, req.modified, req.size)));
     if let Ok(bytes) = std::fs::read(&file) {
         if let Ok(img) = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png) {
             let rgba = img.to_rgba8();
@@ -150,7 +153,7 @@ fn load_thumb(dir: &Path, req: &ThumbReq) -> Option<Arc<RenderImage>> {
             return to_image(Rgba { width: w, height: h, pixels: rgba.into_raw() });
         }
     }
-    let rgba = backend::thumbnail(&req.path, THUMB_W).ok()?;
+    let rgba = backend::thumbnail(&req.path, &req.home, THUMB_W).ok()?;
     let _ = image::save_buffer(&file, &rgba.pixels, rgba.width, rgba.height, image::ColorType::Rgba8);
     to_image(rgba)
 }
@@ -381,7 +384,7 @@ fn replace_original(path: &Path, range: TrimRange, levels: &Levels) -> Result<Pa
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("Couldn't save: {e}"));
     }
-    if let Err(e) = platform::trash(path) {
+    if let Err(e) = backend::trash(path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("Couldn't remove the original: {e}"));
     }

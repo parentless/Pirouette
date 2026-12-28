@@ -1173,8 +1173,8 @@ fn session(
     pos: &mut i64,
 ) -> Result<()> {
     let tracks = cfg.tracks();
-    let encoders = tracks.iter().map(|_| AacEncoder::new()).collect::<Result<Vec<_>>>();
-    let mut encoders = encoders.inspect_err(|_| log!("audio: couldn't set up Windows' AAC encoder"))?;
+    // Each track gets one once it has something to record.
+    let mut encoders: Vec<Option<AacEncoder>> = tracks.iter().map(|_| None).collect();
     let mut sources = Sources { list: Vec::new(), failed: Vec::new(), retry: Vec::new(), follow: Follow::default() };
     // Windows tells us when devices come and go. If that's unavailable, fall
     // back to checking every second.
@@ -1184,8 +1184,8 @@ fn session(
     set_problem(problem, sources.problem());
     // A track gets no packets until one of its sources opens, so a clip never
     // carries a silent track. After that it runs without gaps (silence while
-    // a device is away), which the muxer relies on.
-    let mut live = vec![false; tracks.len()];
+    // a device is away), which the muxer relies on. Only the track of an app
+    // ends again: once the app is closed and no clip can have its sound.
     log!("audio: {} track(s), {} source(s)", tracks.len(), sources.list.len());
 
     let mut mix = vec![0f32; FRAME * CH];
@@ -1236,10 +1236,28 @@ fn session(
             }
             let pts = origin + *pos * SECOND / AUDIO_RATE as i64;
             for (i, (&track, encoder)) in tracks.iter().zip(encoders.iter_mut()).enumerate() {
-                live[i] |= sources.list.iter().any(|s| cfg.feeds(track, s.kind));
-                if !live[i] {
+                let open = sources.list.iter().any(|s| cfg.feeds(track, s.kind));
+                let app = if let TrackKind::App(a) = track { Some(&cfg.apps[a].name) } else { None };
+                let goes_on = match app {
+                    Some(_) => open || ring.lock().needs_silence(i),
+                    None => open || encoder.is_some(),
+                };
+                if !goes_on {
+                    if encoder.take().is_some() && let Some(name) = app {
+                        log!("audio: \"{name}\" isn't open any more, leaving it out of clips");
+                    }
                     continue;
                 }
+                let encoder = match encoder {
+                    Some(e) => e,
+                    None => {
+                        if let Some(name) = app {
+                            log!("audio: \"{name}\" is open, giving it a track");
+                        }
+                        let new = AacEncoder::new();
+                        encoder.insert(new.inspect_err(|_| log!("audio: couldn't set up Windows' AAC encoder"))?)
+                    }
+                };
                 mix.fill(0.0);
                 for s in sources.list.iter().filter(|s| cfg.feeds(track, s.kind)) {
                     for (m, b) in mix.iter_mut().zip(&s.block) {
@@ -1249,7 +1267,7 @@ fn session(
                 for (o, &m) in pcm.iter_mut().zip(&mix) {
                     *o = (m.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
                 }
-                encoder.encode(&pcm, pts, &mut |p| ring.lock().push_audio(i, p))?;
+                encoder.encode(&pcm, pts, &mut |p| ring.lock().push_audio(i, p, app.is_none() || open))?;
             }
             *pos += FRAME as i64;
         }

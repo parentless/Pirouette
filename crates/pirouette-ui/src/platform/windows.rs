@@ -10,8 +10,11 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, GlobalFree, HANDLE, LPARAM, LRESULT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, GlobalFree, HANDLE, HLOCAL, LPARAM, LRESULT, LocalFree, WPARAM,
 };
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows::Win32::Storage::FileSystem::GetVolumePathNameW;
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
@@ -20,15 +23,15 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, GetCurrentProcessId, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, SetEvent,
-    WaitForSingleObject,
+    CreateEventW, CreateMutexW, GetCurrentProcess, GetCurrentProcessId, INFINITE, OpenProcess, OpenProcessToken,
+    PROCESS_SYNCHRONIZE, SetEvent, WaitForSingleObject,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VIRTUAL_KEY, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
 };
 use windows::Win32::UI::Shell::{
     DROPFILES, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-    SHFILEOPSTRUCTW, SHFileOperationW, ShellExecuteW,
+    SHCNE_UPDATEDIR, SHCNF_PATHW, SHChangeNotify, SHFILEOPSTRUCTW, SHFileOperationW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, HC_ACTION, HHOOK, IsIconic,
@@ -37,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetWindowsHookExW, ShowWindow, SystemParametersInfoW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
     WM_CLOSE,
 };
-use windows::core::{BOOL, PCWSTR, w};
+use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
 use crate::hotkey::{self, Press};
 
@@ -155,6 +158,48 @@ pub fn trash(path: &Path) -> Result<bool, String> {
     } else {
         Err(format!("SHFileOperationW failed ({code})"))
     }
+}
+
+/// Who is logged in, the way Windows names their part of the Recycle Bin:
+/// "S-1-5-21-…".
+fn user_sid() -> Option<String> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let mut len = 0u32;
+        // Fails, and says how much room it needs.
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+        // u64s, for the alignment.
+        let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
+        let got = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), len, &mut len);
+        let _ = CloseHandle(token);
+        got.ok()?;
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut text = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut text).ok()?;
+        let sid = text.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+        sid
+    }
+}
+
+/// The folder where Windows puts what this user deletes from `folder`. Every
+/// drive has its own. It may not exist (yet).
+pub fn recycle_bin(folder: &Path) -> Option<PathBuf> {
+    static SID: OnceLock<Option<String>> = OnceLock::new();
+    let sid = SID.get_or_init(user_sid).as_ref()?;
+    let wide = path_wide_nul(&clean_abs_path(folder));
+    let mut root = vec![0u16; wide.len().max(260)];
+    unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut root) }.ok()?;
+    let end = root.iter().position(|&c| c == 0)?;
+    let root = String::from_utf16(&root[..end]).ok()?;
+    Some(Path::new(&root).join("$Recycle.Bin").join(sid))
+}
+
+/// Have open Explorer windows, and the icon on the desktop, look again.
+pub fn recycle_bin_changed(bin: &Path) {
+    let wide = path_wide_nul(bin);
+    unsafe { SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, Some(wide.as_ptr().cast()), None) };
 }
 
 pub fn copy_file(path: &Path) -> Result<(), String> {
@@ -392,4 +437,49 @@ pub fn restart(exe: &Path) -> Result<(), String> {
     // The recorder opens the window itself.
     let args: &[&str] = if had_recorder { &[] } else { &["--ui"] };
     Command::new(exe).args(args).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pirouette_core::recycled::{Deleted, Known, scan};
+
+    /// With the real Recycle Bin: what Windows writes there is what's read,
+    /// and what's done to it is what Windows would do.
+    #[test]
+    fn a_clip_goes_through_the_recycle_bin() {
+        let folder = std::env::temp_dir().join(format!("Pirouette Bin Tëst {}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let bin = recycle_bin(&folder).expect("no Recycle Bin");
+        let (clip, name) = (folder.join("cs2 2026-12-28 21-14-03.mp4"), "cs2 2026-12-28 21-14-03.mp4");
+        let mut known = Known::default();
+        let mut find = || -> Vec<Deleted> { scan(&bin, &folder, &mut known) };
+        std::fs::write(&clip, b"not really a clip").unwrap();
+        assert!(find().is_empty());
+
+        trash(&clip).unwrap();
+        assert!(!clip.exists());
+        let list = find();
+        let seen: Vec<_> = std::fs::read_dir(&bin).into_iter().flatten().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(list.len(), 1, "in {}: {seen:?}", bin.display());
+        let one = &list[0];
+        assert_eq!((one.clip.file_name.as_str(), one.clip.game.as_str(), one.clip.size), (name, "cs2", 17));
+        assert_eq!(one.original, clip);
+        let age = one.at.elapsed().unwrap_or_default();
+        assert!(age.as_secs() < 60, "{age:?}");
+
+        assert_eq!(one.restore().unwrap(), clip);
+        recycle_bin_changed(&bin);
+        assert_eq!(std::fs::read(&clip).unwrap(), b"not really a clip");
+        assert!(find().is_empty());
+
+        trash(&clip).unwrap();
+        let list = find();
+        assert_eq!(list.len(), 1);
+        list[0].erase().unwrap();
+        recycle_bin_changed(&bin);
+        assert!(find().is_empty() && !list[0].clip.path.exists() && !clip.exists());
+        println!("recycle bin test: {} works", bin.display());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 }

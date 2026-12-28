@@ -14,8 +14,8 @@ use crate::update;
 use crate::widgets::{Look, Tnum, action};
 
 const WIDTH: f32 = 372.0;
-/// Room for the Settings row and the status line under the card.
-const BOTTOM: f32 = 90.0;
+/// Room for the Deleted and Settings rows and the status line under the card.
+const BOTTOM: f32 = 128.0;
 const LEFT: f32 = 11.0;
 
 impl PirouetteApp {

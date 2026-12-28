@@ -99,6 +99,7 @@ fn run_window() {
         set_autostart: util::set_autostart,
         devices,
         apps_with_audio,
+        running_apps: || util::processes().into_iter().map(|p| p.exe).collect(),
         hotkey_name: util::hotkey_name,
         play_sound: util::play_saved_sound,
     });

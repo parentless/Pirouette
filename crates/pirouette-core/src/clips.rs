@@ -85,7 +85,7 @@ pub fn parse_name(stem: &str) -> (String, Option<Stamp>) {
     (OTHER.to_string(), None)
 }
 
-fn read_clip(path: PathBuf) -> Option<ClipInfo> {
+pub(crate) fn read_clip(path: PathBuf) -> Option<ClipInfo> {
     let file_name = path.file_name()?.to_string_lossy().into_owned();
     let meta = std::fs::metadata(&path).ok()?;
     if !meta.is_file() {

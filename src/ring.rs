@@ -80,9 +80,23 @@ pub struct Recorded {
     pub video: Vec<Arc<Packet>>,
     /// (track, packet)
     pub audio: Vec<(usize, Arc<Packet>)>,
+    /// The audio tracks that are in it. One whose app is closed waits until
+    /// it's opened, and from then on goes on to the end.
+    joined: Vec<bool>,
     /// The video format changed or the buffer was reset, so nothing more can
     /// go into the same file.
     pub ended: bool,
+}
+
+impl Recorded {
+    /// Whether `track` is part of it, or becomes it now.
+    fn takes(&mut self, track: usize, open: bool) -> bool {
+        if track >= self.joined.len() {
+            self.joined.resize(track + 1, false);
+        }
+        self.joined[track] |= open;
+        self.joined[track]
+    }
 }
 
 #[derive(Default)]
@@ -90,6 +104,9 @@ pub struct Ring {
     video: VecDeque<Frame>,
     audio: Vec<VecDeque<Arc<Packet>>>,
     audio_names: Vec<String>,
+    /// For each audio track, the newest packet from while it had something to
+    /// record. The track of an app that's closed since goes on with silence.
+    last_open: Vec<Option<i64>>,
     format: Option<VideoFormat>,
     /// How much history to keep, 100ns units.
     keep: i64,
@@ -177,6 +194,7 @@ impl Ring {
         if names != self.audio_names {
             self.clear();
             self.audio = names.iter().map(|_| VecDeque::new()).collect();
+            self.last_open = vec![None; names.len()];
             self.audio_names = names;
         }
     }
@@ -226,15 +244,39 @@ impl Ring {
         self.trim(key);
     }
 
-    pub fn push_audio(&mut self, track: usize, p: Packet) {
+    /// `open`: whether there's something to record. False for the silence that
+    /// follows on an app that was closed, see `needs_silence`.
+    pub fn push_audio(&mut self, track: usize, p: Packet, open: bool) {
         let Some(queue) = self.audio.get_mut(track) else { return };
         self.bytes += p.data.len();
+        if open {
+            self.last_open[track] = Some(p.pts);
+        }
         let p = Arc::new(p);
-        if let Some(r) = self.recording.as_mut().filter(|r| !r.ended) {
+        if let Some(r) = self.recording.as_mut().filter(|r| !r.ended)
+            && r.takes(track, open)
+        {
             r.audio.push((track, p.clone()));
         }
         queue.push_back(p);
         self.trim(false);
+    }
+
+    /// Whether the track of an app that's closed has to go on with silence:
+    /// there can't be a hole in it, in case the app is opened again. That's so
+    /// while its sound is in the buffer, or for as long as it's in a recording.
+    /// If not, the track is emptied and can start anew any time.
+    pub fn needs_silence(&mut self, track: usize) -> bool {
+        let Some(queue) = self.audio.get_mut(track) else { return false };
+        if self.recording.as_ref().is_some_and(|r| !r.ended && r.joined.get(track) == Some(&true)) {
+            return true;
+        }
+        if queue.front().is_some_and(|first| self.last_open[track] >= Some(first.pts)) {
+            return true;
+        }
+        self.bytes -= queue.drain(..).map(|p| p.data.len()).sum::<usize>();
+        self.last_open[track] = None;
+        false
     }
 
     /// Whether every audio track with sound in it reaches `t`.
@@ -274,6 +316,7 @@ impl Ring {
         for a in &mut self.audio {
             a.clear();
         }
+        self.last_open.fill(None);
         self.bytes = 0;
     }
 
@@ -390,7 +433,8 @@ impl Ring {
     }
 
     /// Grab the `seconds` of footage up to `end`, starting at the closest
-    /// keyframe at or before the requested start.
+    /// keyframe at or before the requested start. The track of an app that
+    /// wasn't open in that time stays empty.
     pub fn snapshot(&self, seconds: u32, end: i64) -> Option<Clip> {
         let format = self.format.clone()?;
         let last = self.video.iter().rposition(|p| p.pts <= end)?;
@@ -402,9 +446,10 @@ impl Ring {
         let audio = self
             .audio
             .iter()
+            .zip(&self.last_open)
             // Sound runs right up to `end`, even if the picture last changed
             // a little before it.
-            .map(|a| a.iter().filter(|p| p.pts >= t0 && p.pts <= end).cloned().collect())
+            .map(|(a, &open)| a.iter().filter(|p| open >= Some(t0) && p.pts >= t0 && p.pts <= end).cloned().collect())
             .collect();
         Some(Clip { format, video, audio, audio_names: self.audio_names.clone() })
     }
@@ -421,6 +466,9 @@ impl Ring {
             };
             r.video = self.video.range(first..).filter_map(in_memory).collect();
             for (track, queue) in self.audio.iter().enumerate() {
+                if !r.takes(track, self.last_open[track] >= Some(t0)) {
+                    continue;
+                }
                 r.audio.extend(queue.iter().filter(|p| p.pts >= t0).map(|p| (track, p.clone())));
             }
         }
@@ -436,6 +484,7 @@ impl Ring {
                 video: core::mem::take(&mut r.video),
                 audio: core::mem::take(&mut r.audio),
                 ended: r.ended,
+                ..Default::default()
             },
             None => Recorded { ended: true, ..Default::default() },
         }
@@ -454,7 +503,7 @@ mod tests {
     fn fill(ring: &mut Ring, from: i64, secs: i64) {
         for i in from * 10..(from + secs) * 10 {
             ring.push_video(Packet { pts: i * SECOND / 10, key: i % 10 == 0, data: vec![0; 100] });
-            ring.push_audio(0, Packet { pts: i * SECOND / 10, key: true, data: vec![0; 10] });
+            ring.push_audio(0, Packet { pts: i * SECOND / 10, key: true, data: vec![0; 10] }, true);
         }
     }
 
@@ -620,7 +669,7 @@ mod tests {
         let mut most = 0;
         for i in 0..6000 {
             ring.push_video(Packet { pts: i * SECOND / 10, key: i == 0, data: vec![0; 100] });
-            ring.push_audio(0, Packet { pts: i * SECOND / 10, key: true, data: vec![0; 10] });
+            ring.push_audio(0, Packet { pts: i * SECOND / 10, key: true, data: vec![0; 10] }, true);
             most = most.max(ring.seconds());
         }
         assert!(most <= 26, "held {most}s");
@@ -648,7 +697,7 @@ mod tests {
         assert_eq!(clip.audio[0].first().unwrap().pts, 7 * SECOND);
         assert_eq!(clip.audio[0].last().unwrap().pts, 125 * SECOND / 10);
         // Sound goes on to the end even when the last picture is older.
-        ring.push_audio(0, Packet { pts: 199 * SECOND / 10 + SECOND / 20, key: true, data: vec![0; 10] });
+        ring.push_audio(0, Packet { pts: 199 * SECOND / 10 + SECOND / 20, key: true, data: vec![0; 10] }, true);
         let clip = ring.snapshot(5, 20 * SECOND).unwrap();
         assert_eq!(clip.video.last().unwrap().pts, 199 * SECOND / 10);
         assert_eq!(clip.audio[0].last().unwrap().pts, 199 * SECOND / 10 + SECOND / 20);
@@ -709,5 +758,92 @@ mod tests {
         ring.set_format(format(1280, header(41)));
         fill(&mut ring, 0, 40);
         assert!((10..=14).contains(&ring.seconds()));
+    }
+
+    /// A replay of 10 s with system audio and an app, which is `open` or not
+    /// for the next `secs`. Silence goes in the way audio.rs does it.
+    fn fill_with_app(ring: &mut Ring, from: i64, secs: i64, open: bool) {
+        for i in from * 10..(from + secs) * 10 {
+            let packet = |size| Packet { pts: i * SECOND / 10, key: i % 10 == 0, data: vec![0; size] };
+            ring.push_video(packet(100));
+            ring.push_audio(0, packet(10), true);
+            if open || ring.needs_silence(1) {
+                ring.push_audio(1, packet(10), open);
+            }
+        }
+    }
+
+    fn ring_with_app() -> Ring {
+        let mut ring = Ring::new(10, 3);
+        ring.set_audio_tracks(vec!["System audio".into(), "Discord".into()]);
+        ring.set_format(format(1920, Vec::new()));
+        ring
+    }
+
+    #[test]
+    fn a_clip_has_an_app_only_if_it_was_open_then() {
+        let mut ring = ring_with_app();
+        let tracks = |ring: &Ring, end: i64| ring.snapshot(10, end * SECOND).unwrap().audio.iter().map(Vec::len).collect::<Vec<_>>();
+        // Never opened.
+        fill_with_app(&mut ring, 0, 30, false);
+        assert_eq!(tracks(&ring, 30)[1], 0);
+        // Open for the last 4 s: only those.
+        fill_with_app(&mut ring, 30, 4, true);
+        assert_eq!(tracks(&ring, 34)[1], 40);
+        // Closed since, but still heard in the first part of the clip. It goes
+        // on with silence to the end, like the others.
+        fill_with_app(&mut ring, 34, 6, false);
+        let clip = ring.snapshot(10, 40 * SECOND).unwrap();
+        assert_eq!(clip.audio[1][0].pts, 30 * SECOND);
+        assert_eq!(clip.audio[1].last().unwrap().pts, clip.audio[0].last().unwrap().pts);
+        // Now the clip starts after it was closed.
+        fill_with_app(&mut ring, 40, 5, false);
+        assert_eq!(tracks(&ring, 45)[1], 0);
+        // And once it's gone from the buffer nothing is kept for it.
+        fill_with_app(&mut ring, 45, 5, false);
+        assert!(ring.audio[1].is_empty());
+        assert_eq!(ring.bytes(), ring.video.len() * 100 + ring.audio[0].len() * 10);
+        assert!(ring.heard_until(50 * SECOND - SECOND / 10));
+        // Opened again, it starts anew without a hole.
+        fill_with_app(&mut ring, 50, 3, true);
+        let clip = ring.snapshot(10, 53 * SECOND).unwrap();
+        assert_eq!((clip.audio[1].len(), clip.audio[1][0].pts), (30, 50 * SECOND));
+    }
+
+    #[test]
+    fn a_track_that_goes_on_has_no_hole() {
+        let mut ring = ring_with_app();
+        for (n, open) in [true, false, true, false, true].into_iter().enumerate() {
+            fill_with_app(&mut ring, n as i64 * 3, 3, open);
+        }
+        let times: Vec<i64> = ring.audio[1].iter().map(|p| p.pts).collect();
+        assert_eq!(times.len(), ring.audio[0].len());
+        assert!(times.windows(2).all(|t| t[1] - t[0] == SECOND / 10));
+    }
+
+    #[test]
+    fn a_recording_has_an_app_from_when_it_was_opened() {
+        let mut ring = ring_with_app();
+        // Closed a moment before the recording starts.
+        fill_with_app(&mut ring, 0, 5, true);
+        fill_with_app(&mut ring, 5, 2, false);
+        ring.start_recording();
+        fill_with_app(&mut ring, 7, 30, false);
+        let of_app = |r: Recorded| r.audio.iter().filter(|(t, _)| *t == 1).map(|(_, p)| p.pts).collect::<Vec<_>>();
+        assert!(of_app(ring.take_recorded()).is_empty());
+        // Opened and closed: from then on it stays, however long that is.
+        fill_with_app(&mut ring, 37, 5, true);
+        fill_with_app(&mut ring, 42, 60, false);
+        let times = of_app(ring.take_recorded());
+        assert_eq!((times.len(), times[0]), (650, 37 * SECOND));
+        assert!(times.windows(2).all(|t| t[1] - t[0] == SECOND / 10));
+        // Over: nothing is kept for it any more.
+        ring.stop_recording();
+        fill_with_app(&mut ring, 102, 1, false);
+        assert!(ring.audio[1].is_empty());
+        // One that's open when it starts is in it from the start.
+        fill_with_app(&mut ring, 103, 3, true);
+        ring.start_recording();
+        assert_eq!(of_app(ring.take_recorded())[0], 105 * SECOND);
     }
 }

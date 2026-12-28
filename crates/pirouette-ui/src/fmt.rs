@@ -28,6 +28,29 @@ pub fn size(bytes: u64) -> String {
     }
 }
 
+/// Many clips together: "820 MB", "48.4 GB".
+pub fn total(bytes: u64) -> String {
+    let gb = bytes as f64 / (1024 * MB) as f64;
+    if gb >= 0.95 { format!("{gb:.1} GB") } else { size(bytes) }
+}
+
+/// How long ago something was: "just now", "5 min ago", "3 days ago".
+pub fn ago(secs: u64) -> String {
+    let (n, unit) = match secs {
+        0..60 => return "just now".into(),
+        60..3600 => return format!("{} min ago", secs / 60),
+        3600..86_400 => (secs / 3600, "hour"),
+        86_400..5_184_000 => (secs / 86_400, "day"),
+        _ => (secs / 2_592_000, "month"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
+/// "1 clip", "12 clips".
+pub fn clips(n: usize) -> String {
+    format!("{n} clip{}", if n == 1 { "" } else { "s" })
+}
+
 /// "Dec 16, 21:14" from a parsed stamp; empty when unknown.
 pub fn stamp(s: Option<pirouette_core::clips::Stamp>) -> String {
     const M: [&str; 12] = [
@@ -78,6 +101,24 @@ mod tests {
         assert_eq!(game("Apex Legends"), "Apex Legends");
         assert_eq!(game("éon"), "Éon");
         assert_eq!(game(""), "");
+    }
+
+    #[test]
+    fn ages() {
+        let day = 86_400;
+        let ages = [0, 59, 60, 3599, 3600, 7200, day, 2 * day, 59 * day, 60 * day, 100 * day].map(ago);
+        let wanted = [
+            "just now", "just now", "1 min ago", "59 min ago", "1 hour ago", "2 hours ago", "1 day ago", "2 days ago",
+            "59 days ago", "2 months ago", "3 months ago",
+        ];
+        assert_eq!(ages, wanted);
+    }
+
+    #[test]
+    fn totals() {
+        assert_eq!(total(820 * MB), "820 MB");
+        assert_eq!(total(48 * 1024 * MB + 410 * MB), "48.4 GB");
+        assert_eq!((clips(1).as_str(), clips(12).as_str()), ("1 clip", "12 clips"));
     }
 
     #[test]

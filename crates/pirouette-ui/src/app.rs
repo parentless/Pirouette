@@ -9,6 +9,7 @@ use async_channel::Receiver;
 use std::time::{Duration, Instant};
 
 use pirouette_core::clips::ClipInfo;
+use pirouette_core::recycled::Deleted;
 use pirouette_core::settings::{AudioTrouble, Config, RecorderStatus};
 use gpui::{
     AppContext, Bounds, Context, Entity, FocusHandle, ListAlignment, ListState, Pixels, Point, RenderImage,
@@ -17,6 +18,7 @@ use gpui::{
 
 use crate::anim::Tween;
 use crate::backend;
+use crate::bin;
 use crate::editor::Editor;
 use crate::gfx;
 use crate::hero::HeroState;
@@ -37,6 +39,7 @@ use crate::view_settings::Part;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Clips,
+    Deleted,
     Settings,
 }
 
@@ -92,6 +95,8 @@ pub struct Toast {
     pub id: u64,
     pub text: String,
     pub error: bool,
+    /// The clip this is about, to bring it back from the Recycle Bin.
+    pub undo: Option<Box<Deleted>>,
     pub closing: bool,
 }
 
@@ -143,6 +148,8 @@ pub struct PirouetteApp {
     pub list_still: bool,
     /// A clip to scroll to once the list is up to date (`true` = jump there).
     pub reveal: Option<(PathBuf, bool)>,
+    /// The deleted clips.
+    pub bin: bin::Page,
     pub search: Entity<TextField>,
     pub query: String,
     pub hero: HeroState,
@@ -155,6 +162,8 @@ pub struct PirouetteApp {
     pub hevc: Hevc,
     /// Apps on offer in `Pick::App`.
     pub apps: Vec<String>,
+    /// What's running, as lowercase exe names. `None`: not known yet.
+    pub running: Option<HashSet<String>>,
     pub pick: Option<OpenPick>,
     /// Where the buttons that open lists are on screen.
     pub pick_places: Rc<RefCell<HashMap<Pick, Bounds<Pixels>>>>,
@@ -174,6 +183,7 @@ pub struct PirouetteApp {
     pub nav_pill: Tween,
     pub pill_spread: Tween,
     pub settings_fade: Tween,
+    pub deleted_fade: Tween,
     pub settings_scroll: ScrollHandle,
     /// The settings' tab, and its highlight like the sidebar's.
     pub part: Part,
@@ -268,6 +278,7 @@ impl PirouetteApp {
             list_shape: None,
             list_still: true,
             reveal: None,
+            bin: bin::Page::default(),
             search,
             query: String::new(),
             hero,
@@ -277,6 +288,7 @@ impl PirouetteApp {
             devices: Devices::default(),
             hevc: Hevc::default(),
             apps: Vec::new(),
+            running: None,
             pick: None,
             pick_places: Rc::default(),
             color: None,
@@ -291,6 +303,7 @@ impl PirouetteApp {
             nav_pill: Tween::at(0.0),
             pill_spread: Tween::at(1.0),
             settings_fade: Tween::at(0.0),
+            deleted_fade: Tween::at(0.0),
             settings_scroll: ScrollHandle::new(),
             part: Part::Saving,
             part_pill: [Tween::at(0.0); 2],
@@ -344,7 +357,7 @@ impl PirouetteApp {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
-                if this.update(cx, |app, _| app.housekeeping()).is_err() {
+                if this.update(cx, |app, cx| app.housekeeping(cx)).is_err() {
                     break;
                 }
             }
@@ -353,7 +366,7 @@ impl PirouetteApp {
     }
 
     /// Demo only: jump straight to a screen so it can be screenshotted
-    /// (`PIROUETTE_DEMO_STATE=settings|video|performance|app|colour|menu|editor|trim|play|best|compress|search|hero`).
+    /// (`PIROUETTE_DEMO_STATE=settings|video|performance|app|colour|menu|editor|trim|play|best|compress|search|deleted|hero`).
     fn demo_state(&mut self, cx: &mut Context<Self>) {
         let Ok(state) = std::env::var("PIROUETTE_DEMO_STATE") else { return };
         cx.spawn(async move |this, cx| {
@@ -443,6 +456,8 @@ impl PirouetteApp {
                     }
                     ("compress", Some(p)) => app.compress_clip(&p, cx),
                     ("search", _) => app.search.update(cx, |s, cx| s.set_text("val", cx)),
+                    ("deleted", _) => app.demo_deleted(cx),
+                    ("undo", Some(p)) => app.run_act(Act::Delete, p, cx),
                     ("help", _) => app.toggle_help(cx),
                     ("hero", _) => app.selected = app.clips.get(2).map(|c| c.path.clone()),
                     _ => {}
@@ -459,6 +474,17 @@ impl PirouetteApp {
             let _ = this.update(cx, |app, cx| app.open_pick(pick, cx));
         })
         .detach();
+    }
+
+    /// The deleted clips, with the second one selected.
+    fn demo_deleted(&mut self, cx: &mut Context<Self>) {
+        self.show_deleted(cx);
+        self.bin.selected = self.bin.shown_path(1);
+        match std::env::var("PIROUETTE_DEMO_ASK").as_deref() {
+            Ok("one") => self.bin.ask = self.bin.selected.clone().map(bin::Ask::One),
+            Ok("all") => self.bin.ask = Some(bin::Ask::All),
+            _ => {}
+        }
     }
 
     fn demo_color(&mut self, cx: &mut Context<Self>) {
@@ -521,30 +547,48 @@ impl PirouetteApp {
         busy
     }
 
-    /// Every 2 s: ask for the recorder's status, and look for new clips only
-    /// if the folder changed (a cheap stat) or it has been a while.
-    fn housekeeping(&mut self) {
+    /// Every 2 s: ask for the recorder's status, and look for new and deleted
+    /// clips only if a folder changed (a cheap stat) or it has been a while.
+    fn housekeeping(&mut self, cx: &mut Context<Self>) {
         jobs::refresh_status(&self.tx);
-        let changed = std::fs::metadata(&self.config.save_folder).and_then(|m| m.modified()).ok() != self.dir_mtime;
-        if changed || self.last_scan.elapsed() > Duration::from_secs(30) {
-            self.rescan();
+        let a_while = self.last_scan.elapsed() > Duration::from_secs(30);
+        if a_while || backend::modified(&self.config.save_folder) != self.dir_mtime {
+            self.scan_clips();
         }
+        if a_while || self.bin.is_stale() {
+            self.look_in_bin();
+        }
+        if a_while && self.tab == Tab::Deleted {
+            cx.notify(); // "5 min ago" is 6 by now
+        }
+        self.ask_running();
     }
 
     pub fn rescan(&mut self) {
+        self.scan_clips();
+        self.look_in_bin();
+    }
+
+    fn scan_clips(&mut self) {
         if self.scanning {
             return;
         }
         self.scanning = true;
         self.last_scan = Instant::now();
-        self.dir_mtime = std::fs::metadata(&self.config.save_folder).and_then(|m| m.modified()).ok();
+        self.dir_mtime = backend::modified(&self.config.save_folder);
         jobs::refresh(&self.tx, self.config.save_folder.clone());
+    }
+
+    /// Something was just put there, which a scan that's running may miss.
+    pub fn scan_clips_again(&mut self) {
+        self.scanning = false;
+        self.scan_clips();
     }
 
     /// The clips folder is another one now.
     pub fn scan_again(&mut self) {
-        self.scanning = false;
-        self.rescan();
+        self.scan_clips_again();
+        self.look_in_bin_again();
     }
 
     /// Whether a clip is small enough already.
@@ -564,6 +608,9 @@ impl PirouetteApp {
                 self.scanning = false;
                 return folder == self.config.save_folder && self.apply_scan(clips, cx);
             }
+            Msg::Bin { ver, bin } => return self.on_bin(ver, bin, cx),
+            Msg::Trashed { undo } => self.say_deleted(undo, cx),
+            Msg::Restored(result) => self.on_restored(result, cx),
             Msg::Status(s) => {
                 self.status = s;
                 let line = self.status_line();
@@ -611,6 +658,7 @@ impl PirouetteApp {
                 return changed && self.tab == Tab::Settings;
             }
             Msg::Apps(apps) => self.on_apps(apps, cx),
+            Msg::Running(apps) => return self.on_running(apps),
             Msg::Key(press) => self.on_hotkey_press(press, cx),
             Msg::Progress { key, p, note } => {
                 if let Some(j) = self.jobs.get_mut(&key) {
@@ -681,19 +729,8 @@ impl PirouetteApp {
                     }
                 }
             }
-            // Pictures of files that changed or vanished are stale.
-            let current: HashMap<&Path, (std::time::SystemTime, u64)> =
-                clips.iter().map(|c| (c.path.as_path(), (c.modified, c.size))).collect();
-            let stale: Vec<PathBuf> = self
-                .thumbs
-                .iter()
-                .filter(|(p, t)| current.get(p.as_path()) != Some(&t.stamp))
-                .map(|(p, _)| p.clone())
-                .collect();
-            for p in stale {
-                self.drop_thumb(&p, cx);
-            }
             self.clips = clips;
+            self.drop_stale_thumbs(cx);
             self.games = backend::games(&self.clips);
             if self.filter != library::ALL && !self.games.iter().any(|(g, _)| g.eq_ignore_ascii_case(&self.filter)) {
                 self.filter = library::ALL.into();
@@ -732,16 +769,22 @@ impl PirouetteApp {
 
     pub fn refilter(&mut self) {
         self.visible = library::visible(&self.clips, &self.filter, &self.query);
+        self.filter_bin();
     }
 
     fn apply_query(&mut self, query: String, cx: &mut Context<Self>) {
         self.query = query;
         if self.editor.as_ref().is_none_or(|e| e.busy.is_none()) {
             self.close_editor(cx);
-            self.tab = Tab::Clips;
+            // The deleted clips can be searched too.
+            if self.tab != Tab::Deleted {
+                self.tab = Tab::Clips;
+            }
         }
         self.close_menu(false, cx);
         self.refilter();
+        self.bin.ask = None;
+        self.bin.shape = None;
         // No motion for typing, and back to the top.
         self.entrance.epoch_at = None;
         self.list_shape = None;
@@ -784,8 +827,8 @@ impl PirouetteApp {
 
     // ---------------------------------------------------------- thumbnails
 
-    /// Called while rendering visible cards.
-    pub fn want_thumb(&mut self, clip: &ClipInfo) {
+    /// Called while rendering visible cards. `home`: where the clip was made.
+    pub fn want_thumb(&mut self, clip: &ClipInfo, home: &Path) {
         if self.thumbs.contains_key(&clip.path) {
             return;
         }
@@ -793,7 +836,23 @@ impl PirouetteApp {
             clip.path.clone(),
             Thumb { state: ThumbState::Loading, stamp: (clip.modified, clip.size) },
         );
-        self.pool.request(clip.path.clone(), clip.modified, clip.size);
+        self.pool.request(clip.path.clone(), home.to_path_buf(), clip.modified, clip.size);
+    }
+
+    /// Pictures of files that changed or vanished.
+    pub fn drop_stale_thumbs(&mut self, cx: &mut Context<Self>) {
+        let clips = self.clips.iter().chain(self.bin.clips().iter().map(|d| &d.clip));
+        let current: HashMap<&Path, (std::time::SystemTime, u64)> =
+            clips.map(|c| (c.path.as_path(), (c.modified, c.size))).collect();
+        let stale: Vec<PathBuf> = self
+            .thumbs
+            .iter()
+            .filter(|(p, t)| current.get(p.as_path()) != Some(&t.stamp))
+            .map(|(p, _)| p.clone())
+            .collect();
+        for p in stale {
+            self.drop_thumb(&p, cx);
+        }
     }
 
     fn drop_thumb(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -822,8 +881,25 @@ impl PirouetteApp {
         if error && !backend::is_demo() {
             crate::trace::log(&format!("told the user: {text}"));
         }
-        self.toast = Some(Toast { id, text, error, closing: false });
-        let hold = if error { 4500 } else { 2600 };
+        self.toast = Some(Toast { id, text, error, undo: None, closing: false });
+        self.hold_toast(id, if error { 4500 } else { 2600 }, cx);
+        cx.notify();
+    }
+
+    /// Say that a clip was deleted, with a button to bring it back if it's in
+    /// the Recycle Bin.
+    fn say_deleted(&mut self, undo: Option<Box<Deleted>>, cx: &mut Context<Self>) {
+        if undo.is_none() {
+            return self.say("Deleted", false, cx);
+        }
+        let id = self.next_id();
+        self.toast = Some(Toast { id, text: "Moved to the Recycle Bin".into(), error: false, undo, closing: false });
+        // Time to change one's mind.
+        self.hold_toast(id, 6000, cx);
+        cx.notify();
+    }
+
+    fn hold_toast(&mut self, id: u64, hold: u64, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(hold)).await;
             let _ = this.update(cx, |app, cx| {
@@ -841,7 +917,6 @@ impl PirouetteApp {
             });
         })
         .detach();
-        cx.notify();
     }
 
     // ---------------------------------------------------------------- menu
@@ -955,10 +1030,20 @@ impl PirouetteApp {
         let pos = self.focused_pos();
         let p = path.to_path_buf();
         let folder = self.config.save_folder.clone();
+        let ver = self.bin.change();
+        // Not an older one that had the same name.
+        let since = std::time::SystemTime::now() - Duration::from_secs(5);
         jobs::spawn(&self.tx, "delete", move |tx| {
-            match platform::trash(&p) {
-                Ok(true) => jobs::toast(tx, "Moved to the Recycle Bin", false),
-                Ok(false) => jobs::toast(tx, "Deleted", false),
+            let trashed = backend::trash(&p);
+            let deleted = bin::look(tx, ver, &folder);
+            match trashed {
+                // Windows skips the Recycle Bin for some files, like very big
+                // ones or those on a network drive, so only what's there can
+                // come back.
+                Ok(_) => {
+                    let undo = deleted.into_iter().find(|d| d.original == p && d.at >= since).map(Box::new);
+                    let _ = tx.send(Msg::Trashed { undo });
+                }
                 Err(e) => jobs::toast(tx, format!("Couldn't delete: {e}"), true),
             }
             let clips = backend::scan(&folder);

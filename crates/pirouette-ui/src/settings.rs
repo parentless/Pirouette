@@ -1,5 +1,6 @@
 //! Everything the Settings page can change. Changes are written to config.toml
 //! right away, and the recorder is told to read it again.
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::mpsc::Sender;
@@ -16,6 +17,7 @@ use crate::jobs::{self, Tx};
 use crate::msg::Msg;
 use crate::platform;
 use crate::recorder::Hevc;
+use crate::view_settings::Part;
 
 /// A setting (or action) that opens a list to pick from.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -136,6 +138,13 @@ pub fn track_parts(track: &str) -> (&str, &str) {
     (name.trim(), apps.trim())
 }
 
+/// Whether one of the apps of a track is among those `running` (lowercase exe
+/// names). The recorder's way of reading a track, see `AppTrack` there.
+pub fn track_is_open(track: &str, running: &HashSet<String>) -> bool {
+    let apps = track_parts(track).1.split(',').map(|a| a.trim().to_lowercase()).filter(|a| !a.is_empty());
+    apps.map(|a| if a.ends_with(".exe") { a } else { a + ".exe" }).any(|a| running.contains(&a))
+}
+
 /// A typed app track made complete: "discord" is "discord: discord.exe".
 fn tidy_track(text: &str) -> Option<String> {
     let (name, apps) = track_parts(text);
@@ -186,11 +195,12 @@ impl PirouetteApp {
     /// The settings, at their Audio tab.
     pub fn show_audio_settings(&mut self, cx: &mut Context<Self>) {
         self.show_settings(cx);
-        self.show_part(crate::view_settings::Part::Audio, cx);
+        self.show_part(Part::Audio, cx);
     }
 
     /// Displays and audio devices come and go, so ask each time they're shown.
     pub fn ask_devices(&self) {
+        self.ask_running();
         jobs::spawn(&self.tx, "devices", |tx| {
             let devices = backend::devices();
             let _ = tx.send(Msg::Devices(devices.clone()));
@@ -241,6 +251,7 @@ impl PirouetteApp {
             *v = on;
         }
         self.save(vec![(key, on.to_string())]);
+        self.ask_running();
         cx.notify();
     }
 
@@ -432,6 +443,29 @@ impl PirouetteApp {
         self.open_pick(Pick::App, cx);
     }
 
+    /// The list of app tracks is on screen and has something in it.
+    fn shows_tracks(&self) -> bool {
+        let at_audio = self.tab == Tab::Settings && self.editor.is_none() && self.part == Part::Audio;
+        at_audio && self.config.separate_audio_tracks && !self.config.app_tracks.is_empty()
+    }
+
+    /// Ask what's running, if that matters for what's on screen.
+    pub fn ask_running(&self) {
+        if self.shows_tracks() {
+            jobs::spawn(&self.tx, "running", |tx| {
+                let _ = tx.send(Msg::Running(backend::running_apps()));
+            });
+        }
+    }
+
+    /// Returns whether an app track's app was opened or closed.
+    pub fn on_running(&mut self, now: HashSet<String>) -> bool {
+        let before = self.running.replace(now);
+        let now = self.running.as_ref().unwrap();
+        let changed = |t: &String| before.as_ref().is_none_or(|b| track_is_open(t, b)) != track_is_open(t, now);
+        self.shows_tracks() && self.config.app_tracks.iter().any(changed)
+    }
+
     /// Whether `text` made a new track.
     pub fn add_track(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         let Some(track) = tidy_track(text) else {
@@ -457,6 +491,7 @@ impl PirouetteApp {
 
     fn save_tracks(&mut self, cx: &mut Context<Self>) {
         self.save(vec![("app_tracks", format_list(&self.config.app_tracks))]);
+        self.ask_running();
         cx.notify();
     }
 
@@ -648,6 +683,17 @@ pub fn measured(app: &PirouetteApp, pick: Pick) -> impl Fn(Bounds<Pixels>, &mut 
 mod tests {
     use super::*;
     use gpui::{point, px, size};
+
+    #[test]
+    fn a_track_is_open_with_any_of_its_apps() {
+        let running: HashSet<String> = ["discord.exe", "explorer.exe"].map(String::from).into();
+        for open in ["Discord.exe", "discord", "Voice: ts3client.exe, Discord", "Voice: ts3client , discord.EXE,"] {
+            assert!(track_is_open(open, &running), "{open}");
+        }
+        for closed in ["cs2.exe", "Discord: cs2.exe", "Voice: disc", "Voice:", ""] {
+            assert!(!track_is_open(closed, &running), "{closed}");
+        }
+    }
 
     #[test]
     fn lengths_read_well() {

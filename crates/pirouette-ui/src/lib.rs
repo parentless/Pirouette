@@ -5,6 +5,7 @@
 mod anim;
 mod app;
 mod backend;
+mod bin;
 mod dither;
 mod editor;
 mod fmt;
@@ -30,6 +31,7 @@ mod update;
 mod view;
 mod view_clips;
 mod view_color;
+mod view_deleted;
 mod view_editor;
 mod view_full;
 mod view_help;
