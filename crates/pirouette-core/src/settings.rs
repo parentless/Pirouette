@@ -81,6 +81,13 @@ pub struct Config {
     pub start_with_windows: bool,
     /// Open this window also when Windows starts the recorder (default: no, only the tray icon).
     pub open_window_on_start: bool,
+    /// Record only while a game is open.
+    pub only_in_games: bool,
+    /// Keep less footage beyond the replay length.
+    pub tight_buffer: bool,
+    pub less_video_memory: bool,
+    /// Write the recorder's memory use to pirouette.log.
+    pub log_memory: bool,
 }
 
 impl Default for Config {
@@ -103,6 +110,10 @@ impl Config {
             "low_impact" => &mut self.low_impact,
             "start_with_windows" => &mut self.start_with_windows,
             "open_window_on_start" => &mut self.open_window_on_start,
+            "only_in_games" => &mut self.only_in_games,
+            "tight_buffer" => &mut self.tight_buffer,
+            "less_video_memory" => &mut self.less_video_memory,
+            "log_memory" => &mut self.log_memory,
             _ => return None,
         })
     }
@@ -139,7 +150,8 @@ impl Config {
         let mix = (sources + apps > 0) as u64;
         let tracks = mix + if self.separate_audio_tracks { sources + apps } else { 0 };
         let bytes_per_sec = self.bitrate_mbps as u64 * 1_000_000 / 8 + tracks * AUDIO_BPS / 8;
-        (bytes_per_sec * (self.replay_seconds as u64 + 3) / 1_000_000) as u32
+        let spare = if self.tight_buffer { 1 } else { 3 };
+        (bytes_per_sec * (self.replay_seconds + spare) as u64 / 1_000_000) as u32
     }
 }
 
@@ -175,6 +187,10 @@ fn default_config(home: Option<String>) -> Config {
         low_impact: false,
         start_with_windows: false,
         open_window_on_start: false,
+        only_in_games: false,
+        tight_buffer: false,
+        less_video_memory: false,
+        log_memory: false,
     }
 }
 
@@ -348,6 +364,15 @@ pub struct RecorderStatus {
     pub updated_unix: u64,
 }
 
+impl RecorderStatus {
+    /// What `video` says while "Only while a game is open" keeps it idle.
+    pub const WAITING: &str = "Waiting for a game";
+
+    pub fn waiting(&self) -> bool {
+        self.video == Self::WAITING
+    }
+}
+
 pub fn read_status(dir: &Path) -> Option<RecorderStatus> {
     let text = std::fs::read_to_string(dir.join("status.txt")).ok()?;
     let mut s = RecorderStatus::default();
@@ -510,6 +535,10 @@ mod tests {
             ("low_impact", "true".into()),
             ("start_with_windows", "true".into()),
             ("open_window_on_start", "true".into()),
+            ("only_in_games", "true".into()),
+            ("tight_buffer", "true".into()),
+            ("less_video_memory", "true".into()),
+            ("log_memory", "true".into()),
         ];
         save_keys(&d, &updates).unwrap();
         let wanted = Config {
@@ -541,6 +570,10 @@ mod tests {
             low_impact: true,
             start_with_windows: true,
             open_window_on_start: true,
+            only_in_games: true,
+            tight_buffer: true,
+            less_video_memory: true,
+            log_memory: true,
         };
         assert_eq!(load_config(&d), wanted);
         // Out of range is pulled back in; nonsense changes nothing.

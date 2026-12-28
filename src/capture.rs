@@ -56,6 +56,8 @@ pub struct VideoConfig {
     pub hold_frames: bool,
     /// Log counters every `STATS_EVERY`.
     pub capture_stats: bool,
+    /// Start with `FEW_SURFACES` and add more only when they're needed.
+    pub few_surfaces: bool,
 }
 
 pub struct MonitorInfo {
@@ -197,6 +199,8 @@ pub fn output_size(src_w: u32, src_h: u32, target_h: u32) -> (u32, u32) {
 }
 
 struct Converter {
+    video_device: ID3D11VideoDevice,
+    enumerator: ID3D11VideoProcessorEnumerator,
     video_context: ID3D11VideoContext,
     processor: ID3D11VideoProcessor,
     input_views: Vec<ID3D11VideoProcessorInputView>,
@@ -209,7 +213,6 @@ impl Converter {
         context: &ID3D11DeviceContext,
         inputs: &[&ID3D11Texture2D],
         (in_w, in_h): (u32, u32),
-        outputs: &[ID3D11Texture2D],
         (out_w, out_h): (u32, u32),
         fps: u32,
     ) -> Result<Self> {
@@ -244,17 +247,6 @@ impl Converter {
                 input_views.push(v.unwrap());
             }
 
-            let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
-            };
-            let mut output_views = Vec::new();
-            for t in outputs {
-                let mut v = None;
-                video_device.CreateVideoProcessorOutputView(t, &enumerator, &out_desc, Some(&mut v))?;
-                output_views.push(v.unwrap());
-            }
-
             let src = RECT { left: 0, top: 0, right: in_w as i32, bottom: in_h as i32 };
             let dst = RECT { left: 0, top: 0, right: out_w as i32, bottom: out_h as i32 };
             video_context.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
@@ -267,8 +259,20 @@ impl Converter {
                 ctx1.VideoProcessorSetOutputColorSpace1(&processor, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
             }
 
-            Ok(Self { video_context, processor, input_views, output_views })
+            Ok(Self { video_device, enumerator, video_context, processor, input_views, output_views: Vec::new() })
         }
+    }
+
+    /// One more surface `convert` can write to.
+    fn add_output(&mut self, texture: &ID3D11Texture2D) -> Result<()> {
+        let desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
+        };
+        let mut view = None;
+        unsafe { self.video_device.CreateVideoProcessorOutputView(texture, &self.enumerator, &desc, Some(&mut view))? };
+        self.output_views.push(view.unwrap());
+        Ok(())
     }
 
     fn convert(&self, input: usize, output: usize) -> Result<()> {
@@ -381,6 +385,66 @@ const STATS_EVERY: i64 = 10 * SECOND;
 /// Small pool of encoder input surfaces so the encoder can hold on to a few
 /// frames while we keep converting new ones.
 const POOL: usize = 8;
+/// How many `few_surfaces` starts with. Encoders usually hold on to two or
+/// three frames.
+const FEW_SURFACES: usize = 4;
+
+/// The encoder's input surfaces, used in turn.
+struct Surfaces {
+    textures: Vec<ID3D11Texture2D>,
+    /// How many references each has while the encoder isn't using it.
+    idle: Vec<u32>,
+    next: usize,
+    /// Only use ones the encoder is done with. With the whole pool it never
+    /// gets anywhere near those still in use, so nobody has to look.
+    careful: bool,
+}
+
+impl Surfaces {
+    fn new(careful: bool, mut add: impl FnMut() -> Result<ID3D11Texture2D>) -> Result<Self> {
+        let mut all = Self { textures: Vec::new(), idle: Vec::new(), next: 0, careful };
+        for _ in 0..if careful { FEW_SURFACES } else { POOL } {
+            all.push(add()?);
+        }
+        Ok(all)
+    }
+
+    fn push(&mut self, texture: ID3D11Texture2D) {
+        self.idle.push(references(&texture));
+        self.textures.push(texture);
+    }
+
+    /// The surface for the next picture. `add` makes one more.
+    fn pick(&mut self, add: impl FnOnce() -> Result<ID3D11Texture2D>) -> Result<usize> {
+        let n = self.textures.len();
+        let mut i = self.next;
+        if self.careful {
+            match (0..n).map(|k| (self.next + k) % n).find(|&i| references(&self.textures[i]) <= self.idle[i]) {
+                Some(free) => i = free,
+                None if n < POOL => {
+                    self.push(add()?);
+                    log!("video: the encoder needs {} surfaces", n + 1);
+                    i = n;
+                }
+                // As full as the whole pool: the oldest one, like always.
+                None => {}
+            }
+        }
+        self.next = (i + 1) % self.textures.len();
+        Ok(i)
+    }
+}
+
+/// How many references a COM object has right now. The encoder holds one to
+/// every surface it still reads from.
+fn references(object: &impl Interface) -> u32 {
+    unsafe {
+        let raw = object.as_raw();
+        let vtable = *(raw as *const *const windows::core::IUnknown_Vtbl);
+        ((*vtable).AddRef)(raw);
+        ((*vtable).Release)(raw)
+    }
+}
 
 /// Thread entry point. Restarts the session on errors until `stop` is set.
 pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, stop: Arc<AtomicBool>, status: Arc<Mutex<String>>) {
@@ -483,26 +547,30 @@ fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mu
     )?;
     // The cursor is drawn onto a copy of the frame, never the frame itself:
     // otherwise a cursor moving over an unchanged screen would leave a trail.
-    let composed = texture(
-        &device,
-        src_w,
-        src_h,
-        DXGI_FORMAT_B8G8R8A8_UNORM,
-        D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
-    )?;
-    let mut cursor = if cfg.cursor {
-        CursorOverlay::new(&device, &composed).map_err(|e| log!("video: can't draw the cursor: {e}")).ok()
-    } else {
-        None
+    let mut cursor = None;
+    let mut composed = None;
+    if cfg.cursor {
+        let copy = texture(
+            &device,
+            src_w,
+            src_h,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+        )?;
+        match CursorOverlay::new(&device, &copy) {
+            Ok(c) => (cursor, composed) = (Some(c), Some(copy)),
+            Err(e) => log!("video: can't draw the cursor: {e}"),
+        }
+    }
+    let inputs: Vec<&ID3D11Texture2D> = [&frame].into_iter().chain(&composed).collect();
+    let mut converter = Converter::new(&device, &context, &inputs, (src_w, src_h), (out_w, out_h), cfg.fps)?;
+    let add_surface = |converter: &mut Converter| {
+        let nv12 = |bind| texture(&device, out_w, out_h, DXGI_FORMAT_NV12, bind);
+        let surface = nv12(D3D11_BIND_RENDER_TARGET | D3D11_BIND_VIDEO_ENCODER).or_else(|_| nv12(D3D11_BIND_RENDER_TARGET))?;
+        converter.add_output(&surface)?;
+        Ok(surface)
     };
-    let pool: Vec<ID3D11Texture2D> = (0..POOL)
-        .map(|_| {
-            texture(&device, out_w, out_h, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET | D3D11_BIND_VIDEO_ENCODER)
-                .or_else(|_| texture(&device, out_w, out_h, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET))
-        })
-        .collect::<Result<_>>()?;
-    let converter =
-        Converter::new(&device, &context, &[&frame, &composed], (src_w, src_h), &pool, (out_w, out_h), cfg.fps)?;
+    let mut surfaces = Surfaces::new(cfg.few_surfaces, || add_surface(&mut converter))?;
 
     let settings = EncoderSettings { width: out_w, height: out_h, fps: cfg.fps, bitrate: cfg.bitrate };
     let mut encoder = H264Encoder::new(&device, adapter_luid, &settings)?;
@@ -525,7 +593,6 @@ fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mu
     let busy_poll = ((interval / 16.0) as i64).clamp(SECOND / 2000, SECOND / 1000);
     let start = clock::now();
     let mut tick: i64 = 0;
-    let mut next_surface = 0;
     // The surface holding the last converted picture.
     let mut last_surface = 0;
     let mut pacer = Pacer::new(cfg.low_impact);
@@ -643,23 +710,22 @@ fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mu
         // 2. Feed the encoder.
         let mut encode = |encoder: &mut H264Encoder, pacer: &mut Pacer, pts: i64| -> Result<()> {
             if pacer.needs_convert() {
-                let input = match cursor.as_ref().filter(|c| c.visible()) {
-                    Some(c) => {
-                        unsafe { context.CopyResource(&composed, &frame) };
+                let input = match cursor.as_ref().filter(|c| c.visible()).zip(composed.as_ref()) {
+                    Some((c, composed)) => {
+                        unsafe { context.CopyResource(composed, &frame) };
                         c.draw(&context);
                         1
                     }
                     None => 0,
                 };
-                converter.convert(input, next_surface)?;
-                last_surface = next_surface;
-                next_surface = (next_surface + 1) % POOL;
+                last_surface = surfaces.pick(|| add_surface(&mut converter))?;
+                converter.convert(input, last_surface)?;
                 pacer.converted();
             }
             if keyframes.overdue(pts) {
                 encoder.request_keyframe();
             }
-            encoder.submit(&pool[last_surface], pts, interval as i64)
+            encoder.submit(&surfaces.textures[last_surface], pts, interval as i64)
         };
         encoder.poll(&mut on_packet, &mut on_seq)?;
         let pts = start + (tick as f64 * interval) as i64;
@@ -776,5 +842,52 @@ mod tests {
         assert_eq!(stretch((1280, 960), (1280, 960), hd), Some((1706, 960)));
         // Rotated screens are left alone.
         assert_eq!(stretch((1080, 1920), (1080, 1920), hd), None);
+    }
+    /// Surfaces of some small size, on Windows' software renderer.
+    fn surface() -> impl Fn() -> Result<ID3D11Texture2D> {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+        let mut device = None;
+        unsafe {
+            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+            let none = HMODULE::default();
+            D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, none, flags, None, D3D11_SDK_VERSION, Some(&mut device), None, None)
+                .unwrap();
+        }
+        let device = device.unwrap();
+        move || texture(&device, 64, 64, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET)
+    }
+
+    #[test]
+    fn few_surfaces_grow_only_when_all_are_in_use() {
+        let add = surface();
+        let mut s = Surfaces::new(true, &add).unwrap();
+        assert_eq!(s.textures.len(), FEW_SURFACES);
+        // An encoder that holds on to the last three.
+        let mut held = Vec::new();
+        for _ in 0..20 {
+            let i = s.pick(&add).unwrap();
+            let picked = s.textures[i].clone();
+            assert!(!held.contains(&picked), "still in use");
+            held.push(picked);
+            if held.len() > 3 {
+                held.remove(0);
+            }
+        }
+        assert_eq!(s.textures.len(), FEW_SURFACES);
+        // One that lets go of nothing: up to the whole pool, then the oldest.
+        for _ in 0..20 {
+            let i = s.pick(&add).unwrap();
+            held.push(s.textures[i].clone());
+        }
+        assert_eq!(s.textures.len(), POOL);
+    }
+
+    #[test]
+    fn the_whole_pool_is_used_in_turn() {
+        let add = surface();
+        let mut s = Surfaces::new(false, &add).unwrap();
+        let picked: Vec<usize> = (0..POOL + 2).map(|_| s.pick(&add).unwrap()).collect();
+        assert_eq!(picked, (0..POOL).chain([0, 1]).collect::<Vec<_>>());
+        assert_eq!(s.textures.len(), POOL);
     }
 }

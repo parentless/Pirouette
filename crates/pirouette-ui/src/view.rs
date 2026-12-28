@@ -717,6 +717,22 @@ mod window_tests {
     }
 
     #[gpui::test]
+    fn the_memory_switches_start_off_and_turn_on(cx: &mut TestAppContext) {
+        crate::backend::use_demo();
+        let (app, cx) = cx.add_window_view(|window, cx| PirouetteApp::new(window, cx));
+        for key in ["only_in_games", "tight_buffer", "less_video_memory", "log_memory"] {
+            app.update(cx, |app, cx| {
+                let start = app.config.clone();
+                assert_eq!(app.config.flag(key).copied(), Some(false), "{key}");
+                app.toggle_setting(key, cx);
+                assert_eq!(app.config.flag(key).copied(), Some(true), "{key}");
+                app.toggle_setting(key, cx);
+                assert_eq!(app.config, start, "{key}");
+            });
+        }
+    }
+
+    #[gpui::test]
     fn start_with_windows_leaves_opening_the_window_alone(cx: &mut TestAppContext) {
         crate::backend::use_demo();
         let (app, cx) = cx.add_window_view(|window, cx| PirouetteApp::new(window, cx));

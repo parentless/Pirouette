@@ -15,8 +15,11 @@ mod clock;
 mod config;
 mod cursor;
 mod encoder;
+mod games;
+mod hotkeys;
 mod icon;
 mod logging;
+mod memory;
 mod mux;
 mod pacing;
 mod pipeline;
@@ -153,6 +156,7 @@ fn main() {
         // Users coming from Bufferless keep their settings.
         let migrated = Config::migrate_legacy();
         let first_run = !rt::fs::exists(&rt::path::join(&dir, "config.toml"));
+        clock::uptime(); // starts counting
         logging::init(&rt::path::join(&dir, "pirouette.log"));
         log!("pirouette {VERSION} starting");
         if migrated {

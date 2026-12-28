@@ -10,17 +10,19 @@ use crate::rt::Mutex;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 use crate::config::Config;
+use crate::games::GameWatch;
+use crate::hotkeys::{self, Hold, Hotkeys};
+use crate::memory::MemoryLog;
 use crate::pipeline::Pipeline;
 use crate::record::{self, Recording};
 use crate::ring::Ring;
 use crate::rt::{self, UiCell, fs, path};
-use crate::status::StatusFile;
+use crate::status::{StatusFile, WAITING};
 use crate::util::{copy_wide, hotkey_name, wide};
 use crate::{clock, icon, log, mux, settings, theme, util};
 
@@ -51,8 +53,6 @@ fn pause_hotkeys_message() -> u32 {
 /// mixed about 100 ms behind, plus polling and encoding.
 const SAVE_DELAY_MS: u32 = 250;
 
-const HOTKEY_SAVE: i32 = 1;
-const HOTKEY_RECORD: i32 = 2;
 const TIMER_STATUS: usize = 1;
 /// Brings paused hotkeys back should the window never do it.
 const TIMER_HOTKEYS: usize = 2;
@@ -103,7 +103,10 @@ struct App {
     /// Dropped before the pipeline, so a recording gets everything up to the
     /// moment it's stopped.
     recording: Option<Recording>,
+    /// None while waiting for a game.
     pipeline: Option<Pipeline>,
+    games: GameWatch,
+    memory: MemoryLog,
     icons: TrayIcons,
     showing_error: bool,
     /// What the tray icon last showed: icon, status, audio problem and
@@ -118,8 +121,7 @@ struct App {
     msg_reload_config: u32,
     msg_pause_hotkeys: u32,
     status_file: StatusFile,
-    hotkey_ok: bool,
-    record_hotkey_ok: bool,
+    hotkeys: Hotkeys,
     last_clip: Option<String>,
 }
 
@@ -175,13 +177,14 @@ pub fn run(first_run: bool) {
             let _ = cfg.save();
         }
         theme::set_menu_theme(theme::is_dark(cfg.theme));
-        let ring = Arc::new(Mutex::new(Ring::new(cfg.replay_seconds)));
-        let pipeline = Pipeline::start(&cfg, ring.clone());
+        let ring = Arc::new(Mutex::new(Ring::new(cfg.replay_seconds, cfg.spare_seconds())));
         let app = App {
             hwnd,
             ring,
             recording: None,
-            pipeline: Some(pipeline),
+            pipeline: None,
+            games: GameWatch::default(),
+            memory: MemoryLog::default(),
             icons: TrayIcons::new(),
             showing_error: false,
             tray_shown: None,
@@ -192,18 +195,18 @@ pub fn run(first_run: bool) {
             msg_reload_config: reload_config_message(),
             msg_pause_hotkeys: pause_hotkeys_message(),
             status_file: StatusFile::default(),
-            hotkey_ok: false,
-            record_hotkey_ok: false,
+            hotkeys: Hotkeys::default(),
             last_clip: None,
             cfg,
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
 
         with_app(|a| {
+            a.start_or_stop_capture();
             a.add_tray_icon();
             a.write_status();
-            a.register_hotkeys();
-            if first_run && a.hotkey_ok {
+            a.register_hotkeys(false);
+            if first_run && a.hotkeys.with(Hold::Refused).is_empty() {
                 a.notify(
                     "Pirouette is running",
                     &format!(
@@ -279,8 +282,44 @@ impl App {
         }
     }
 
+    /// What capture is doing.
+    fn status(&self) -> String {
+        self.pipeline.as_ref().map_or_else(|| WAITING.into(), |p| p.status())
+    }
+
+    fn capture_wanted(&mut self) -> bool {
+        !self.cfg.only_in_games || self.recording.is_some() || self.games.playing()
+    }
+
+    /// Capture runs all the time or, if the user prefers, only while a game
+    /// is open. Without it there's no buffer, so it takes no memory.
+    fn start_or_stop_capture(&mut self) {
+        let wanted = self.capture_wanted();
+        if wanted == self.pipeline.is_some() {
+            return;
+        }
+        if wanted {
+            self.start_capture();
+        } else {
+            log!("no game open, capture stopped");
+            self.pipeline = None; // joins the threads first
+            self.ring.lock().reset();
+        }
+    }
+
+    fn start_capture(&mut self) {
+        self.pipeline = Some(Pipeline::start(&self.cfg, self.ring.clone()));
+    }
+
+    fn on_status_timer(&mut self) {
+        self.start_or_stop_capture();
+        self.update_tray(false);
+        let ring = &self.ring;
+        self.memory.tick(self.cfg.log_memory, || ring.lock().bytes());
+    }
+
     fn tooltip(&self) -> String {
-        let status = self.pipeline.as_ref().map(|p| p.status()).unwrap_or_default();
+        let status = self.status();
         let (buffered, bytes) = {
             let ring = self.ring.lock();
             (ring.seconds(), ring.bytes())
@@ -289,7 +328,11 @@ impl App {
         // but a clip is never longer than the replay length.
         let buffered = buffered.min(self.cfg.replay_seconds);
         let audio = self.pipeline.as_ref().map(|p| p.audio_problem()).unwrap_or_default();
-        let buffer = format!("{buffered}s of {}s buffered ({} MB)", self.cfg.replay_seconds, bytes / 1_000_000);
+        let buffer = if self.pipeline.is_some() {
+            format!("{buffered}s of {}s buffered ({} MB)", self.cfg.replay_seconds, bytes / 1_000_000)
+        } else {
+            "The replay buffer starts when you open one".into()
+        };
         // The tooltip is cut at 127 characters, so with an audio warning
         // the title makes room for it.
         let mut tip = if audio.is_empty() {
@@ -320,7 +363,7 @@ impl App {
     /// Without `force` (the timer), Explorer is only bothered when something
     /// other than the buffer numbers changed.
     fn update_tray(&mut self, force: bool) {
-        let status = self.pipeline.as_ref().map(|p| p.status()).unwrap_or_default();
+        let status = self.status();
         let audio = self.pipeline.as_ref().map(|p| p.audio_problem()).unwrap_or_default();
         self.showing_error = status.contains("error") || !audio.is_empty();
         if audio.is_empty() {
@@ -345,7 +388,7 @@ impl App {
 
     /// Refresh status.txt for the Pirouette window (only writes on change).
     fn write_status(&mut self) {
-        let video = self.pipeline.as_ref().map(|p| p.status()).unwrap_or_default();
+        let video = self.status();
         let audio = self.pipeline.as_ref().map(|p| p.audio_problem()).unwrap_or_default();
         self.status_file.update(&video, &audio, self.cfg.replay_seconds);
     }
@@ -379,44 +422,46 @@ impl App {
     fn pause_hotkeys(&mut self, pause: bool) {
         unsafe {
             if pause {
-                for id in [HOTKEY_SAVE, HOTKEY_RECORD] {
-                    let _ = UnregisterHotKey(Some(self.hwnd), id);
-                }
+                self.hotkeys.release(self.hwnd);
                 SetTimer(Some(self.hwnd), TIMER_HOTKEYS, HOTKEY_PAUSE_MS, None);
             } else {
                 let _ = KillTimer(Some(self.hwnd), TIMER_HOTKEYS);
-                self.take_hotkeys();
+                self.hotkeys.take(self.hwnd, &self.cfg);
             }
         }
     }
 
-    /// Ask Windows for both hotkeys and note which ones it gave.
-    fn take_hotkeys(&mut self) {
-        let register = |id: i32, modifiers: u32, key: u32| unsafe {
-            let _ = UnregisterHotKey(Some(self.hwnd), id);
-            key == 0 || RegisterHotKey(Some(self.hwnd), id, HOT_KEY_MODIFIERS(modifiers) | MOD_NOREPEAT, key).is_ok()
+    /// `chosen`: the user just picked them, so say what's worth knowing.
+    fn register_hotkeys(&mut self, chosen: bool) {
+        self.hotkeys.take(self.hwnd, &self.cfg);
+        let names = |hold| {
+            let keys = self.hotkeys.with(hold).into_iter().map(|(modifiers, key)| hotkey_name(modifiers, key));
+            keys.collect::<Vec<_>>().join(" and ")
         };
-        self.hotkey_ok = register(HOTKEY_SAVE, self.cfg.hotkey_modifiers, self.cfg.hotkey_key);
-        self.record_hotkey_ok = register(HOTKEY_RECORD, self.cfg.record_hotkey_modifiers, self.cfg.record_hotkey_key);
-    }
-
-    fn register_hotkeys(&mut self) {
-        self.take_hotkeys();
-        let mut taken = Vec::new();
-        if !self.hotkey_ok {
-            taken.push(hotkey_name(self.cfg.hotkey_modifiers, self.cfg.hotkey_key));
+        let (shared, refused) = (names(Hold::Shared), names(Hold::Refused));
+        if !shared.is_empty() {
+            log!("hotkey {shared} belongs to another app too, listening for it");
+            if chosen {
+                self.notify(
+                    "Hotkey set",
+                    &format!("Another app uses {shared} too. It works here, but that app will react to it as well."),
+                );
+            }
         }
-        if !self.record_hotkey_ok {
-            taken.push(hotkey_name(self.cfg.record_hotkey_modifiers, self.cfg.record_hotkey_key));
-        }
-        if !taken.is_empty() {
-            let names = taken.join(" and ");
-            log!("hotkey {names} is taken");
-            let verb = if taken.len() > 1 { "are" } else { "is" };
+        if !refused.is_empty() {
+            log!("hotkey {refused} is taken");
             self.notify(
                 "Hotkey unavailable",
-                &format!("{names} {verb} already used by another app. Pick a different one in Settings."),
+                &format!("Another app already uses {refused}. Pick a different one in Settings."),
             );
+        }
+    }
+
+    fn on_hotkey(&mut self, id: i32) {
+        match id {
+            hotkeys::SAVE => self.save_clip(),
+            hotkeys::RECORD => self.toggle_recording(),
+            _ => {}
         }
     }
 
@@ -425,7 +470,12 @@ impl App {
         let end = clock::now();
         if !self.ring.lock().has_video() {
             util::play_error_sound();
-            self.notify("Nothing to save yet", "The replay buffer is still empty.");
+            let why = if self.pipeline.is_some() {
+                "The replay buffer is still empty."
+            } else {
+                "Pirouette is waiting for a game, as set in Settings. The replay buffer starts when you open one."
+            };
+            self.notify("Nothing to save yet", why);
             return;
         }
         let folder = self.cfg.save_folder.clone();
@@ -504,6 +554,10 @@ impl App {
         let stem = format!("{} {}", util::foreground_app_name(), util::timestamp());
         let path = record::unused_path(&folder, &stem);
         let hwnd = self.hwnd.0 as usize;
+        // Asked for by hand, it needs no game.
+        if self.pipeline.is_none() {
+            self.start_capture();
+        }
         self.recording =
             Some(Recording::start(self.ring.clone(), path, move |outcome| post_result(hwnd, WM_RECORDING_SAVED, outcome)));
         if self.cfg.save_sound {
@@ -581,7 +635,7 @@ impl App {
                 log!("couldn't save config: {e}");
             }
         }
-        if old.capture_settings_differ(&self.cfg) {
+        if old.capture_settings_differ(&self.cfg) && self.pipeline.is_some() {
             log!("capture settings changed, restarting pipeline");
             // The recording keeps what it has so far and ends there.
             if let Some(r) = &self.recording {
@@ -589,13 +643,13 @@ impl App {
             }
             self.pipeline = None; // joins the old threads first
             self.ring.lock().clear();
-            self.pipeline = Some(Pipeline::start(&self.cfg, self.ring.clone()));
-        } else if old.replay_seconds != self.cfg.replay_seconds {
-            self.ring.lock().set_keep(self.cfg.replay_seconds);
+        } else if (old.replay_seconds, old.tight_buffer) != (self.cfg.replay_seconds, self.cfg.tight_buffer) {
+            self.ring.lock().set_keep(self.cfg.replay_seconds, self.cfg.spare_seconds());
         }
+        self.start_or_stop_capture();
         let hotkeys = |c: &Config| (c.hotkey_modifiers, c.hotkey_key, c.record_hotkey_modifiers, c.record_hotkey_key);
-        if hotkeys(&old) != hotkeys(&self.cfg) || !self.hotkey_ok || !self.record_hotkey_ok {
-            self.register_hotkeys();
+        if hotkeys(&old) != hotkeys(&self.cfg) {
+            self.register_hotkeys(true);
         }
         if old.start_with_windows != self.cfg.start_with_windows && !util::set_autostart(self.cfg.start_with_windows) {
             log!("couldn't change the Windows startup entry");
@@ -686,13 +740,19 @@ fn handle_command(cmd: usize) {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
-        WM_HOTKEY if wparam.0 as i32 == HOTKEY_SAVE => {
-            with_app(|a| a.save_clip());
+        WM_HOTKEY => {
+            with_app(|a| a.on_hotkey(wparam.0 as i32));
             LRESULT(0)
         }
-        WM_HOTKEY if wparam.0 as i32 == HOTKEY_RECORD => {
-            with_app(|a| a.toggle_recording());
-            LRESULT(0)
+        // A key press, while a hotkey is shared with another app.
+        WM_INPUT => {
+            with_app(|a| {
+                if let Some(id) = a.hotkeys.on_raw_input(lparam) {
+                    a.on_hotkey(id);
+                }
+            });
+            // It wants to clean up after these.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_TRAY => {
             // NOTIFYICON_VERSION_4: the event is in the low word of lparam.
@@ -730,7 +790,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_STATUS => {
-            with_app(|a| a.update_tray(false));
+            with_app(|a| a.on_status_timer());
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_HOTKEYS => {

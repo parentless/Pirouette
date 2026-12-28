@@ -83,12 +83,14 @@ Nothing is re-encoded, so a trim is quick and looks exactly like the original. I
 
 - **The window is optional.** It's the same exe, started a second time as its own process. Close it and it's gone from memory, while the recorder carries on. Double-click the tray icon, or start Pirouette again, to get it back.
 - **Starts with your PC, if you like.** **Start with Windows** puts Pirouette in the tray when you sign in. The window stays closed, unless you turn on **Open this window at sign-in**.
-- **No hooks, no overlay.** The screen is captured with Windows Desktop Duplication and encoded on the graphics card. Nothing is injected into your game.
+- **Nothing in your game.** No overlay and nothing injected. The screen is captured with Windows Desktop Duplication and encoded on the graphics card.
+- **As little memory as you like.** Four switches under **Memory** on the Settings page, all off at first: record only while a game is open, keep less spare footage, use less graphics memory, and write the real memory use to the log.
 - **You decide who goes first.** **GPU priority** and **Low-impact mode** set how much the recorder gives way to your game.
 - **Updates only when you ask.** **Check for updates** downloads the newest release, swaps the exe and restarts. Pirouette doesn't go online otherwise.
 
 ## Recording options
 
+- **Hotkeys:** any key with Ctrl, Alt or Shift, like <kbd>Ctrl</kbd>+<kbd>\\</kbd>, even if another app already uses it. Then both apps react.
 - **Video:** monitor, resolution, 10 to 360 fps, bitrate, and whether the cursor is drawn.
 - **Audio:** system sound from the default or a chosen output, plus a microphone with its own volume. Each can get a separate track. On Windows 11, single apps can too (`Discord: discord.exe`).
 - **Clip names:** after the app on screen, like `cs2 2026-12-26 21-14-03.mp4`. That's how the window sorts them by game.

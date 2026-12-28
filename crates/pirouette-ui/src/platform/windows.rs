@@ -1,6 +1,6 @@
 //! Windows OS integration for pirouette-ui: single-instance mutex, reduced motion,
 //! Shell open/reveal/Recycle Bin, CF_HDROP clipboard copy, and IPC to pirouette.exe.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
@@ -20,20 +20,21 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, GetCurrentThreadId, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, SetEvent,
+    CreateEventW, CreateMutexW, GetCurrentProcessId, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, SetEvent,
     WaitForSingleObject,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, VIRTUAL_KEY, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
 };
 use windows::Win32::UI::Shell::{
     DROPFILES, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
     SHFILEOPSTRUCTW, SHFileOperationW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, FindWindowW, GetWindowThreadProcessId, HC_ACTION, HHOOK, IsIconic, PostMessageW, RegisterWindowMessageW,
+    CallNextHookEx, FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, HC_ACTION, HHOOK, IsIconic,
+    KBDLLHOOKSTRUCT, LLKHF_UP, PostMessageW, RegisterWindowMessageW,
     SPI_GETCLIENTAREAANIMATION, SW_RESTORE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SetForegroundWindow, SetWindowsHookExW, ShowWindow, SystemParametersInfoW, UnhookWindowsHookEx, WH_KEYBOARD,
+    SetForegroundWindow, SetWindowsHookExW, ShowWindow, SystemParametersInfoW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
     WM_CLOSE,
 };
 use windows::core::{BOOL, PCWSTR, w};
@@ -242,56 +243,99 @@ pub fn on_ask_for_settings(f: impl Fn() + Send + 'static) {
     });
 }
 
-type KeyHook = (HHOOK, Box<dyn Fn(Press)>);
+/// The modifier keys, left and right, with their flags.
+const MODIFIERS: [(VIRTUAL_KEY, u32); 8] = [
+    (VK_LMENU, hotkey::ALT),
+    (VK_RMENU, hotkey::ALT),
+    (VK_LCONTROL, hotkey::CONTROL),
+    (VK_RCONTROL, hotkey::CONTROL),
+    (VK_LSHIFT, hotkey::SHIFT),
+    (VK_RSHIFT, hotkey::SHIFT),
+    (VK_LWIN, hotkey::WIN),
+    (VK_RWIN, hotkey::WIN),
+];
 
-thread_local! {
-    static KEY_HOOK: RefCell<Option<KeyHook>> = const { RefCell::new(None) };
+struct Grab {
+    hook: HHOOK,
+    f: Box<dyn Fn(Press)>,
+    /// Which of `MODIFIERS` are down. Windows doesn't count a key it never got
+    /// to see, so its own idea of what's held is no use here.
+    held: Cell<[bool; 8]>,
+    /// Modifiers kept from everyone else, whose release has to be too.
+    taken: Cell<[bool; 8]>,
 }
 
-/// Send every key press in this window to `f` instead, until `release_keys`.
-/// The window's own events leave out some keys and don't have Windows' codes
-/// for them. Only this thread's keys: nothing typed elsewhere is seen.
+thread_local! {
+    static GRAB: RefCell<Option<Grab>> = const { RefCell::new(None) };
+}
+
+/// Send every key press meant for this window to `f` instead, until
+/// `release_keys`.
+///
+/// This has to come before Windows looks at its list of hotkeys: a shortcut
+/// some other app has registered (1Password takes Ctrl+\) is given to that app
+/// and never reaches a window, so choosing it would seem to do nothing. Keys
+/// pressed while another window is in front are passed on unread.
 pub fn grab_keys(f: impl Fn(Press) + 'static) {
     release_keys();
-    if let Ok(hook) = unsafe { SetWindowsHookExW(WH_KEYBOARD, Some(on_key), None, GetCurrentThreadId()) } {
-        KEY_HOOK.with(|k| *k.borrow_mut() = Some((hook, Box::new(f))));
+    if let Ok(hook) = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), None, 0) } {
+        let held = MODIFIERS.map(|(vk, _)| unsafe { GetAsyncKeyState(vk.0 as i32) } < 0);
+        GRAB.with(|g| *g.borrow_mut() = Some(Grab { hook, f: Box::new(f), held: Cell::new(held), taken: Default::default() }));
     }
 }
 
 pub fn release_keys() {
-    if let Some((hook, _)) = KEY_HOOK.with(|k| k.borrow_mut().take()) {
+    if let Some(grab) = GRAB.with(|g| g.borrow_mut().take()) {
         unsafe {
-            let _ = UnhookWindowsHookEx(hook);
+            let _ = UnhookWindowsHookEx(grab.hook);
         }
     }
 }
 
+fn in_front() -> bool {
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+        pid == GetCurrentProcessId()
+    }
+}
+
+impl Grab {
+    /// Whether the key was taken.
+    fn key(&self, vk: u32, up: bool) -> bool {
+        let front = in_front();
+        let mut taken = false;
+        if let Some(i) = MODIFIERS.iter().position(|(m, _)| m.0 as u32 == vk) {
+            let (mut all_held, mut all_taken) = (self.held.get(), self.taken.get());
+            if !up && !all_held[i] {
+                all_taken[i] = front;
+            }
+            // Someone who saw it go down has to see it come up, or it would
+            // seem stuck to them; and the other way round.
+            taken = all_taken[i];
+            all_held[i] = !up;
+            all_taken[i] &= !up;
+            self.held.set(all_held);
+            self.taken.set(all_taken);
+        }
+        if front {
+            let held = MODIFIERS.iter().zip(self.held.get()).filter(|(_, on)| *on).fold(0, |all, ((_, flag), _)| all | flag);
+            (self.f)(Press { vk, held, up });
+        }
+        taken || (front && !up)
+    }
+}
+
 unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code != HC_ACTION as i32 {
-        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
-    }
-    let down = |vk: VIRTUAL_KEY| unsafe { GetKeyState(vk.0 as i32) } < 0;
-    let mut held = 0;
-    for (on, flag) in [
-        (down(VK_MENU), hotkey::ALT),
-        (down(VK_CONTROL), hotkey::CONTROL),
-        (down(VK_SHIFT), hotkey::SHIFT),
-        (down(VK_LWIN) || down(VK_RWIN), hotkey::WIN),
-    ] {
-        if on {
-            held |= flag;
+    if code == HC_ACTION as i32 {
+        let key = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let up = key.flags.contains(LLKHF_UP);
+        let taken = GRAB.with(|g| g.try_borrow().is_ok_and(|g| g.as_ref().is_some_and(|g| g.key(key.vkCode, up))));
+        if taken {
+            return LRESULT(1);
         }
     }
-    // The top bit says whether the key is going up.
-    let press = Press { vk: wparam.0 as u32, held, up: lparam.0 as u32 >> 31 == 1 };
-    KEY_HOOK.with(|k| {
-        if let Ok(k) = k.try_borrow()
-            && let Some((_, f)) = k.as_ref()
-        {
-            f(press);
-        }
-    });
-    LRESULT(1) // taken
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 pub const CAN_UPDATE: bool = true;

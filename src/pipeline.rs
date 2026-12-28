@@ -29,7 +29,7 @@ impl Pipeline {
         let audio_tracks = audio.track_names();
         {
             let mut ring = ring.lock();
-            ring.set_keep(cfg.replay_seconds);
+            ring.set_keep(cfg.replay_seconds, cfg.spare_seconds());
             ring.set_audio_tracks(audio_tracks.clone());
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -48,6 +48,7 @@ impl Pipeline {
             low_impact: cfg.low_impact,
             hold_frames: cfg.hold_frames,
             capture_stats: cfg.capture_stats,
+            few_surfaces: cfg.less_video_memory,
         };
         {
             let (ring, stop, status) = (ring.clone(), stop.clone(), status.clone());

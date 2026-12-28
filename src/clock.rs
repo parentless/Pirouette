@@ -15,6 +15,12 @@ fn freq() -> i64 {
     })
 }
 
+/// Time since this was first called, which `main` does right away.
+pub fn uptime() -> i64 {
+    static START: OnceLock<i64> = OnceLock::new();
+    now() - *START.get_or_init(now)
+}
+
 /// Current time in 100ns units.
 pub fn now() -> i64 {
     let mut c = 0;

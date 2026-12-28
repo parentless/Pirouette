@@ -7,6 +7,10 @@ use crate::prelude::*;
 use crate::config::Config;
 use crate::rt::{fs, path};
 
+/// Instead of the capture's own status, while there is none on purpose. The
+/// window knows it by these words.
+pub const WAITING: &str = "Waiting for a game";
+
 pub fn file_path() -> String {
     path::join(&Config::dir(), "status.txt")
 }

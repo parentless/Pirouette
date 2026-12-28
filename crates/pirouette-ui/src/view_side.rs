@@ -197,9 +197,10 @@ impl PirouetteApp {
             .child(settings)
     }
 
-    /// (recorder running, text, audio problem)
+    /// (recording, text, audio problem)
     pub fn status_line(&self) -> (bool, String, String) {
         match &self.status {
+            Some(s) if s.waiting() => (false, s.video.clone(), s.audio_problem.clone()),
             Some(s) => {
                 (true, format!("Buffering · {} s", s.replay_seconds), s.audio_problem.clone())
             }

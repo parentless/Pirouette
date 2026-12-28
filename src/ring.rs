@@ -71,14 +71,21 @@ pub struct Ring {
 }
 
 impl Ring {
-    pub fn new(seconds: u32) -> Self {
-        // A couple of seconds of slack so we can always start on a keyframe.
-        Self { keep: (seconds as i64 + 3) * SECOND, ..Default::default() }
+    /// Keeps `seconds` of footage and a little to `spare`, so that a clip can
+    /// always start on a keyframe.
+    pub fn new(seconds: u32, spare: u32) -> Self {
+        Self { keep: (seconds + spare) as i64 * SECOND, ..Default::default() }
     }
 
-    pub fn set_keep(&mut self, seconds: u32) {
-        self.keep = (seconds as i64 + 3) * SECOND;
+    pub fn set_keep(&mut self, seconds: u32, spare: u32) {
+        self.keep = (seconds + spare) as i64 * SECOND;
         self.trim(true);
+    }
+
+    /// Give all the memory back and forget the format, for when nothing is
+    /// captured for a while. Not while recording.
+    pub fn reset(&mut self) {
+        *self = Self { keep: self.keep, ..Default::default() };
     }
 
     /// Called when a capture session (re)starts. Packets from an encoder with a
@@ -90,8 +97,11 @@ impl Ring {
             Some(old) if (old.width, old.height, old.fps) == (format.width, format.height, format.fps) => {
                 format.seq_header = core::mem::take(&mut old.seq_header);
             }
-            _ => {
-                self.clear();
+            old => {
+                // Before the first format, a recording is only waiting for it.
+                if old.is_some() {
+                    self.clear();
+                }
                 self.header_params = None;
                 self.stream_params = None;
             }
@@ -308,7 +318,7 @@ mod tests {
     }
 
     fn ring(seconds: u32) -> Ring {
-        let mut ring = Ring::new(seconds);
+        let mut ring = Ring::new(seconds, 3);
         ring.set_audio_tracks(vec!["Audio".into()]);
         ring
     }
@@ -500,7 +510,48 @@ mod tests {
     fn a_shorter_replay_trims_at_once() {
         let mut ring = ring(60);
         fill(&mut ring, 0, 40);
-        ring.set_keep(5);
+        ring.set_keep(5, 3);
         assert!(ring.seconds() <= 9, "buffered {}s", ring.seconds());
+    }
+    #[test]
+    fn less_spare_footage_still_fills_a_clip() {
+        let mut ring = Ring::new(10, 1);
+        ring.set_audio_tracks(vec!["Audio".into()]);
+        ring.set_format(format(1920, Vec::new()));
+        fill(&mut ring, 0, 40);
+        assert!((10..=12).contains(&ring.seconds()), "buffered {}s", ring.seconds());
+        // Saved a quarter of a second after the key press, wherever that falls
+        // between two keyframes.
+        for end in 390..397 {
+            let clip = ring.snapshot(10, end * SECOND / 10).unwrap();
+            let length = clip.video.last().unwrap().pts - clip.video[0].pts;
+            assert!(clip.video[0].key && length >= 10 * SECOND, "{} at {end}", length as f64 / SECOND as f64);
+        }
+    }
+
+    #[test]
+    fn a_recording_can_start_before_capture_does() {
+        let mut ring = ring(10);
+        ring.start_recording();
+        ring.set_format(format(1920, Vec::new()));
+        fill(&mut ring, 0, 2);
+        let got = ring.take_recorded();
+        assert!(!got.ended && got.format.is_some());
+        assert_eq!(got.video.len(), 20);
+    }
+
+    #[test]
+    fn a_reset_gives_everything_back() {
+        let mut ring = ring(10);
+        ring.set_format(format(1920, header(40)));
+        fill(&mut ring, 0, 5);
+        ring.reset();
+        assert_eq!((ring.bytes(), ring.has_video(), ring.audio_names().len()), (0, false, 0));
+        assert!(ring.snapshot(10, SECOND).is_none());
+        // And it works again, with the same length.
+        ring.set_audio_tracks(vec!["Audio".into()]);
+        ring.set_format(format(1280, header(41)));
+        fill(&mut ring, 0, 40);
+        assert!((10..=14).contains(&ring.seconds()));
     }
 }

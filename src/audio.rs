@@ -42,9 +42,8 @@ const DEVICE_BUFFER: i64 = SECOND;
 /// block, as long as this stays well under `MIX_DELAY` (100 ms).
 const POLL_MS: u32 = 40;
 
-/// How long to hold off opening audio devices after a launch at sign-in.
-const LOGIN_DELAY_MS: u32 = 25_000;
-static STARTED: AtomicBool = AtomicBool::new(false);
+/// How long after a launch at sign-in the audio devices are left alone.
+const LOGIN_DELAY: i64 = 25 * SECOND;
 
 /// An extra track with the audio of some apps, matched by exe name.
 #[derive(Clone, PartialEq, Debug)]
@@ -617,13 +616,12 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, stop: Arc<AtomicBool>, prob
     // Started by Windows at sign-in: let Voicemeeter, Discord and the audio
     // drivers settle first. Grabbing devices while they're still starting up
     // can make them fail, or get us a device that's about to change anyway.
-    // Only the first start of the process waits; settings changes don't.
-    if !STARTED.swap(true, Ordering::Relaxed) && crate::util::launched_at_login() {
-        log!("audio: started at sign-in, waiting {} s for audio apps to settle", LOGIN_DELAY_MS / 1000);
-        let mut waited = 0;
-        while waited < LOGIN_DELAY_MS && !stop.load(Ordering::Relaxed) {
+    // Counted from the launch, so capture that starts later doesn't wait.
+    let wait = || LOGIN_DELAY - clock::uptime();
+    if wait() > 0 && crate::util::launched_at_login() {
+        log!("audio: started at sign-in, waiting {} s for audio apps to settle", wait() / SECOND);
+        while wait() > 0 && !stop.load(Ordering::Relaxed) {
             crate::rt::thread::sleep_ms(100);
-            waited += 100;
         }
     }
     // The audio timeline survives session restarts: after an error we fill the

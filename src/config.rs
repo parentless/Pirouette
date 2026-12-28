@@ -106,6 +106,15 @@ pub struct Config {
     pub hold_frames: bool,
     /// Log capture counters every 10 s. config.toml only.
     pub capture_stats: bool,
+    /// Capture only while a game is open, so the buffer takes no memory
+    /// the rest of the time.
+    pub only_in_games: bool,
+    /// Keep less footage beyond the replay length.
+    pub tight_buffer: bool,
+    /// Start with fewer encoder surfaces.
+    pub less_video_memory: bool,
+    /// Log how much memory the recorder really uses.
+    pub log_memory: bool,
 }
 
 fn known_folder(id: &windows::core::GUID) -> Option<String> {
@@ -152,6 +161,10 @@ impl Default for Config {
             low_impact: false,
             hold_frames: false,
             capture_stats: false,
+            only_in_games: false,
+            tight_buffer: false,
+            less_video_memory: false,
+            log_memory: false,
         }
     }
 }
@@ -258,6 +271,10 @@ impl Config {
                 "low_impact" => set(&mut self.low_impact, flag()),
                 "hold_frames" => set(&mut self.hold_frames, flag()),
                 "capture_stats" => set(&mut self.capture_stats, flag()),
+                "only_in_games" => set(&mut self.only_in_games, flag()),
+                "tight_buffer" => set(&mut self.tight_buffer, flag()),
+                "less_video_memory" => set(&mut self.less_video_memory, flag()),
+                "log_memory" => set(&mut self.log_memory, flag()),
                 _ => {}
             }
         }
@@ -303,6 +320,10 @@ impl Config {
         line("low_impact", self.low_impact.to_string());
         line("hold_frames", self.hold_frames.to_string());
         line("capture_stats", self.capture_stats.to_string());
+        line("only_in_games", self.only_in_games.to_string());
+        line("tight_buffer", self.tight_buffer.to_string());
+        line("less_video_memory", self.less_video_memory.to_string());
+        line("log_memory", self.log_memory.to_string());
         out
     }
 
@@ -318,7 +339,7 @@ impl Config {
         let video = |c: &Config| {
             (c.monitor, c.resolution, c.fps, c.bitrate_mbps, c.capture_cursor, c.keep_stretched, c.gpu_priority, c.low_impact)
         };
-        let tuning = |c: &Config| (c.hold_frames, c.capture_stats);
+        let tuning = |c: &Config| (c.hold_frames, c.capture_stats, c.less_video_memory);
         video(self) != video(other)
             || tuning(self) != tuning(other)
             || self.audio_config() != other.audio_config()
@@ -341,11 +362,18 @@ impl Config {
         if self.low_impact { GpuPriority::Low } else { self.gpu_priority }
     }
 
+    /// Footage kept on top of the replay length, in seconds. A clip starts on a
+    /// keyframe, and there's one every second, so one is enough; more only
+    /// helps when the encoder is late with one.
+    pub fn spare_seconds(&self) -> u32 {
+        if self.tight_buffer { 1 } else { 3 }
+    }
+
     /// Rough RAM needed for the replay buffer.
     pub fn estimated_memory_mb(&self) -> u32 {
         let tracks = self.audio_config().track_names().len() as u64;
         let bytes_per_sec = self.bitrate_mbps as u64 * 1_000_000 / 8 + tracks * crate::mux::AUDIO_BITRATE as u64 / 8;
-        (bytes_per_sec * (self.replay_seconds as u64 + 3) / 1_000_000) as u32
+        (bytes_per_sec * (self.replay_seconds + self.spare_seconds()) as u64 / 1_000_000) as u32
     }
 }
 
@@ -427,6 +455,7 @@ mod tests {
         cfg.theme = Theme::Dark;
         cfg.hold_frames = true;
         cfg.capture_stats = true;
+        (cfg.only_in_games, cfg.tight_buffer, cfg.less_video_memory, cfg.log_memory) = (true, true, true, true);
         cfg.app_tracks = vec!["Discord: discord.exe".into(), r#"Odd "name": a.exe, b.exe"#.into()];
         let mut back = Config::default();
         back.parse(&cfg.to_toml());
@@ -492,10 +521,20 @@ fps = nope
         let mut c = base.clone();
         c.low_impact = true;
         assert!(base.capture_settings_differ(&c));
-        for set in [|c: &mut Config| c.hold_frames = true, |c: &mut Config| c.capture_stats = true] {
+        let tuning: [fn(&mut Config); 3] =
+            [|c| c.hold_frames = true, |c| c.capture_stats = true, |c| c.less_video_memory = true];
+        for set in tuning {
             let mut c = base.clone();
             set(&mut c);
             assert!(base.capture_settings_differ(&c));
+        }
+        // These don't cost the footage that's there.
+        let light: [fn(&mut Config); 3] =
+            [|c| c.only_in_games = true, |c| c.tight_buffer = true, |c| c.log_memory = true];
+        for set in light {
+            let mut c = base.clone();
+            set(&mut c);
+            assert!(!base.capture_settings_differ(&c));
         }
         let mut c = base.clone();
         c.theme = Theme::Dark;
@@ -564,15 +603,20 @@ fps = nope
         let mut cfg = Config::default();
         let defaults = pirouette_core::settings::Config { save_folder: (&cfg.save_folder).into(), ..Default::default() };
         assert_eq!(in_window(&cfg), defaults);
+        assert_eq!(crate::status::WAITING, pirouette_core::settings::RecorderStatus::WAITING);
 
         cfg.microphone = true;
         cfg.separate_audio_tracks = true;
         cfg.app_tracks = vec!["Discord: discord.exe".into()];
         cfg.bitrate_mbps = 35;
         cfg.replay_seconds = 120;
+        (cfg.only_in_games, cfg.less_video_memory, cfg.log_memory) = (true, true, true);
         let window = in_window(&cfg);
+        assert!(window.only_in_games && window.less_video_memory && window.log_memory && !window.tight_buffer);
         assert_eq!(window.app_tracks, cfg.app_tracks);
         assert_eq!(window.buffer_mb(crate::audio::app_capture_supported()), cfg.estimated_memory_mb());
+        cfg.tight_buffer = true;
+        assert_eq!(in_window(&cfg).buffer_mb(crate::audio::app_capture_supported()), cfg.estimated_memory_mb());
 
         // And back: what the window saves is what the recorder reads.
         let list = pirouette_core::settings::format_list(&["A: a.exe".into(), r#"B "b": b.exe"#.into()]);

@@ -154,6 +154,32 @@ impl PirouetteApp {
                 cx,
             ));
 
+        let restarts = "Uses fewer frames at a time, about 20 MB less at 1440p. Changing it starts the replay buffer over.";
+        page = page
+            .child(group("Memory", "All of these are off unless you turn them on."))
+            .child(self.switch_row(
+                "only_in_games",
+                "Only while a game is open",
+                "The rest of the time nothing is recorded and the replay buffer takes no memory. A game is an app that fills the screen, or that Steam or Windows knows as one.",
+                now,
+                cx,
+            ))
+            .child(self.switch_row(
+                "tight_buffer",
+                "Keep less spare footage",
+                "Keeps 1 second more than the replay length instead of 3. Clips stay as long.",
+                now,
+                cx,
+            ))
+            .child(self.switch_row("less_video_memory", "Use less graphics memory", restarts, now, cx))
+            .child(self.switch_row(
+                "log_memory",
+                "Write memory use to the log",
+                "Every 5 minutes, what Pirouette really uses goes into pirouette.log, next to its settings.",
+                now,
+                cx,
+            ));
+
         page = page
             .child(group("Windows", ""))
             .child(self.switch_row(

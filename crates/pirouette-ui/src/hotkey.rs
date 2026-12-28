@@ -6,7 +6,10 @@ pub const CONTROL: u32 = 2;
 pub const SHIFT: u32 = 4;
 pub const WIN: u32 = 8;
 
+const TAB: u32 = 0x09;
+const ESCAPE: u32 = 0x1b;
 const PRINT_SCREEN: u32 = 0x2c;
+const F4: u32 = 0x73;
 
 /// A key going down or up.
 #[derive(Clone, Copy, Debug)]
@@ -43,13 +46,16 @@ pub fn step(Press { vk, held, up }: Press) -> Option<Step> {
         return Some(Step::Held(if up { held & !flag } else { held | flag }));
     }
     match vk {
-        // Print Screen only ever arrives as a key going up.
+        // Print Screen may arrive only as a key going up.
         PRINT_SCREEN => Some(Step::Set(held, vk)),
         _ if up => None,
-        0x1b if held == 0 => Some(Step::Cancel),
+        // Windows' own: switching windows, the Start menu, Task Manager,
+        // closing this one. As a hotkey they would do both.
+        ESCAPE => Some(Step::Cancel),
+        TAB | F4 if held & ALT != 0 => Some(Step::Cancel),
         0x08 | 0x2e if held == 0 => Some(Step::Clear),
-        // Swallowed by an input method.
-        0 | 0xe5 => None,
+        // Not real keys: from an input method, pasted text, or nothing.
+        0 | 0xe5 | 0xe7 | 0xff => None,
         _ => Some(Step::Set(held, vk)),
     }
 }
@@ -128,6 +134,21 @@ mod tests {
         assert_eq!(down(0x2e, 0), Some(Step::Clear));
         assert_eq!(down(0x2e, CONTROL), Some(Step::Set(CONTROL, 0x2e)));
         assert_eq!(down(0xe5, 0), None);
+    }
+
+    #[test]
+    fn punctuation_works_with_ctrl() {
+        assert_eq!(down(0xdc, CONTROL), Some(Step::Set(CONTROL, 0xdc))); // Ctrl+\
+        assert!(!blocks_typing(CONTROL, 0xdc));
+    }
+
+    #[test]
+    fn windows_own_shortcuts_cancel() {
+        for (vk, held) in [(TAB, ALT), (TAB, ALT | SHIFT), (F4, ALT), (ESCAPE, ALT), (ESCAPE, CONTROL | SHIFT)] {
+            assert_eq!(down(vk, held), Some(Step::Cancel));
+        }
+        assert_eq!(down(F4, CONTROL), Some(Step::Set(CONTROL, F4)));
+        assert_eq!(down(TAB, CONTROL), Some(Step::Set(CONTROL, TAB)));
     }
 
     #[test]
