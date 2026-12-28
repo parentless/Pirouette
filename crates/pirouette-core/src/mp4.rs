@@ -1,6 +1,6 @@
-//! MP4 reading and lossless trimming for the files Pirouette writes (H.264 +
-//! AAC-LC, 1 video track, 0-N audio tracks) and ordinary ffmpeg-made H.264/AAC
-//! MP4s. No re-encoding anywhere in this module.
+//! MP4 reading and lossless trimming for the files Pirouette writes (H.264 or
+//! HEVC + AAC-LC, 1 video track, 0-N audio tracks) and ordinary ffmpeg-made MP4s
+//! of the same kind. No re-encoding anywhere in this module.
 //!
 //! Supported: classic (non-fragmented) MP4 with `moov` anywhere, `stco`/`co64`,
 //! any `stsc` layout, `stts`, `ctts` (v0/v1), `stss`, and edit lists made of
@@ -26,6 +26,8 @@ pub struct Probe {
     /// What the audio tracks are called, in order.
     pub audio_names: Vec<String>,
     pub file_size: u64,
+    /// HEVC video, which not everything can play. H.264 otherwise.
+    pub hevc: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -604,6 +606,12 @@ impl Movie {
         Ok(Movie { path: path.to_path_buf(), file_size, video, audio })
     }
 
+    /// Whether the video is HEVC, by the name of its sample entry.
+    pub fn is_hevc(&self) -> bool {
+        // 8 (stsd) + 4 (version) + 4 (count) + 4 (entry size) bytes, then the name.
+        matches!(self.video.stsd.get(20..24), Some(b"hvc1" | b"hev1"))
+    }
+
     fn video_timeline(&self) -> io::Result<VideoTimeline> {
         let samples = self.video.samples()?;
         if samples.is_empty() {
@@ -628,7 +636,7 @@ impl Movie {
         let fps = if total_ticks > 0 { vt.samples.len() as f64 * self.video.timescale as f64 / total_ticks as f64 } else { 0.0 };
         let (mut width, mut height) = (self.video.tkhd.width >> 16, self.video.tkhd.height >> 16);
         if width == 0 || height == 0 {
-            // avc1 sample entry: 8 (stsd) + 8 (entry hdr) + 6 + 2 + 16 bytes, then width/height.
+            // avc1 or hvc1 sample entry: 8 (stsd) + 8 (entry hdr) + 6 + 2 + 16 bytes, then width/height.
             if let Some(b) = self.video.stsd.get(8 + 8 + 8 + 8 + 16..).filter(|b| b.len() >= 4) {
                 width = u16::from_be_bytes([b[0], b[1]]) as u32;
                 height = u16::from_be_bytes([b[2], b[3]]) as u32;
@@ -643,6 +651,7 @@ impl Movie {
             audio_tracks: self.audio.len(),
             audio_names: self.audio.iter().map(Track::name).collect(),
             file_size: self.file_size,
+            hevc: self.is_hevc(),
         })
     }
 
@@ -820,7 +829,7 @@ impl Movie {
         }
         order.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-        let ftyp = write_ftyp();
+        let ftyp = write_ftyp(self.is_hevc());
         let assign = |base: u64, out: &mut Vec<OutTrack>| -> u64 {
             for t in out.iter_mut() {
                 t.offsets = vec![0; t.samples.len()];
@@ -1165,12 +1174,12 @@ impl W {
     }
 }
 
-fn write_ftyp() -> Vec<u8> {
+fn write_ftyp(hevc: bool) -> Vec<u8> {
     let mut m = W::new();
     m.begin(b"ftyp");
     m.bytes(b"isom");
     m.u32(0x200);
-    m.bytes(b"isomiso2avc1mp41");
+    m.bytes(if hevc { b"isomiso2hvc1mp41" } else { b"isomiso2avc1mp41" });
     m.end();
     m.buf
 }
@@ -1532,7 +1541,7 @@ mod pirouette_layout {
             }
             (offs, o - base)
         };
-        let ftyp = write_ftyp();
+        let ftyp = write_ftyp(false);
         let (_, payload) = offsets_for(0);
         let mut out = ftyp.clone();
         let (moov_bytes, base);

@@ -1,6 +1,9 @@
-//! In-memory replay buffer of *encoded* packets. Saving a clip never re-encodes,
-//! it just copies packets from the last keyframe before the requested start.
-//! While a recording is running, new packets are also queued up for it.
+//! Replay buffer of *encoded* packets. Saving a clip never re-encodes, it just
+//! copies packets from the last keyframe before the requested start. While a
+//! recording is running, new packets are also queued up for it.
+//!
+//! The packets are in memory. With a long replay length the oldest video moves
+//! to files instead (see spill.rs), so memory use has a limit.
 
 use crate::prelude::*;
 
@@ -8,10 +11,8 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 
 use crate::clock::SECOND;
-use crate::mux::find_param_sets;
-
-/// SPS and PPS.
-type ParamSets = (Vec<u8>, Vec<u8>);
+use crate::mux::{Codec, ParamSets, find_param_sets};
+use crate::rt::fs::TempFile;
 
 pub struct Packet {
     /// Presentation time on the shared clock, 100ns units.
@@ -20,18 +21,53 @@ pub struct Packet {
     pub data: Vec<u8>,
 }
 
+/// A video frame, wherever it's kept.
+#[derive(Clone)]
+pub struct Frame {
+    pub pts: i64,
+    pub key: bool,
+    pub data: Data,
+}
+
+#[derive(Clone)]
+pub enum Data {
+    /// As the encoder made it.
+    Memory(Arc<Packet>),
+    /// Already the way an MP4 has it, without parameter sets.
+    Disk { file: Arc<TempFile>, at: u64, len: u32 },
+}
+
+impl From<Arc<Packet>> for Frame {
+    fn from(p: Arc<Packet>) -> Self {
+        Self { pts: p.pts, key: p.key, data: Data::Memory(p) }
+    }
+}
+
+/// How much video goes into one file. Enough that long replays don't take
+/// hundreds of them, and little enough to be written quickly.
+pub const SPILL_BYTES: usize = 32_000_000;
+
+/// The oldest video in memory, for writing to a file.
+pub struct ToSpill {
+    pub codec: Codec,
+    pub packets: Vec<Arc<Packet>>,
+    /// Which frame the first one is, counting from the start.
+    first: u64,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct VideoFormat {
+    pub codec: Codec,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    /// Annex B SPS/PPS from the encoder's output type, if it reported one.
+    /// Annex B parameter sets from the encoder's output type, if it reported one.
     pub seq_header: Vec<u8>,
 }
 
 pub struct Clip {
     pub format: VideoFormat,
-    pub video: Vec<Arc<Packet>>,
+    pub video: Vec<Frame>,
     /// One list per audio track, in track order.
     pub audio: Vec<Vec<Arc<Packet>>>,
     pub audio_names: Vec<String>,
@@ -51,13 +87,25 @@ pub struct Recorded {
 
 #[derive(Default)]
 pub struct Ring {
-    video: VecDeque<Arc<Packet>>,
+    video: VecDeque<Frame>,
     audio: Vec<VecDeque<Arc<Packet>>>,
     audio_names: Vec<String>,
     format: Option<VideoFormat>,
     /// How much history to keep, 100ns units.
     keep: i64,
+    /// How much of it to hold in memory. None: all of it.
+    memory_limit: Option<usize>,
+    /// In memory.
     bytes: usize,
+    /// In files.
+    disk_bytes: u64,
+    /// How many frames at the front of `video` are in files.
+    spilled: usize,
+    /// How many frames have ever left the front of `video`.
+    gone: u64,
+    /// Every file in use. Also keeps them open once the last frame in them is
+    /// gone: closing one deletes it, which can take longer than capture has.
+    files: Vec<Arc<TempFile>>,
     /// Keyframes in `video`.
     keys: usize,
     /// Parameter sets from the encoder's header and from inside its keyframes.
@@ -82,10 +130,20 @@ impl Ring {
         self.trim(true);
     }
 
+    pub fn set_memory_limit(&mut self, bytes: Option<usize>) {
+        self.memory_limit = bytes;
+    }
+
     /// Give all the memory back and forget the format, for when nothing is
     /// captured for a while. Not while recording.
     pub fn reset(&mut self) {
-        *self = Self { keep: self.keep, ..Default::default() };
+        *self = Self {
+            keep: self.keep,
+            memory_limit: self.memory_limit,
+            // A file may still be on its way for these.
+            gone: self.gone + self.video.len() as u64,
+            ..Default::default()
+        };
     }
 
     /// Called when a capture session (re)starts. Packets from an encoder with a
@@ -94,7 +152,10 @@ impl Ring {
         let seq = core::mem::take(&mut format.seq_header);
         match self.format.as_mut() {
             // A new session often has no header yet: keep the one we know.
-            Some(old) if (old.width, old.height, old.fps) == (format.width, format.height, format.fps) => {
+            Some(old)
+                if (old.codec, old.width, old.height, old.fps)
+                    == (format.codec, format.width, format.height, format.fps) =>
+            {
                 format.seq_header = core::mem::take(&mut old.seq_header);
             }
             old => {
@@ -124,11 +185,15 @@ impl Ring {
         self.audio_names.clone()
     }
 
+    fn codec(&self) -> Codec {
+        self.format.as_ref().map_or(Codec::default(), |f| f.codec)
+    }
+
     pub fn update_seq_header(&mut self, seq: Vec<u8>) {
         if seq.is_empty() {
             return;
         }
-        if let Some(params) = find_param_sets([seq.as_slice()]) {
+        if let Some(params) = find_param_sets(self.codec(), [seq.as_slice()]) {
             if self.header_params.as_ref().is_some_and(|old| *old != params) {
                 self.clear();
                 self.stream_params = None;
@@ -143,7 +208,7 @@ impl Ring {
     pub fn push_video(&mut self, p: Packet) {
         if p.key && self.check_keyframe {
             self.check_keyframe = false;
-            if let Some(params) = find_param_sets([p.data.as_slice()]) {
+            if let Some(params) = find_param_sets(self.codec(), [p.data.as_slice()]) {
                 if self.stream_params.as_ref().is_some_and(|old| *old != params) {
                     self.clear();
                 }
@@ -157,7 +222,7 @@ impl Ring {
         if let Some(r) = self.recording.as_mut().filter(|r| !r.ended) {
             r.video.push(p.clone());
         }
-        self.video.push_back(p);
+        self.video.push_back(p.into());
         self.trim(key);
     }
 
@@ -172,8 +237,14 @@ impl Ring {
         self.trim(false);
     }
 
+    /// What the buffer takes in memory.
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// What it takes on disk.
+    pub fn disk_bytes(&self) -> u64 {
+        self.disk_bytes
     }
 
     /// How many seconds of video are buffered right now.
@@ -193,12 +264,11 @@ impl Ring {
 
     /// Empty the buffer without touching a running recording.
     fn drop_buffered(&mut self) {
-        self.video.clear();
+        self.pop_video(self.video.len());
         for a in &mut self.audio {
             a.clear();
         }
         self.bytes = 0;
-        self.keys = 0;
     }
 
     /// Runs for every packet, so it only walks a GOP when `look_for_gop`: a
@@ -241,10 +311,71 @@ impl Ring {
     }
 
     fn pop_video(&mut self, n: usize) {
-        for p in self.video.drain(..n) {
-            self.bytes -= p.data.len();
-            self.keys -= p.key as usize;
+        for f in self.video.drain(..n) {
+            match f.data {
+                Data::Memory(p) => self.bytes -= p.data.len(),
+                Data::Disk { len, .. } => self.disk_bytes -= len as u64,
+            }
+            self.keys -= f.key as usize;
         }
+        self.spilled = self.spilled.saturating_sub(n);
+        self.gone += n as u64;
+    }
+
+    /// Whether there's more in memory than there should be.
+    pub fn over_limit(&self) -> bool {
+        self.memory_limit.is_some_and(|limit| self.bytes > limit)
+    }
+
+    /// The oldest video in memory, one file's worth, if there's too much.
+    pub fn to_spill(&self) -> Option<ToSpill> {
+        if !self.over_limit() {
+            return None;
+        }
+        // What's newest stays: a recording may start with it.
+        let last_key = self.video.iter().rposition(|f| f.key)?;
+        let mut packets = Vec::new();
+        let mut bytes = 0;
+        for f in self.video.range(self.spilled..last_key.max(self.spilled)) {
+            if bytes >= SPILL_BYTES {
+                break;
+            }
+            let Data::Memory(p) = &f.data else { break };
+            bytes += p.data.len();
+            packets.push(p.clone());
+        }
+        (bytes >= SPILL_BYTES)
+            .then(|| ToSpill { codec: self.codec(), packets, first: self.gone + self.spilled as u64 })
+    }
+
+    /// `file` now has the packets of `batch`, one after the other with these
+    /// sizes. Frames that left the buffer in the meantime are skipped.
+    /// Dropping `batch` afterwards is what frees the memory.
+    pub fn spilled(&mut self, batch: &ToSpill, file: Arc<TempFile>, sizes: &[u32]) {
+        let mut at = 0;
+        for (n, &len) in sizes.iter().enumerate() {
+            let index = (batch.first + n as u64).checked_sub(self.gone);
+            if let Some(f) = index.and_then(|i| self.video.get_mut(i as usize)) {
+                if let Data::Memory(p) = &f.data {
+                    self.bytes -= p.data.len();
+                    self.disk_bytes += len as u64;
+                    self.spilled += 1;
+                }
+                f.data = Data::Disk { file: file.clone(), at, len };
+            }
+            at += len as u64;
+        }
+        self.files.push(file);
+    }
+
+    /// Files that nothing is read from any more, to be closed by whoever has
+    /// the time.
+    pub fn take_old_files(&mut self) -> Vec<Arc<TempFile>> {
+        self.files.extract_if(.., |f| Arc::strong_count(f) == 1).collect()
+    }
+
+    pub fn has_old_files(&self) -> bool {
+        self.files.iter().any(|f| Arc::strong_count(f) == 1)
     }
 
     /// Whether there's anything a clip could start from.
@@ -278,7 +409,11 @@ impl Ring {
         let mut r = Recorded::default();
         if let Some(first) = self.video.iter().rposition(|p| p.key) {
             let t0 = self.video[first].pts;
-            r.video = self.video.iter().skip(first).cloned().collect();
+            let in_memory = |f: &Frame| match &f.data {
+                Data::Memory(p) => Some(p.clone()),
+                Data::Disk { .. } => None, // never the newest
+            };
+            r.video = self.video.range(first..).filter_map(in_memory).collect();
             for (track, queue) in self.audio.iter().enumerate() {
                 r.audio.extend(queue.iter().filter(|p| p.pts >= t0).map(|p| (track, p.clone())));
             }
@@ -370,7 +505,7 @@ mod tests {
     }
 
     fn format(width: u32, seq_header: Vec<u8>) -> VideoFormat {
-        VideoFormat { width, height: 1080, fps: 10, seq_header }
+        VideoFormat { codec: Codec::H264, width, height: 1080, fps: 10, seq_header }
     }
 
     /// Like `fill`, with `params` inside each keyframe.
@@ -456,6 +591,17 @@ mod tests {
         fill_stream(&mut ring, 0, 5, &header(40));
         ring.start_recording();
         ring.set_format(format(1280, Vec::new()));
+        assert_eq!((ring.seconds(), ring.bytes()), (0, 0));
+        assert!(ring.take_recorded().ended);
+    }
+
+    #[test]
+    fn another_codec_clears_the_buffer() {
+        let mut ring = ring(60);
+        ring.set_format(format(1920, header(40)));
+        fill_stream(&mut ring, 0, 5, &header(40));
+        ring.start_recording();
+        ring.set_format(VideoFormat { codec: Codec::Hevc, ..format(1920, Vec::new()) });
         assert_eq!((ring.seconds(), ring.bytes()), (0, 0));
         assert!(ring.take_recorded().ended);
     }

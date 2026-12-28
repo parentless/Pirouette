@@ -1,6 +1,19 @@
 //! What the window needs from the recorder's code and can't reach itself: the
 //! recorder is the exe this crate is linked into, so it hands these over.
 
+/// Whether HEVC is any use on this PC.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Hevc {
+    /// Not looked at yet.
+    #[default]
+    Unknown,
+    /// The graphics card can't encode it.
+    NoEncoder,
+    /// It can, but Windows can't play the result.
+    NoDecoder,
+    Works,
+}
+
 /// What the settings can choose from right now.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Devices {
@@ -11,6 +24,8 @@ pub struct Devices {
     pub microphones: Vec<(String, String)>,
     /// Whether this Windows can record single apps.
     pub app_capture: bool,
+    /// Whether the graphics card can encode HEVC.
+    pub hevc_encoder: bool,
 }
 
 /// All but `hotkey_name` may take a moment.

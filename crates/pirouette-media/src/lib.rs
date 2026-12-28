@@ -37,6 +37,15 @@ pub fn thumbnail(path: &Path, max_width: u32) -> Result<Rgba> {
     }
 }
 
+/// Whether this PC can show HEVC clips: Windows leaves that to an extension
+/// from its store, which some PCs come with. Plays a tiny clip to find out.
+pub fn can_play_hevc() -> bool {
+    #[cfg(windows)]
+    return win::reader::can_play_hevc();
+    #[cfg(not(windows))]
+    false
+}
+
 /// Frame-accurate preview for the editor. Seeking decodes from the previous
 /// keyframe; `next_frame` just keeps reading (used to "play" in real time;
 /// the sound is `Playback`'s).

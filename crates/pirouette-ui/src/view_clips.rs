@@ -330,15 +330,16 @@ impl PirouetteApp {
             );
         }
 
-        let (progress, sub): (f32, AnyElement) = match &job {
-            Some((shown, note)) => (*shown, compressing(*shown, note.as_deref()).into_any_element()),
+        // Only a clip being compressed has a bar.
+        let (progress, sub): (Option<f32>, AnyElement) = match &job {
+            Some((shown, note)) => (Some(*shown), compressing(*shown, note.as_deref()).into_any_element()),
             None => {
                 let when = fmt::stamp(clip.taken);
                 let when = if when.is_empty() { fmt::game(&clip.game) } else { when };
                 // Copies made by Compress stand out a little.
                 let made = self.discord_ok.contains(&path);
                 (
-                    clip.size as f32 / self.config.compress_bytes() as f32,
+                    None,
                     div()
                         .flex()
                         .child(div().flex_none().when(made, |d| d.text_color(c(TEXT))).child(fmt::size(clip.size)))
@@ -374,10 +375,10 @@ impl PirouetteApp {
                 }),
             )
             .child(thumb)
-            .child(div().flex_none().mt(px(6.)).h(px(4.)).child(bar(progress)))
+            .child(div().flex_none().mt(px(5.)).h(px(4.)).children(progress.map(bar)))
             .child(
                 div()
-                    .mt(px(6.))
+                    .mt(px(4.))
                     .font_weight(FontWeight::MEDIUM)
                     .truncate()
                     .child(fmt::stem(&clip.file_name).to_string()),

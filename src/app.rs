@@ -22,6 +22,7 @@ use crate::pipeline::Pipeline;
 use crate::record::{self, Recording};
 use crate::ring::Ring;
 use crate::rt::{self, UiCell, fs, path};
+use crate::spill::{self, Spill};
 use crate::status::{StatusFile, WAITING};
 use crate::trouble::{self, Trouble};
 use crate::util::{copy_wide, hotkey_name, wide};
@@ -108,6 +109,7 @@ struct App {
     pipeline: Option<Pipeline>,
     games: GameWatch,
     memory: MemoryLog,
+    spill: Spill,
     icons: TrayIcons,
     showing_error: bool,
     /// What the tray icon last showed: icon, status, audio problem and
@@ -180,6 +182,7 @@ pub fn run(first_run: bool) {
             let _ = cfg.save();
         }
         theme::set_menu_theme(theme::is_dark(cfg.theme));
+        spill::clean_up();
         let ring = Arc::new(Mutex::new(Ring::new(cfg.replay_seconds, cfg.spare_seconds())));
         let app = App {
             hwnd,
@@ -188,6 +191,7 @@ pub fn run(first_run: bool) {
             pipeline: None,
             games: GameWatch::default(),
             memory: MemoryLog::default(),
+            spill: Spill::default(),
             icons: TrayIcons::new(),
             showing_error: false,
             tray_shown: None,
@@ -319,7 +323,11 @@ impl App {
         self.start_or_stop_capture();
         self.update_tray(false);
         let ring = &self.ring;
-        self.memory.tick(self.cfg.log_memory, || ring.lock().bytes());
+        self.spill.tick(ring);
+        self.memory.tick(self.cfg.log_memory, || {
+            let ring = ring.lock();
+            (ring.bytes(), ring.disk_bytes())
+        });
     }
 
     fn audio_problem(&self) -> Vec<Trouble> {
@@ -328,16 +336,17 @@ impl App {
 
     fn tooltip(&self) -> String {
         let status = self.status();
-        let (buffered, bytes) = {
+        let (buffered, bytes, disk) = {
             let ring = self.ring.lock();
-            (ring.seconds(), ring.bytes())
+            (ring.seconds(), ring.bytes(), ring.disk_bytes())
         };
         // The ring keeps a few extra seconds so clips can start on a keyframe,
         // but a clip is never longer than the replay length.
         let buffered = buffered.min(self.cfg.replay_seconds);
         let audio = self.audio_problem();
         let buffer = if self.pipeline.is_some() {
-            format!("{buffered}s of {}s buffered ({} MB)", self.cfg.replay_seconds, bytes / 1_000_000)
+            let disk = if disk > 0 { format!(" + {} MB on disk", disk / 1_000_000) } else { String::new() };
+            format!("{buffered}s of {}s buffered ({} MB{disk})", self.cfg.replay_seconds, bytes / 1_000_000)
         } else {
             "The replay buffer starts when you open one".into()
         };
@@ -654,8 +663,13 @@ impl App {
             }
             self.pipeline = None; // joins the old threads first
             self.ring.lock().clear();
-        } else if (old.replay_seconds, old.tight_buffer) != (self.cfg.replay_seconds, self.cfg.tight_buffer) {
-            self.ring.lock().set_keep(self.cfg.replay_seconds, self.cfg.spare_seconds());
+        } else {
+            let length = |c: &Config| (c.replay_seconds, c.spare_seconds(), c.memory_limit());
+            if length(&old) != length(&self.cfg) {
+                let mut ring = self.ring.lock();
+                ring.set_keep(self.cfg.replay_seconds, self.cfg.spare_seconds());
+                ring.set_memory_limit(self.cfg.memory_limit());
+            }
         }
         self.start_or_stop_capture();
         let hotkeys = |c: &Config| (c.hotkey_modifiers, c.hotkey_key, c.record_hotkey_modifiers, c.record_hotkey_key);

@@ -8,6 +8,7 @@ use crate::anim;
 use crate::app::PirouetteApp;
 use crate::gfx;
 use crate::icons::Icon;
+use crate::recorder::Hevc;
 use crate::settings::{self, Hotkey, Pick};
 use crate::theme::*;
 use crate::update;
@@ -53,7 +54,7 @@ const LIST_PAD: f32 = 5.0;
 const LIST_MAX: f32 = 330.0;
 
 /// Which of the page's children starts the Audio part.
-pub const AUDIO_AT: usize = 12;
+pub const AUDIO_AT: usize = 13;
 
 impl PirouetteApp {
     pub fn render_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -85,16 +86,20 @@ impl PirouetteApp {
             .child(self.pick_row(Pick::Replay, "Replay length", "How much of it a clip keeps.", cx))
             .child(self.hotkey_row(Hotkey::Record, "Record", "Starts a recording of any length, and stops it.", cx));
 
-        let buffer = self.config.buffer_mb(self.devices.app_capture);
+        let (memory, disk) = self.config.buffer_mb(self.devices.app_capture);
+        let disk = if disk > 0 { format!(", and {disk} MB on disk") } else { String::new() };
         page = page
             .child(group("Video", RESTARTS))
             .child(self.pick_row(Pick::Display, "Display", "", cx))
             .child(self.pick_row(Pick::Resolution, "Resolution", "", cx))
             .child(self.pick_row(Pick::Fps, "Frame rate", "", cx))
+            .child(self.format_row(now, cx))
             .child(self.pick_row(
                 Pick::Bitrate,
                 "Bitrate",
-                format!("Higher is sharper, and takes more space. The replay buffer now uses about {buffer} MB of memory."),
+                format!(
+                    "Higher is sharper, but bigger. Calm scenes take less. The replay needs up to {memory} MB of memory{disk}."
+                ),
                 cx,
             ))
             .child(self.switch_row("capture_cursor", "Mouse cursor", "Shows it in clips.", now, cx))
@@ -147,7 +152,7 @@ impl PirouetteApp {
             .child(group("Performance", ""))
             .child(
                 option("GPU priority", gpu_note, narrow)
-                    .child(self.segments("gpu_priority", [("low", "Low"), ("normal", "Normal"), ("high", "High")], now, cx)),
+                    .child(self.segments("gpu_priority", &[("low", "Low"), ("normal", "Normal"), ("high", "High")], now, cx)),
             )
             .child(self.switch_row(
                 "low_impact",
@@ -201,7 +206,7 @@ impl PirouetteApp {
             ))
             .child(
                 option("Tray menu", "The colours of the menu on the tray icon.", narrow)
-                    .child(self.segments("theme", [("system", "System"), ("light", "Light"), ("dark", "Dark")], now, cx)),
+                    .child(self.segments("theme", &[("system", "System"), ("light", "Light"), ("dark", "Dark")], now, cx)),
             );
 
         if !self.slides.values().all(|s| s.done(now)) {
@@ -231,19 +236,48 @@ impl PirouetteApp {
     fn segments(
         &mut self,
         key: &'static str,
-        options: [(&'static str, &'static str); 3],
+        options: &[(&'static str, &'static str)],
         now: Instant,
         cx: &mut Context<Self>,
     ) -> Div {
         let mut seg = segmented(self.slide(key, now));
-        let current = if key == "theme" { &self.config.theme } else { &self.config.gpu_priority };
-        for (i, (value, label)) in options.into_iter().enumerate() {
+        let current = match key {
+            "theme" => &self.config.theme,
+            "video_format" => &self.config.video_format,
+            _ => &self.config.gpu_priority,
+        };
+        for (i, (value, label)) in options.iter().copied().enumerate() {
             seg = seg.child(
                 segment_option((key, i), label, current == value)
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_word(key, value, cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| match key {
+                        "video_format" => this.set_format(value, cx),
+                        _ => this.set_word(key, value, cx),
+                    })),
             );
         }
         seg
+    }
+
+    fn format_row(&mut self, now: Instant, cx: &mut Context<Self>) -> Div {
+        let hevc = self.config.video_format == "hevc";
+        let note = match self.hevc {
+            Hevc::NoEncoder if hevc => "Your graphics card can't record HEVC, so clips are H.264.",
+            Hevc::NoEncoder => "H.264 plays everywhere. Your graphics card can't record HEVC.",
+            Hevc::NoDecoder if hevc => "Windows can't play your HEVC clips without a paid extension from the Microsoft Store.",
+            Hevc::NoDecoder => {
+                "H.264 plays everywhere. HEVC is smaller, but playing it takes a paid Microsoft Store extension."
+            }
+            _ if hevc => {
+                "Looks as good as H.264 at a lower bitrate, but not every app and website plays it. Compress still makes H.264 copies."
+            }
+            _ => "H.264 plays everywhere. HEVC looks as good at a lower bitrate, but not every app and website plays it.",
+        };
+        let get = (self.hevc == Hevc::NoDecoder).then(|| {
+            action("get-hevc", "Get it", None, Look::Mid, true, false).on_click(cx.listener(|this, _, _, cx| this.get_hevc(cx)))
+        });
+        option("Video format", note, self.narrow)
+            .children(get)
+            .child(self.segments("video_format", &[("h264", "H.264"), ("hevc", "HEVC")], now, cx))
     }
 
     /// The button showing a setting's value; it opens the list.

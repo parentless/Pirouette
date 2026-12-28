@@ -10,10 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pirouette_core::mp4::{Probe, probe};
-use pirouette_media::{CompressJob, Preview, compress};
+use pirouette_media::{CompressJob, Preview, can_play_hevc, compress};
 
 /// 3 s of 640x360 at 60 fps, silent.
 const SMALL: &str = "quarters.mp4";
+/// The same in HEVC.
+const HEVC: &str = "quarters-hevc.mp4";
 /// 3 s of 1920x1080 at 120 fps, with sound.
 const LARGE: &str = "quarters-1080p120.mp4";
 
@@ -123,4 +125,16 @@ fn cancelling_leaves_no_file() {
         result => assert_eq!(result, Err("cancelled".to_string())),
     }
     assert!(!job.output.exists());
+}
+
+#[test]
+fn hevc_becomes_h264() {
+    let job = job(HEVC, "hevc", (0.0, 3.0), 2_000_000);
+    if !can_play_hevc() {
+        return say("SKIPPED, this Windows can't decode HEVC");
+    }
+    let Some(p) = run(&job) else { return };
+    assert!(!p.hevc);
+    assert_eq!((p.width, p.height), (640, 360));
+    check_picture(&job.output, &p);
 }

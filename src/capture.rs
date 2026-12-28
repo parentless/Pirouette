@@ -31,8 +31,9 @@ use windows::core::{Interface, Owned, PCWSTR, Result};
 
 use crate::clock::{self, SECOND};
 use crate::cursor::CursorOverlay;
-use crate::encoder::{EncoderSettings, H264Encoder};
+use crate::encoder::{self, Encoder, EncoderSettings};
 use crate::log;
+use crate::mux::Codec;
 use crate::pacing::{HoldPolicy, Keyframes, Pacer, Reattach, Stats, Step};
 use crate::ring::{Packet, Ring, VideoFormat};
 
@@ -40,7 +41,11 @@ use crate::ring::{Packet, Ring, VideoFormat};
 pub struct VideoConfig {
     pub monitor: usize,
     pub fps: u32,
+    /// Used if the graphics card can encode it, or else H.264.
+    pub codec: Codec,
     pub bitrate: u32,
+    /// Don't go below `bitrate` in calm scenes.
+    pub steady_bitrate: bool,
     /// Output height, or 0 for native resolution.
     pub height: u32,
     /// Draw the mouse cursor into the video.
@@ -106,6 +111,16 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
             })
         })
         .collect()
+}
+
+/// Whether the graphics card behind some screen can encode HEVC. For the
+/// window's settings.
+#[cfg_attr(any(feature = "nostd", not(feature = "window")), allow(dead_code))]
+pub fn hevc_supported() -> bool {
+    let Ok((_, list)) = monitors() else { return false };
+    list.iter().any(|m| {
+        unsafe { m.adapter.GetDesc1() }.is_ok_and(|d| encoder::supported(d.AdapterLuid, Codec::Hevc))
+    })
 }
 
 /// The size the screen's panel natively runs at, which is what a stretched
@@ -572,16 +587,24 @@ fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mu
     };
     let mut surfaces = Surfaces::new(cfg.few_surfaces, || add_surface(&mut converter))?;
 
-    let settings = EncoderSettings { width: out_w, height: out_h, fps: cfg.fps, bitrate: cfg.bitrate };
-    let mut encoder = H264Encoder::new(&device, adapter_luid, &settings)?;
+    let settings = EncoderSettings {
+        codec: cfg.codec,
+        width: out_w,
+        height: out_h,
+        fps: cfg.fps,
+        bitrate: cfg.bitrate,
+        steady: cfg.steady_bitrate,
+    };
+    let mut encoder = Encoder::new(&device, adapter_luid, &settings)?;
 
     ring.lock().set_format(VideoFormat {
+        codec: encoder.codec,
         width: out_w,
         height: out_h,
         fps: cfg.fps,
         seq_header: encoder.sequence_header().unwrap_or_default(),
     });
-    log!("video: capturing {src_w}x{src_h} -> {out_w}x{out_h} @ {} fps, {} kbps", cfg.fps, cfg.bitrate / 1000);
+    log!("video: capturing {src_w}x{src_h} -> {out_w}x{out_h} @ {} fps, up to {} kbps {}", cfg.fps, cfg.bitrate / 1000, encoder.codec.title());
     *status.lock() = format!("Recording {out_h}p{} with {}", cfg.fps, encoder.name);
 
     // Closed on every way out, so mode switches don't leak one each.
@@ -708,7 +731,7 @@ fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mu
         }
 
         // 2. Feed the encoder.
-        let mut encode = |encoder: &mut H264Encoder, pacer: &mut Pacer, pts: i64| -> Result<()> {
+        let mut encode = |encoder: &mut Encoder, pacer: &mut Pacer, pts: i64| -> Result<()> {
             if pacer.needs_convert() {
                 let input = match cursor.as_ref().filter(|c| c.visible()).zip(composed.as_ref()) {
                     Some((c, composed)) => {

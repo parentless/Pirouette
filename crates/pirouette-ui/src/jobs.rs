@@ -202,7 +202,8 @@ fn compress_flow(tx: &Tx, req: &CompressReq, cancel: &AtomicBool) -> Result<Fini
         format!("This clip is too long for {} MB. Trim it first, or pick a bigger size in Settings.", req.limit_mb)
     })?;
     sound = sound.filter(|_| plan.audio_bps == audio_bps);
-    let mut video_bps = plan.video_bps;
+    // A short clip would get more than there is to keep.
+    let mut video_bps = backend::probe(&req.input).map_or(plan.video_bps, |p| squeeze::enough(plan.video_bps, &p));
     for attempt in 0..squeeze::MAX_ATTEMPTS {
         let job = CompressJob {
             input: req.input.clone(),

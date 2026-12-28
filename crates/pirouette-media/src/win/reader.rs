@@ -4,6 +4,7 @@
 //! turn every full-size frame into RGB can take longer than playing it.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
@@ -60,11 +61,31 @@ pub fn request_video_type(reader: &IMFSourceReader, subtype: &GUID) -> Result<IM
         let t = MFCreateMediaType().map_err(ctx("MFCreateMediaType"))?;
         t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(ctx("set major type"))?;
         t.SetGUID(&MF_MT_SUBTYPE, subtype).map_err(ctx("set video subtype"))?;
-        reader
-            .SetCurrentMediaType(VIDEO, None, &t)
-            .map_err(ctx("IMFSourceReader::SetCurrentMediaType(video)"))?;
+        reader.SetCurrentMediaType(VIDEO, None, &t).map_err(|e| {
+            let why = super::hr("IMFSourceReader::SetCurrentMediaType(video)", e);
+            if is_hevc(reader) { format!("{HEVC_HINT} ({why})") } else { why }
+        })?;
         reader.GetCurrentMediaType(VIDEO).map_err(ctx("IMFSourceReader::GetCurrentMediaType(video)"))
     }
+}
+
+/// What to do about a clip that Windows has no decoder for.
+const HEVC_HINT: &str = "Windows can't play this HEVC clip yet. Get the HEVC Video Extensions from the Microsoft Store";
+
+fn is_hevc(reader: &IMFSourceReader) -> bool {
+    let subtype = unsafe { reader.GetNativeMediaType(VIDEO, 0).and_then(|t| t.GetGUID(&MF_MT_SUBTYPE)) };
+    subtype.is_ok_and(|s| [MFVideoFormat_HEVC, MFVideoFormat_H265, MFVideoFormat_HEVC_ES].contains(&s))
+}
+
+pub fn can_play_hevc() -> bool {
+    /// Three frames of 256x144.
+    const CLIP: &[u8] = include_bytes!("../../assets/hevc-check.mp4");
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let name = format!("pirouette-check-{}-{}.mp4", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+    let path = std::env::temp_dir().join(name);
+    let plays = std::fs::write(&path, CLIP).is_ok() && thumbnail(&path, 0).is_ok();
+    let _ = std::fs::remove_file(&path);
+    plays
 }
 
 /// Geometry and timing of a decoded video type.

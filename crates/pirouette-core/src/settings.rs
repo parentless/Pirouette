@@ -51,6 +51,8 @@ pub struct Config {
     /// Output height in pixels, 0 = the display's own.
     pub resolution: u32,
     pub fps: u32,
+    /// "h264" | "hevc"
+    pub video_format: String,
     pub bitrate_mbps: u32,
     pub capture_cursor: bool,
     pub keep_stretched: bool,
@@ -83,6 +85,9 @@ pub struct Config {
     pub open_window_on_start: bool,
     /// Record only while a game is open.
     pub only_in_games: bool,
+    /// How much of a long replay the recorder holds in memory. Only changed by
+    /// hand.
+    pub replay_memory_mb: u32,
     /// Keep less footage beyond the replay length.
     pub tight_buffer: bool,
     pub less_video_memory: bool,
@@ -131,6 +136,7 @@ impl Config {
             "resolution" => (&mut self.resolution, ANY),
             "fps" => (&mut self.fps, 10..=360),
             "bitrate_mbps" => (&mut self.bitrate_mbps, 1..=150),
+            "replay_memory_mb" => (&mut self.replay_memory_mb, 100..=u32::MAX),
             "microphone_volume" => (&mut self.microphone_volume, 0..=400),
             "compress_mb" => (&mut self.compress_mb, 1..=1000),
             _ => return None,
@@ -142,16 +148,19 @@ impl Config {
         crate::discord::limit_bytes(self.compress_mb)
     }
 
-    /// Roughly how much memory the replay buffer takes. `app_capture`: whether
-    /// this Windows can record single apps.
-    pub fn buffer_mb(&self, app_capture: bool) -> u32 {
+    /// The most the replay buffer takes, in memory and on disk. `app_capture`:
+    /// whether this Windows can record single apps.
+    pub fn buffer_mb(&self, app_capture: bool) -> (u32, u32) {
         let sources = self.system_audio as u64 + self.microphone as u64;
         let apps = if self.separate_audio_tracks && app_capture { self.app_tracks.len() as u64 } else { 0 };
         let mix = (sources + apps > 0) as u64;
         let tracks = mix + if self.separate_audio_tracks { sources + apps } else { 0 };
         let bytes_per_sec = self.bitrate_mbps as u64 * 1_000_000 / 8 + tracks * AUDIO_BPS / 8;
         let spare = if self.tight_buffer { 1 } else { 3 };
-        (bytes_per_sec * (self.replay_seconds + spare) as u64 / 1_000_000) as u32
+        let total = (bytes_per_sec * (self.replay_seconds + spare) as u64 / 1_000_000) as u32;
+        // A little over the limit isn't worth using the disk for.
+        let memory = if total > self.replay_memory_mb / 4 * 5 { self.replay_memory_mb } else { total };
+        (memory, total - memory)
     }
 }
 
@@ -167,6 +176,7 @@ fn default_config(home: Option<String>) -> Config {
         monitor: 0,
         resolution: 0,
         fps: 60,
+        video_format: "h264".into(),
         bitrate_mbps: 20,
         capture_cursor: true,
         keep_stretched: true,
@@ -188,6 +198,7 @@ fn default_config(home: Option<String>) -> Config {
         start_with_windows: false,
         open_window_on_start: false,
         only_in_games: false,
+        replay_memory_mb: 500,
         tight_buffer: false,
         less_video_memory: false,
         log_memory: false,
@@ -235,6 +246,7 @@ fn parse_config(cfg: &mut Config, text: &str) {
         match key {
             "save_folder" if !text.is_empty() => cfg.save_folder = PathBuf::from(text),
             "theme" if matches!(text.as_str(), "system" | "light" | "dark") => cfg.theme = text,
+            "video_format" if matches!(text.as_str(), "h264" | "hevc") => cfg.video_format = text,
             "gpu_priority" if matches!(text.as_str(), "low" | "normal" | "high") => cfg.gpu_priority = text,
             "system_audio_device" => cfg.system_audio_device = text,
             "microphone_device" => cfg.microphone_device = text,
@@ -303,7 +315,8 @@ fn take_string(value: &str) -> Option<(String, &str)> {
 }
 
 /// Keys the recorder stores as quoted strings.
-const STRING_KEYS: &[&str] = &["save_folder", "theme", "gpu_priority", "system_audio_device", "microphone_device", "save_sound_file"];
+const STRING_KEYS: &[&str] =
+    &["save_folder", "theme", "gpu_priority", "video_format", "system_audio_device", "microphone_device", "save_sound_file"];
 
 fn quote(v: &str) -> String {
     format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""))
@@ -562,6 +575,7 @@ mod tests {
             ("monitor", "1".into()),
             ("resolution", "1080".into()),
             ("fps", "144".into()),
+            ("video_format", "hevc".into()),
             ("bitrate_mbps", "35".into()),
             ("capture_cursor", "false".into()),
             ("keep_stretched", "false".into()),
@@ -583,6 +597,7 @@ mod tests {
             ("start_with_windows", "true".into()),
             ("open_window_on_start", "true".into()),
             ("only_in_games", "true".into()),
+            ("replay_memory_mb", "900".into()),
             ("tight_buffer", "true".into()),
             ("less_video_memory", "true".into()),
             ("log_memory", "true".into()),
@@ -597,6 +612,7 @@ mod tests {
             monitor: 1,
             resolution: 1080,
             fps: 144,
+            video_format: "hevc".into(),
             bitrate_mbps: 35,
             capture_cursor: false,
             keep_stretched: false,
@@ -618,6 +634,7 @@ mod tests {
             start_with_windows: true,
             open_window_on_start: true,
             only_in_games: true,
+            replay_memory_mb: 900,
             tight_buffer: true,
             less_video_memory: true,
             log_memory: true,
@@ -635,11 +652,17 @@ mod tests {
     fn buffer_memory_counts_the_audio_tracks() {
         let mut c = Config { bitrate_mbps: 20, replay_seconds: 60, ..Config::default() };
         // 63 s of 2.5 MB/s video and one 24 kB/s track.
-        assert_eq!(c.buffer_mb(true), 159);
+        assert_eq!(c.buffer_mb(true), (159, 0));
         c.system_audio = false;
-        assert_eq!(c.buffer_mb(true), 157);
+        assert_eq!(c.buffer_mb(true), (157, 0));
         (c.system_audio, c.microphone, c.separate_audio_tracks) = (true, true, true);
         c.app_tracks = vec!["a.exe".into(); 2];
-        assert_eq!((c.buffer_mb(true), c.buffer_mb(false)), (165, 162));
+        assert_eq!((c.buffer_mb(true), c.buffer_mb(false)), ((165, 0), (162, 0)));
+        // The same limits as in the recorder.
+        (c.system_audio, c.microphone, c.separate_audio_tracks) = (false, false, false);
+        for (seconds, wanted) in [(237, (600, 0)), (300, (500, 257)), (1200, (500, 2507))] {
+            c.replay_seconds = seconds;
+            assert_eq!(c.buffer_mb(true), wanted);
+        }
     }
 }

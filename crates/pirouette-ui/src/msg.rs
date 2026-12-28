@@ -10,7 +10,7 @@ use gpui::RenderImage;
 
 use crate::editor::Plan;
 use crate::hotkey::Press;
-use crate::recorder::Devices;
+use crate::recorder::{Devices, Hevc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveKind {
@@ -40,6 +40,7 @@ pub enum Msg {
     /// The tray's "Settings" was picked while this window was open.
     ShowSettings,
     Devices(Devices),
+    Hevc(Hevc),
     /// Apps that have sound open.
     Apps(Vec<String>),
     /// A key, while a new hotkey is being recorded.

@@ -1,4 +1,4 @@
-//! Minimal MP4 writer for H.264 + AAC-LC. Clips are written with the moov box
+//! Minimal MP4 writer for H.264 or HEVC + AAC-LC. Clips are written with the moov box
 //! before mdat ("faststart") so they start playing immediately when uploaded
 //! somewhere. Recordings are streamed to disk as they happen, so their moov box
 //! goes at the end once the sample tables are known.
@@ -15,7 +15,7 @@ use crate::rt::fs::{BufWriter, File};
 use crate::rt::{self, error};
 
 use crate::clock::SECOND;
-use crate::ring::{Clip, Packet, VideoFormat};
+use crate::ring::{Clip, Data, Packet, VideoFormat};
 
 pub const AUDIO_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u16 = 2;
@@ -58,44 +58,108 @@ fn nal_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-fn nal_type(nal: &[u8]) -> u8 {
-    nal.first().map_or(0, |b| b & 0x1f)
+/// How the video is encoded.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Codec {
+    #[default]
+    H264,
+    Hevc,
 }
 
-/// NALs that belong in the sample data (parameter sets live in avcC, and
-/// access unit delimiters are pointless in MP4).
-fn keep_nal(nal: &[u8]) -> bool {
-    !nal.is_empty() && !matches!(nal_type(nal), 7 | 8 | 9)
-}
+/// SPS and PPS, or for HEVC VPS, SPS and PPS.
+pub type ParamSets = Vec<Vec<u8>>;
 
-fn avcc_size(annexb: &[u8]) -> u32 {
-    nal_units(annexb).filter(|n| keep_nal(n)).map(|n| 4 + n.len() as u32).sum()
-}
+impl Codec {
+    pub const ALL: [Codec; 2] = [Codec::H264, Codec::Hevc];
 
-fn write_avcc(annexb: &[u8], w: &mut BufWriter) -> rt::Result<()> {
-    for nal in nal_units(annexb).filter(|n| keep_nal(n)) {
-        w.write_all(&(nal.len() as u32).to_be_bytes())?;
-        w.write_all(nal)?;
-    }
-    Ok(())
-}
-
-/// SPS and PPS from the first of `sources` that has both.
-pub(crate) fn find_param_sets<'a>(sources: impl IntoIterator<Item = &'a [u8]>) -> Option<(Vec<u8>, Vec<u8>)> {
-    for data in sources {
-        let mut sps = None;
-        let mut pps = None;
-        for nal in nal_units(data) {
-            match nal_type(nal) {
-                7 if sps.is_none() => sps = Some(nal.to_vec()),
-                8 if pps.is_none() => pps = Some(nal.to_vec()),
-                _ => {}
-            }
+    /// What config.toml calls it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Codec::H264 => "h264",
+            Codec::Hevc => "hevc",
         }
-        if let (Some(s), Some(p)) = (sps, pps) {
-            if s.len() >= 4 {
-                return Some((s, p));
-            }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Codec::H264 => "H.264",
+            Codec::Hevc => "HEVC",
+        }
+    }
+
+    fn nal_type(self, nal: &[u8]) -> u8 {
+        let first = nal.first().copied().unwrap_or(0);
+        match self {
+            Codec::H264 => first & 0x1f,
+            Codec::Hevc => first >> 1 & 0x3f,
+        }
+    }
+
+    /// The NAL types that make up its parameter sets, in order.
+    fn param_types(self) -> &'static [u8] {
+        match self {
+            Codec::H264 => &[7, 8],
+            Codec::Hevc => &[32, 33, 34],
+        }
+    }
+
+    /// NALs that belong in the sample data. Parameter sets live in the sample
+    /// entry, and access unit delimiters and filler are pointless in MP4.
+    fn keeps(self, nal: &[u8]) -> bool {
+        let kind = self.nal_type(nal);
+        let pointless = match self {
+            Codec::H264 => [9, 12],
+            Codec::Hevc => [35, 38],
+        };
+        !nal.is_empty() && !pointless.contains(&kind) && !self.param_types().contains(&kind)
+    }
+
+    /// How large a packet gets in an MP4.
+    fn sample_size(self, annexb: &[u8]) -> u32 {
+        nal_units(annexb).filter(|n| self.keeps(n)).map(|n| 4 + n.len() as u32).sum()
+    }
+
+    /// Hand over a packet the way an MP4 has it: each NAL after its length.
+    pub fn sample(self, annexb: &[u8], mut out: impl FnMut(&[u8]) -> rt::Result<()>) -> rt::Result<()> {
+        for nal in nal_units(annexb).filter(|n| self.keeps(n)) {
+            out(&(nal.len() as u32).to_be_bytes())?;
+            out(nal)?;
+        }
+        Ok(())
+    }
+}
+
+/// The parameter sets from the first of `sources` that has them all.
+pub(crate) fn find_param_sets<'a>(codec: Codec, sources: impl IntoIterator<Item = &'a [u8]>) -> Option<ParamSets> {
+    sources.into_iter().find_map(|data| {
+        let sets: ParamSets = codec
+            .param_types()
+            .iter()
+            .map(|&kind| nal_units(data).find(|n| codec.nal_type(n) == kind).map(|n| n.to_vec()))
+            .collect::<Option<_>>()?;
+        let usable = match codec {
+            Codec::H264 => sets[0].len() >= 4,
+            Codec::Hevc => hevc_profile(&sets[1]).is_some(),
+        };
+        usable.then_some(sets)
+    })
+}
+
+/// The start of an HEVC SPS without the bytes that keep start codes out of it:
+/// the NAL header, a byte about layers, and 12 with profile, tier and level.
+fn hevc_profile(sps: &[u8]) -> Option<[u8; 15]> {
+    let mut out = [0; 15];
+    let (mut n, mut zeros) = (0, 0);
+    for &b in sps {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        out[n] = b;
+        n += 1;
+        if n == out.len() {
+            return Some(out);
         }
     }
     None
@@ -152,12 +216,16 @@ impl Mp4 {
     }
 }
 
-fn ftyp() -> Vec<u8> {
+/// The same length for every codec: a recording fills it in at the end.
+fn ftyp(codec: Codec) -> Vec<u8> {
     let mut m = Mp4::new();
     m.begin(b"ftyp");
     m.bytes(b"isom");
     m.u32(0x200);
-    m.bytes(b"isomiso2avc1mp41");
+    m.bytes(match codec {
+        Codec::H264 => b"isomiso2avc1mp41",
+        Codec::Hevc => b"isomiso2hvc1mp41",
+    });
     m.end();
     m.buf
 }
@@ -365,7 +433,50 @@ fn write_dinf(m: &mut Mp4) {
     m.end();
 }
 
-fn write_moov(f: &VideoFormat, sps: &[u8], pps: &[u8], video: &Track, audio: &[(&Track, &str)]) -> Vec<u8> {
+/// The box that tells a decoder what's coming.
+fn write_codec_config(m: &mut Mp4, codec: Codec, params: &[Vec<u8>]) {
+    match codec {
+        Codec::H264 => {
+            let (sps, pps) = (&params[0], &params[1]);
+            m.begin(b"avcC");
+            m.u8(1);
+            m.u8(sps[1]);
+            m.u8(sps[2]);
+            m.u8(sps[3]);
+            m.u8(0xff); // 4-byte NAL lengths
+            m.u8(0xe1); // 1 SPS
+            m.u16(sps.len() as u16);
+            m.bytes(sps);
+            m.u8(1);
+            m.u16(pps.len() as u16);
+            m.bytes(pps);
+        }
+        Codec::Hevc => {
+            let about = hevc_profile(&params[1]).unwrap_or_default();
+            let (layers, nested) = ((about[2] >> 1 & 7) + 1, about[2] & 1);
+            m.begin(b"hvcC");
+            m.u8(1);
+            m.bytes(&about[3..]); // profile, compatibility, constraints, level
+            m.u16(0xf000); // no word on slices...
+            m.u8(0xfc); // ...or parallel decoding
+            m.u8(0xfc | 1); // 4:2:0
+            m.u8(0xf8); // 8 bits of luma
+            m.u8(0xf8); // and chroma
+            m.u16(0); // average frame rate: not said
+            m.u8(layers << 3 | nested << 2 | 3); // 4-byte NAL lengths
+            m.u8(params.len() as u8);
+            for (kind, set) in codec.param_types().iter().zip(params) {
+                m.u8(0x80 | kind); // all of them are here
+                m.u16(1);
+                m.u16(set.len() as u16);
+                m.bytes(set);
+            }
+        }
+    }
+    m.end();
+}
+
+fn write_moov(f: &VideoFormat, params: &[Vec<u8>], video: &Track, audio: &[(&Track, &str)]) -> Vec<u8> {
     let mut m = Mp4::new();
     m.begin(b"moov");
 
@@ -401,7 +512,10 @@ fn write_moov(f: &VideoFormat, sps: &[u8], pps: &[u8], video: &Track, audio: &[(
     m.begin(b"stbl");
     m.begin_full(b"stsd", 0, 0);
     m.u32(1);
-    m.begin(b"avc1");
+    m.begin(match f.codec {
+        Codec::H264 => b"avc1",
+        Codec::Hevc => b"hvc1",
+    });
     m.zeros(6);
     m.u16(1); // data reference index
     m.zeros(16);
@@ -419,19 +533,7 @@ fn write_moov(f: &VideoFormat, sps: &[u8], pps: &[u8], video: &Track, audio: &[(
     m.bytes(&compressor);
     m.u16(0x0018);
     m.u16(0xffff);
-    m.begin(b"avcC");
-    m.u8(1);
-    m.u8(sps[1]);
-    m.u8(sps[2]);
-    m.u8(sps[3]);
-    m.u8(0xff); // 4-byte NAL lengths
-    m.u8(0xe1); // 1 SPS
-    m.u16(sps.len() as u16);
-    m.bytes(sps);
-    m.u8(1);
-    m.u16(pps.len() as u16);
-    m.bytes(pps);
-    m.end();
+    write_codec_config(&mut m, f.codec, params);
     // BT.709 limited range, matching what the video processor outputs.
     m.begin(b"colr");
     m.bytes(b"nclx");
@@ -440,7 +542,7 @@ fn write_moov(f: &VideoFormat, sps: &[u8], pps: &[u8], video: &Track, audio: &[(
     m.u16(1);
     m.u8(0);
     m.end();
-    m.end(); // avc1
+    m.end(); // avc1 or hvc1
     m.end(); // stsd
     video.write_stbl_tables(&mut m);
     m.end(); // stbl
@@ -517,18 +619,34 @@ fn to_scale(t: i64, scale: u32) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// Clips: everything is in memory, so the moov box goes first.
+// Clips: everything is there already, so the moov box goes first.
 
-pub fn write_mp4(path: &str, clip: &Clip) -> rt::Result<u64> {
-    let invalid = error;
-    let param_sources =
-        clip.video.iter().filter(|p| p.key).map(|p| p.data.as_slice()).chain([clip.format.seq_header.as_slice()]);
-    let (sps, pps) = find_param_sets(param_sources).ok_or_else(|| invalid("no SPS/PPS in stream"))?;
-    let t0 = clip.video.iter().map(|p| p.pts).min().ok_or_else(|| invalid("empty clip"))?;
+const NO_PARAMS: &str = "the encoder never described its video";
+
+pub fn write_mp4<'a>(path: &str, clip: &'a Clip) -> rt::Result<u64> {
+    let codec = clip.format.codec;
+    let in_memory = |data: &'a Data| match data {
+        Data::Memory(p) => Some(p.data.as_slice()),
+        Data::Disk { .. } => None,
+    };
+    let param_sources = clip
+        .video
+        .iter()
+        // The newest first: the others may be on disk.
+        .rev()
+        .filter(|f| f.key)
+        .filter_map(|f| in_memory(&f.data))
+        .chain([clip.format.seq_header.as_slice()]);
+    let params = find_param_sets(codec, param_sources).ok_or_else(|| error(NO_PARAMS))?;
+    let t0 = clip.video.iter().map(|p| p.pts).min().ok_or_else(|| error("empty clip"))?;
 
     let pts: Vec<i64> = clip.video.iter().map(|p| p.pts).collect();
     let keys: Vec<bool> = clip.video.iter().map(|p| p.key).collect();
-    let sizes = clip.video.iter().map(|p| avcc_size(&p.data)).collect();
+    let size = |data: &Data| match data {
+        Data::Memory(p) => codec.sample_size(&p.data),
+        Data::Disk { len, .. } => *len,
+    };
+    let sizes = clip.video.iter().map(|f| size(&f.data)).collect();
     let mut video = Track::video(&pts, t0, &keys, sizes, clip.format.fps);
 
     // Tracks without packets are left out, but the rest keep their order.
@@ -564,10 +682,10 @@ pub fn write_mp4(path: &str, clip: &Clip) -> rt::Result<u64> {
         off - base
     };
 
-    let ftyp = ftyp();
+    let ftyp = ftyp(codec);
     let moov = |video: &Track, audio: &[(Track, &str, &[Arc<Packet>])]| {
         let tracks: Vec<(&Track, &str)> = audio.iter().map(|(t, name, _)| (t, *name)).collect();
-        write_moov(&clip.format, &sps, &pps, video, &tracks)
+        write_moov(&clip.format, &params, video, &tracks)
     };
 
     // co64 entries are fixed size, so the moov size doesn't depend on the
@@ -586,9 +704,17 @@ pub fn write_mp4(path: &str, clip: &Clip) -> rt::Result<u64> {
     w.write_all(&1u32.to_be_bytes())?;
     w.write_all(b"mdat")?;
     w.write_all(&(mdat_header + mdat_payload).to_be_bytes())?;
+    let mut from_disk = Vec::new();
     for &(t, i, _) in &order {
         if t == 0 {
-            write_avcc(&clip.video[i].data, &mut w)?;
+            match &clip.video[i].data {
+                Data::Memory(p) => codec.sample(&p.data, |bytes| w.write_all(bytes))?,
+                Data::Disk { file, at, len } => {
+                    from_disk.resize(*len as usize, 0);
+                    file.read_at(*at, &mut from_disk)?;
+                    w.write_all(&from_disk)?;
+                }
+            }
         } else {
             w.write_all(&audio[t - 1].2[i].data)?;
         }
@@ -616,7 +742,7 @@ pub struct Mp4Writer {
     mdat: u64,
     /// Presentation time of the first video frame (a keyframe).
     t0: Option<i64>,
-    params: Option<(Vec<u8>, Vec<u8>)>,
+    params: Option<ParamSets>,
     format: Option<VideoFormat>,
     video_pts: Vec<i64>,
     video_keys: Vec<bool>,
@@ -629,7 +755,7 @@ pub struct Mp4Writer {
 impl Mp4Writer {
     pub fn create(path: &str, audio_names: Vec<String>) -> rt::Result<Self> {
         let mut w = BufWriter::new(File::create(path)?, 1 << 20);
-        let ftyp = ftyp();
+        let ftyp = ftyp(Codec::default());
         w.write_all(&ftyp)?;
         // 64-bit size, filled in by finish().
         w.write_all(&1u32.to_be_bytes())?;
@@ -655,8 +781,13 @@ impl Mp4Writer {
         self.format = Some(format);
     }
 
+    fn codec(&self) -> Codec {
+        self.format.as_ref().map_or(Codec::default(), |f| f.codec)
+    }
+
     /// The recording starts at the first keyframe; anything before is dropped.
     pub fn video(&mut self, p: &Packet) -> rt::Result<()> {
+        let codec = self.codec();
         if self.t0.is_none() {
             if !p.key {
                 return Ok(());
@@ -664,14 +795,14 @@ impl Mp4Writer {
             self.t0 = Some(p.pts);
         }
         if self.params.is_none() && p.key {
-            self.params = find_param_sets([p.data.as_slice()]);
+            self.params = find_param_sets(codec, [p.data.as_slice()]);
         }
-        let size = avcc_size(&p.data);
+        let size = codec.sample_size(&p.data);
         self.video_pts.push(p.pts);
         self.video_keys.push(p.key);
         self.video_sizes.push(size);
         self.video_offsets.push(self.pos);
-        write_avcc(&p.data, &mut self.w)?;
+        codec.sample(&p.data, |bytes| self.w.write_all(bytes))?;
         self.pos += size as u64;
         Ok(())
     }
@@ -702,9 +833,9 @@ impl Mp4Writer {
     pub fn finish(mut self) -> rt::Result<u64> {
         let t0 = self.t0.ok_or_else(|| error("nothing was recorded"))?;
         let mut format = self.format.clone().ok_or_else(|| error("no video format"))?;
-        let (sps, pps) = match self.params.take() {
+        let params = match self.params.take() {
             Some(p) => p,
-            None => find_param_sets([format.seq_header.as_slice()]).ok_or_else(|| error("no SPS/PPS in stream"))?,
+            None => find_param_sets(format.codec, [format.seq_header.as_slice()]).ok_or_else(|| error(NO_PARAMS))?,
         };
         format.seq_header.clear();
 
@@ -726,11 +857,15 @@ impl Mp4Writer {
             }
         }
         let audio: Vec<(&Track, &str)> = audio.iter().map(|(t, name)| (t, *name)).collect();
-        let moov = write_moov(&format, &sps, &pps, &video, &audio);
+        let moov = write_moov(&format, &params, &video, &audio);
         let mdat_size = self.pos - self.mdat;
         self.w.write_all(&moov)?;
         self.w.seek(self.mdat + 8)?;
         self.w.write_all(&mdat_size.to_be_bytes())?;
+        if format.codec != Codec::default() {
+            self.w.seek(0)?;
+            self.w.write_all(&ftyp(format.codec))?;
+        }
         self.w.flush()?;
         Ok(self.pos + moov.len() as u64)
     }
@@ -739,13 +874,14 @@ impl Mp4Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ring::Frame;
 
     #[test]
     fn splits_annexb() {
         let data = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 4, 5];
         let nals: Vec<&[u8]> = nal_units(&data).collect();
         assert_eq!(nals, vec![&[0x67, 1, 2][..], &[0x68, 3][..], &[0x65, 4, 5][..]]);
-        assert_eq!(avcc_size(&data), 4 + 3);
+        assert_eq!(Codec::H264.sample_size(&data), 4 + 3);
     }
 
     /// The straightforward byte-by-byte split, to check the skipping one.
@@ -829,12 +965,12 @@ mod tests {
     }
 
     fn format() -> VideoFormat {
-        VideoFormat { width: 1280, height: 720, fps: 60, seq_header: Vec::new() }
+        VideoFormat { codec: Codec::H264, width: 1280, height: 720, fps: 60, seq_header: Vec::new() }
     }
 
     fn clip(video: Vec<Arc<Packet>>, audio: Vec<Vec<Arc<Packet>>>) -> Clip {
         let audio_names = (0..audio.len()).map(|i| format!("Track {i}")).collect();
-        Clip { format: format(), video, audio, audio_names }
+        Clip { format: format(), video: video.into_iter().map(Frame::from).collect(), audio, audio_names }
     }
 
     fn temp(name: &str) -> String {
@@ -898,5 +1034,84 @@ mod tests {
         let size = write_mp4(&path, &clip(video(times), vec![audio(3)])).unwrap();
         // Keyframes are every 60th frame: the third comes 50 frames into the last second.
         check(&path, size, 3.0, &[0.0, 1.0, 2.0 + 50.0 / 60.0], 1);
+    }
+
+    /// 3 s of 320x180 at 30 fps with a keyframe every second, from x265. Its
+    /// parameter sets have the bytes that need taking out for `hevc_profile`.
+    const HEVC: &[u8] = include_bytes!("../crates/pirouette-core/tests/fixtures/hevc.h265");
+
+    fn hevc_format() -> VideoFormat {
+        VideoFormat { codec: Codec::Hevc, width: 320, height: 180, fps: 30, seq_header: Vec::new() }
+    }
+
+    /// `HEVC` a frame at a time. Each starts with an access unit delimiter.
+    fn hevc_video() -> Vec<Arc<Packet>> {
+        let delimiter = [0, 0, 0, 1, 35 << 1, 1];
+        let starts: Vec<usize> =
+            (0..HEVC.len() - delimiter.len()).filter(|&i| HEVC[i..].starts_with(&delimiter)).collect();
+        let ends = starts.iter().skip(1).copied().chain([HEVC.len()]);
+        starts
+            .iter()
+            .zip(ends)
+            .enumerate()
+            .map(|(i, (&s, e))| {
+                Arc::new(Packet { pts: i as i64 * SECOND / 30, key: i % 30 == 0, data: HEVC[s..e].to_vec() })
+            })
+            .collect()
+    }
+
+    /// Set PIROUETTE_TEST_OUT to a folder to keep the files, for looking at
+    /// with other tools.
+    fn check_hevc(path: &str, size: u64) {
+        let file = std::fs::read(path).unwrap();
+        let path = std::path::Path::new(path);
+        match std::env::var_os("PIROUETTE_TEST_OUT") {
+            Some(dir) => std::fs::rename(path, std::path::PathBuf::from(dir).join(path.file_name().unwrap())).unwrap(),
+            None => std::fs::remove_file(path).unwrap(),
+        }
+        assert_eq!(size, file.len() as u64);
+        assert_eq!(&file[..32], b"\0\0\0\x20ftypisom\0\0\x02\0isomiso2hvc1mp41");
+        let at = file.windows(4).position(|w| w == b"hvcC").unwrap() + 4;
+        // What ffmpeg writes for the same video.
+        let start = [1, 1, 0x60, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 0x3c, 0xf0, 0, 0xfc, 0xfd, 0xf8, 0xf8, 0, 0, 0x0f, 3];
+        assert_eq!(file[at..at + start.len()], start);
+        assert!(file.windows(4).any(|w| w == b"hvc1") && !file.windows(4).any(|w| w == b"avcC"));
+    }
+
+    #[test]
+    fn writes_hevc() {
+        let video = hevc_video();
+        assert_eq!(video.len(), 90);
+        let path = temp("hevc-clip");
+        let mut clip = clip(video.clone(), vec![audio(3)]);
+        clip.format = hevc_format();
+        let size = write_mp4(&path, &clip).unwrap();
+        let probe = pirouette_core::mp4::probe(std::path::Path::new(&path)).unwrap();
+        assert_eq!((probe.width, probe.height, probe.keyframes.len()), (320, 180, 3));
+        check_hevc(&path, size);
+
+        let path = temp("hevc-recording");
+        let mut w = Mp4Writer::create(&path, vec!["Audio".into()]).unwrap();
+        w.set_format(hevc_format());
+        for p in &video {
+            w.video(p).unwrap();
+        }
+        for p in audio(3) {
+            w.audio(0, &p).unwrap();
+        }
+        let size = w.finish().unwrap();
+        let probe = pirouette_core::mp4::probe(std::path::Path::new(&path)).unwrap();
+        assert_eq!((probe.width, probe.height, probe.keyframes.len()), (320, 180, 3));
+        check_hevc(&path, size);
+    }
+
+    #[test]
+    fn each_codec_only_finds_its_own_parameter_sets() {
+        let hevc = hevc_video()[0].data.clone();
+        let sets = find_param_sets(Codec::Hevc, [hevc.as_slice()]).unwrap();
+        assert_eq!(sets.iter().map(|s| s[0]).collect::<Vec<_>>(), [0x40, 0x42, 0x44]);
+        assert!(find_param_sets(Codec::Hevc, [frame(0, true).data.as_slice()]).is_none());
+        assert!(find_param_sets(Codec::H264, [hevc.as_slice()]).is_none());
+        assert_eq!(find_param_sets(Codec::H264, [frame(0, true).data.as_slice()]).unwrap(), [SPS, PPS]);
     }
 }

@@ -1,3 +1,4 @@
+use crate::mux::Codec;
 use crate::prelude::*;
 use crate::rt::{self, fs, path};
 
@@ -66,7 +67,11 @@ pub struct Config {
     /// Output height in pixels, 0 = native.
     pub resolution: u32,
     pub fps: u32,
+    pub video_format: Codec,
+    /// What busy scenes get. Calm ones take less.
     pub bitrate_mbps: u32,
+    /// The same bitrate all the time. config.toml only, off by default.
+    pub steady_bitrate: bool,
     pub capture_cursor: bool,
     /// Record at the desktop resolution when a game switches the display to
     /// another mode, so stretched resolutions stay stretched.
@@ -109,6 +114,9 @@ pub struct Config {
     /// Capture only while a game is open, so the buffer takes no memory
     /// the rest of the time.
     pub only_in_games: bool,
+    /// How much of a long replay to hold in memory, the rest is on disk.
+    /// config.toml only.
+    pub replay_memory_mb: u32,
     /// Keep less footage beyond the replay length.
     pub tight_buffer: bool,
     /// Start with fewer encoder surfaces.
@@ -139,7 +147,9 @@ impl Default for Config {
             monitor: 0,
             resolution: 0,
             fps: 60,
+            video_format: Codec::H264,
             bitrate_mbps: 20,
+            steady_bitrate: false,
             capture_cursor: true,
             keep_stretched: true,
             system_audio: true,
@@ -162,6 +172,7 @@ impl Default for Config {
             hold_frames: false,
             capture_stats: false,
             only_in_games: false,
+            replay_memory_mb: 500,
             tight_buffer: false,
             less_video_memory: false,
             log_memory: false,
@@ -246,7 +257,11 @@ impl Config {
                 "monitor" => set(&mut self.monitor, num()),
                 "resolution" => set(&mut self.resolution, num()),
                 "fps" => set(&mut self.fps, num()),
+                "video_format" => {
+                    set(&mut self.video_format, text().and_then(|t| Codec::ALL.into_iter().find(|v| v.name() == t)))
+                }
                 "bitrate_mbps" => set(&mut self.bitrate_mbps, num()),
+                "steady_bitrate" => set(&mut self.steady_bitrate, flag()),
                 "capture_cursor" => set(&mut self.capture_cursor, flag()),
                 "keep_stretched" => set(&mut self.keep_stretched, flag()),
                 "system_audio" => set(&mut self.system_audio, flag()),
@@ -272,6 +287,7 @@ impl Config {
                 "hold_frames" => set(&mut self.hold_frames, flag()),
                 "capture_stats" => set(&mut self.capture_stats, flag()),
                 "only_in_games" => set(&mut self.only_in_games, flag()),
+                "replay_memory_mb" => set(&mut self.replay_memory_mb, num()),
                 "tight_buffer" => set(&mut self.tight_buffer, flag()),
                 "less_video_memory" => set(&mut self.less_video_memory, flag()),
                 "log_memory" => set(&mut self.log_memory, flag()),
@@ -298,7 +314,9 @@ impl Config {
         line("monitor", self.monitor.to_string());
         line("resolution", self.resolution.to_string());
         line("fps", self.fps.to_string());
+        line("video_format", s(self.video_format.name()));
         line("bitrate_mbps", self.bitrate_mbps.to_string());
+        line("steady_bitrate", self.steady_bitrate.to_string());
         line("capture_cursor", self.capture_cursor.to_string());
         line("keep_stretched", self.keep_stretched.to_string());
         line("system_audio", self.system_audio.to_string());
@@ -321,6 +339,7 @@ impl Config {
         line("hold_frames", self.hold_frames.to_string());
         line("capture_stats", self.capture_stats.to_string());
         line("only_in_games", self.only_in_games.to_string());
+        line("replay_memory_mb", self.replay_memory_mb.to_string());
         line("tight_buffer", self.tight_buffer.to_string());
         line("less_video_memory", self.less_video_memory.to_string());
         line("log_memory", self.log_memory.to_string());
@@ -332,6 +351,7 @@ impl Config {
         self.fps = self.fps.clamp(10, 360);
         self.bitrate_mbps = self.bitrate_mbps.clamp(1, 150);
         self.microphone_volume = self.microphone_volume.min(400);
+        self.replay_memory_mb = self.replay_memory_mb.max(100);
     }
 
     /// Settings that require restarting the capture pipeline when changed.
@@ -339,7 +359,8 @@ impl Config {
         let video = |c: &Config| {
             (c.monitor, c.resolution, c.fps, c.bitrate_mbps, c.capture_cursor, c.keep_stretched, c.gpu_priority, c.low_impact)
         };
-        let tuning = |c: &Config| (c.hold_frames, c.capture_stats, c.less_video_memory);
+        let tuning =
+            |c: &Config| (c.video_format, c.steady_bitrate, c.hold_frames, c.capture_stats, c.less_video_memory);
         video(self) != video(other)
             || tuning(self) != tuning(other)
             || self.audio_config() != other.audio_config()
@@ -369,11 +390,21 @@ impl Config {
         if self.tight_buffer { 1 } else { 3 }
     }
 
-    /// Rough RAM needed for the replay buffer.
-    pub fn estimated_memory_mb(&self) -> u32 {
+    /// The most the replay buffer takes, in memory and on disk, in MB.
+    pub fn buffer_mb(&self) -> (u32, u32) {
         let tracks = self.audio_config().track_names().len() as u64;
         let bytes_per_sec = self.bitrate_mbps as u64 * 1_000_000 / 8 + tracks * crate::mux::AUDIO_BITRATE as u64 / 8;
-        (bytes_per_sec * (self.replay_seconds + self.spare_seconds()) as u64 / 1_000_000) as u32
+        let total = (bytes_per_sec * (self.replay_seconds + self.spare_seconds()) as u64 / 1_000_000) as u32;
+        // Everything recorded passes through the disk once the oldest part is
+        // there, so not for the sake of a few MB.
+        let memory = if total > self.replay_memory_mb / 4 * 5 { self.replay_memory_mb } else { total };
+        (memory, total - memory)
+    }
+
+    /// The same for the ring: bytes to hold in memory, or None for all.
+    pub fn memory_limit(&self) -> Option<usize> {
+        let (memory, disk) = self.buffer_mb();
+        (disk > 0).then_some(memory as usize * 1_000_000)
     }
 }
 
@@ -455,6 +486,7 @@ mod tests {
         cfg.theme = Theme::Dark;
         cfg.hold_frames = true;
         cfg.capture_stats = true;
+        (cfg.video_format, cfg.steady_bitrate, cfg.replay_memory_mb) = (Codec::Hevc, true, 900);
         (cfg.only_in_games, cfg.tight_buffer, cfg.less_video_memory, cfg.log_memory) = (true, true, true, true);
         cfg.app_tracks = vec!["Discord: discord.exe".into(), r#"Odd "name": a.exe, b.exe"#.into()];
         let mut back = Config::default();
@@ -521,16 +553,26 @@ fps = nope
         let mut c = base.clone();
         c.low_impact = true;
         assert!(base.capture_settings_differ(&c));
-        let tuning: [fn(&mut Config); 3] =
-            [|c| c.hold_frames = true, |c| c.capture_stats = true, |c| c.less_video_memory = true];
+        let tuning: [fn(&mut Config); 5] = [
+            |c| c.hold_frames = true,
+            |c| c.capture_stats = true,
+            |c| c.less_video_memory = true,
+            |c| c.video_format = Codec::Hevc,
+            |c| c.steady_bitrate = true,
+        ];
         for set in tuning {
             let mut c = base.clone();
             set(&mut c);
             assert!(base.capture_settings_differ(&c));
         }
         // These don't cost the footage that's there.
-        let light: [fn(&mut Config); 3] =
-            [|c| c.only_in_games = true, |c| c.tight_buffer = true, |c| c.log_memory = true];
+        let light: [fn(&mut Config); 5] = [
+            |c| c.only_in_games = true,
+            |c| c.tight_buffer = true,
+            |c| c.log_memory = true,
+            |c| c.replay_memory_mb = 900,
+            |c| c.replay_seconds = 1200,
+        ];
         for set in light {
             let mut c = base.clone();
             set(&mut c);
@@ -539,6 +581,25 @@ fps = nope
         let mut c = base.clone();
         c.theme = Theme::Dark;
         assert!(!base.capture_settings_differ(&c));
+    }
+
+    #[test]
+    fn only_long_replays_go_to_disk() {
+        let with = |seconds, mbps| {
+            let mut c = Config::default();
+            (c.system_audio, c.replay_seconds, c.bitrate_mbps) = (false, seconds, mbps);
+            c
+        };
+        assert_eq!(with(60, 20).buffer_mb(), (157, 0));
+        assert_eq!(with(60, 20).memory_limit(), None);
+        // A little over isn't worth the writing.
+        assert_eq!(with(237, 20).buffer_mb(), (600, 0));
+        assert_eq!(with(300, 20).buffer_mb(), (500, 257));
+        assert_eq!(with(1200, 20).buffer_mb(), (500, 2507));
+        assert_eq!(with(1200, 20).memory_limit(), Some(500_000_000));
+        let mut all = with(1200, 20);
+        all.replay_memory_mb = 1_000_000;
+        assert_eq!(all.memory_limit(), None);
     }
 
     #[test]
@@ -614,17 +675,23 @@ fps = nope
         let window = in_window(&cfg);
         assert!(window.only_in_games && window.less_video_memory && window.log_memory && !window.tight_buffer);
         assert_eq!(window.app_tracks, cfg.app_tracks);
-        assert_eq!(window.buffer_mb(crate::audio::app_capture_supported()), cfg.estimated_memory_mb());
+        assert_eq!(window.buffer_mb(crate::audio::app_capture_supported()), cfg.buffer_mb());
         cfg.tight_buffer = true;
-        assert_eq!(in_window(&cfg).buffer_mb(crate::audio::app_capture_supported()), cfg.estimated_memory_mb());
+        assert_eq!(in_window(&cfg).buffer_mb(crate::audio::app_capture_supported()), cfg.buffer_mb());
+        (cfg.replay_seconds, cfg.replay_memory_mb, cfg.video_format) = (1200, 700, Codec::Hevc);
+        let window = in_window(&cfg);
+        assert_eq!(window.video_format, "hevc");
+        assert_eq!(window.buffer_mb(crate::audio::app_capture_supported()), cfg.buffer_mb());
+        assert_eq!(cfg.buffer_mb().0, 700);
 
         // And back: what the window saves is what the recorder reads.
         let list = pirouette_core::settings::format_list(&["A: a.exe".into(), r#"B "b": b.exe"#.into()]);
-        let updates = [("app_tracks", list), ("compress_mb", "20".into()), ("save_sound_file", r"C:\a b.wav".into())];
+        let updates = [("app_tracks", list), ("compress_mb", "20".into()), ("video_format", "h264".into()), ("save_sound_file", r"C:\a b.wav".into())];
         pirouette_core::settings::save_keys(&dir, &updates).unwrap();
         cfg.parse(&std::fs::read_to_string(dir.join("config.toml")).unwrap());
         assert_eq!(cfg.app_tracks, ["A: a.exe", r#"B "b": b.exe"#]);
         assert_eq!((cfg.compress_mb, cfg.save_sound_file.as_str()), (20, r"C:\a b.wav"));
+        assert_eq!(cfg.video_format, Codec::H264);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

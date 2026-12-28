@@ -16,7 +16,7 @@ use pirouette_core::settings::{AudioTrouble, Config, RecorderStatus};
 use pirouette_core::sound::{Action, Levels};
 pub use pirouette_media::{CompressJob, Playback, Rgba};
 
-use crate::recorder::{Devices, Recorder};
+use crate::recorder::{Devices, Hevc, Recorder};
 
 static DEMO: OnceLock<bool> = OnceLock::new();
 static RECORDER: OnceLock<Recorder> = OnceLock::new();
@@ -83,6 +83,19 @@ pub fn devices() -> Devices {
         outputs: named(["Speakers (Realtek Audio)", "Headphones (Arctis Nova 7)", "Voicemeeter Input (VB-Audio Voicemeeter VAIO)"]),
         microphones: named(["Microphone (Arctis Nova 7)", "Microphone (Yeti)", "Voicemeeter Out B1"]),
         app_capture: true,
+        hevc_encoder: std::env::var("PIROUETTE_DEMO_HEVC").as_deref() != Ok("none"),
+    }
+}
+
+/// What HEVC is good for with these devices. Takes a moment.
+pub fn hevc(devices: &Devices) -> Hevc {
+    let plays = || if is_demo() { std::env::var_os("PIROUETTE_DEMO_HEVC").is_none() } else { pirouette_media::can_play_hevc() };
+    if !devices.hevc_encoder {
+        Hevc::NoEncoder
+    } else if !plays() {
+        Hevc::NoDecoder
+    } else {
+        Hevc::Works
     }
 }
 
@@ -214,6 +227,10 @@ pub fn fit_without_extras(input: &Path, output: &Path, duration: f64, limit: u64
         return None;
     }
     let movie = Movie::open(input).ok()?;
+    // Compressed clips are for sharing, and HEVC doesn't play everywhere.
+    if movie.is_hevc() {
+        return None;
+    }
     let tracks = movie.probe().ok()?.audio_tracks;
     let all = TrimRange { start: 0.0, end: duration };
     let mut actions = vec![Action::Drop; tracks];
@@ -410,6 +427,7 @@ mod demo {
             audio_tracks: names.len(),
             audio_names: names,
             file_size: meta.len(),
+            hevc: false,
         })
     }
 

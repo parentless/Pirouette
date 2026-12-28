@@ -12,12 +12,14 @@ use core::ffi::c_void;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-use windows::Win32::Foundation::{CloseHandle, E_FAIL, GENERIC_WRITE, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, E_FAIL, GENERIC_READ, GENERIC_WRITE, HANDLE};
 use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::IO::{OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Threading::{
     AcquireSRWLockExclusive, CreateThread, INFINITE, ReleaseSRWLockExclusive, SRWLOCK, Sleep, THREAD_CREATION_FLAGS,
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, WaitForSingleObject,
+    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
+    THREAD_PRIORITY_BELOW_NORMAL, WaitForSingleObject,
 };
 use windows::core::PCWSTR;
 
@@ -174,6 +176,20 @@ pub mod thread {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
     }
+
+    /// Run `f` after everything else, on the disk too. It mustn't take a lock:
+    /// a busy game could keep it from ever letting go.
+    pub fn in_background<T>(f: impl FnOnce() -> T) -> T {
+        unsafe {
+            let thread = GetCurrentThread();
+            let began = SetThreadPriority(thread, THREAD_MODE_BACKGROUND_BEGIN).is_ok();
+            let result = f();
+            if began {
+                let _ = SetThreadPriority(thread, THREAD_MODE_BACKGROUND_END);
+            }
+            result
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -271,6 +287,90 @@ pub mod fs {
             }
         }
         if exists(path) { Ok(()) } else { Err(windows::core::Error::from_thread()) }
+    }
+
+    /// Windows' folder for temporary files, with a backslash at the end.
+    pub fn temp_dir() -> String {
+        let mut buf = [0u16; 1024];
+        let n = (unsafe { GetTempPathW(Some(&mut buf)) } as usize).min(buf.len());
+        String::from_utf16_lossy(&buf[..n])
+    }
+
+    /// Bytes this user can still write to the disk `dir` is on.
+    pub fn free_space(dir: &str) -> Option<u64> {
+        let p = wide(dir);
+        let mut free = 0u64;
+        unsafe { GetDiskFreeSpaceExW(PCWSTR(p.as_ptr()), Some(&mut free), None, None).ok()? };
+        Some(free)
+    }
+
+    /// Delete the files in `dir`, but not folders.
+    pub fn empty_dir(dir: &str) {
+        let p = wide(&path::join(dir, "*"));
+        let mut found = WIN32_FIND_DATAW::default();
+        unsafe {
+            let Ok(search) = FindFirstFileW(PCWSTR(p.as_ptr()), &mut found) else { return };
+            loop {
+                let len = found.cFileName.iter().position(|&c| c == 0).unwrap_or(found.cFileName.len());
+                if found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+                    remove(&path::join(dir, &String::from_utf16_lossy(&found.cFileName[..len])));
+                }
+                if FindNextFileW(search, &mut found).is_err() {
+                    break;
+                }
+            }
+            let _ = FindClose(search);
+        }
+    }
+
+    /// A file that Windows deletes as soon as it's closed, also when the app
+    /// crashes. Written once from start to end, then read by any thread.
+    pub struct TempFile(File);
+
+    // Reads say where they start, so they don't share a position.
+    unsafe impl Sync for TempFile {}
+
+    impl TempFile {
+        pub fn create(path: &str) -> Result<Self> {
+            let p = wide(path);
+            let handle = unsafe {
+                CreateFileW(
+                    PCWSTR(p.as_ptr()),
+                    GENERIC_READ.0 | GENERIC_WRITE.0,
+                    FILE_SHARE_NONE,
+                    None,
+                    CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE,
+                    None,
+                )?
+            };
+            Ok(Self(File(handle)))
+        }
+
+        pub fn write_all(&mut self, data: &[u8]) -> Result<()> {
+            self.0.write_all(data)
+        }
+
+        /// Fill `buf` from `pos` on.
+        pub fn read_at(&self, pos: u64, buf: &mut [u8]) -> Result<()> {
+            let mut done = 0;
+            while done < buf.len() {
+                let at = pos + done as u64;
+                let mut from = OVERLAPPED {
+                    Anonymous: OVERLAPPED_0 {
+                        Anonymous: OVERLAPPED_0_0 { Offset: at as u32, OffsetHigh: (at >> 32) as u32 },
+                    },
+                    ..Default::default()
+                };
+                let mut n = 0u32;
+                unsafe { ReadFile(self.0.0, Some(&mut buf[done..]), Some(&mut n), Some(&mut from))? };
+                if n == 0 {
+                    return Err(error("the file is shorter than expected"));
+                }
+                done += n as usize;
+            }
+            Ok(())
+        }
     }
 
     pub struct File(HANDLE);
@@ -537,7 +637,32 @@ mod start {
 
 #[cfg(test)]
 mod tests {
-    use super::path;
+    use super::{fs, path};
+
+    #[test]
+    fn temp_files_read_back_and_vanish() {
+        let dir = path::join(&fs::temp_dir(), "pirouette-rt-test");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(fs::free_space(&dir).unwrap() > 0);
+        let name = path::join(&dir, "a.tmp");
+        let mut f = fs::TempFile::create(&name).unwrap();
+        f.write_all(&[1, 2, 3]).unwrap();
+        f.write_all(&[4, 5]).unwrap();
+        let mut buf = [0; 3];
+        f.read_at(1, &mut buf).unwrap();
+        assert_eq!(buf, [2, 3, 4]);
+        f.read_at(0, &mut buf).unwrap();
+        assert_eq!(buf, [1, 2, 3]);
+        assert!(f.read_at(3, &mut buf).is_err());
+        assert!(fs::exists(&name));
+        drop(f);
+        assert!(!fs::exists(&name));
+
+        fs::write(&name, &[0]).unwrap();
+        fs::empty_dir(&dir);
+        assert!(!fs::exists(&name) && fs::exists(&dir));
+        std::fs::remove_dir(&dir).unwrap();
+    }
 
     #[test]
     fn sibling_replaces_the_file_name() {

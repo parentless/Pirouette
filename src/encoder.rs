@@ -1,5 +1,5 @@
-//! Hardware H.264 encoding through Media Foundation. Hardware MFTs wrap
-//! NVENC / AMF / QuickSync, so this works on any vendor's GPU. Input frames
+//! Hardware H.264 and HEVC encoding through Media Foundation. Hardware MFTs
+//! wrap NVENC / AMF / QuickSync, so this works on any vendor's GPU. Input frames
 //! are NV12 D3D11 textures, so pixels never leave the GPU.
 
 use crate::prelude::*;
@@ -14,19 +14,30 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::core::{Interface, Result};
 
 use crate::log;
+use crate::mux::Codec;
 use crate::ring::Packet;
 
+/// How little a frame may be compressed: the lowest quantizer. Past this the
+/// eye sees no difference, so calm scenes get by with less than the bitrate
+/// allows. Busy ones are nowhere near it.
+const MIN_QP: u32 = 18;
+
+#[derive(Clone)]
 pub struct EncoderSettings {
+    pub codec: Codec,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// Bits per second in busy scenes.
     pub bitrate: u32,
+    /// Use all of them in calm scenes too.
+    pub steady: bool,
 }
 
-pub struct H264Encoder {
+pub struct Encoder {
     mft: IMFTransform,
     events: IMFMediaEventGenerator,
-    codec: ICodecAPI,
+    api: ICodecAPI,
     keyframe_failed: bool,
     _device_manager: IMFDXGIDeviceManager,
     input_id: u32,
@@ -35,6 +46,8 @@ pub struct H264Encoder {
     need_input: u32,
     provides_samples: bool,
     output_size: u32,
+    /// The format may not be the one asked for (see `Encoder::new`).
+    pub codec: Codec,
     pub name: String,
 }
 
@@ -42,11 +55,24 @@ fn pack(hi: u32, lo: u32) -> u64 {
     (hi as u64) << 32 | lo as u64
 }
 
-/// Enumerate hardware H.264 encoders living on the given adapter.
-fn find_encoders(adapter: LUID) -> Result<Vec<IMFActivate>> {
+fn subtype(codec: Codec) -> windows::core::GUID {
+    match codec {
+        Codec::H264 => MFVideoFormat_H264,
+        Codec::Hevc => MFVideoFormat_HEVC,
+    }
+}
+
+/// Whether the given adapter has a hardware encoder for this format.
+#[cfg_attr(any(feature = "nostd", not(feature = "window")), allow(dead_code))]
+pub fn supported(adapter: LUID, codec: Codec) -> bool {
+    find_encoders(adapter, codec).is_ok_and(|list| !list.is_empty())
+}
+
+/// Enumerate the hardware encoders living on the given adapter.
+fn find_encoders(adapter: LUID, codec: Codec) -> Result<Vec<IMFActivate>> {
     unsafe {
         let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
-        let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
+        let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype(codec) };
         let mut attrs = None;
         MFCreateAttributes(&mut attrs, 1)?;
         let attrs = attrs.unwrap();
@@ -88,6 +114,36 @@ fn friendly_name(activate: &IMFActivate) -> String {
     "unknown encoder".into()
 }
 
+/// Ask for up to `bitrate`, and less where that's plenty. Drivers differ in
+/// what they support, so this may end up as a constant bitrate.
+fn set_rate_control(codec: &ICodecAPI, s: &EncoderSettings, verbose: bool) {
+    let set = |api: &windows::core::GUID, v: u32| unsafe { codec.SetValue(api, &VARIANT::from(v)) };
+    let mode = |mode: eAVEncCommonRateControlMode| set(&CODECAPI_AVEncCommonRateControlMode, mode.0 as u32);
+
+    let mut variable = !s.steady
+        && mode(eAVEncCommonRateControlMode_PeakConstrainedVBR).is_ok()
+        && set(&CODECAPI_AVEncCommonMaxBitRate, s.bitrate).is_ok();
+    if !variable && let Err(e) = mode(eAVEncCommonRateControlMode_CBR) && verbose {
+        log!("encoder: couldn't set rate control: {e}");
+    }
+    if let Err(e) = set(&CODECAPI_AVEncCommonMeanBitRate, s.bitrate) && verbose {
+        log!("encoder: couldn't set bitrate: {e}");
+    }
+    let limited = !s.steady && set(&CODECAPI_AVEncVideoMinQP, MIN_QP).is_ok();
+    if verbose {
+        // Some take a mode they don't have and use another.
+        let used = unsafe { codec.GetValue(&CODECAPI_AVEncCommonRateControlMode) };
+        if let Some(used) = used.ok().and_then(|v| u32::try_from(&v).ok()) {
+            variable = used == eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32;
+        }
+        log!(
+            "encoder: {} bitrate, {} a quality limit for calm scenes",
+            if variable { "variable" } else { "constant" },
+            if limited { "with" } else { "without" },
+        );
+    }
+}
+
 fn set_codec_api(codec: &ICodecAPI, s: &EncoderSettings, verbose: bool) {
     let set = |api: &windows::core::GUID, v: VARIANT, what: &str| unsafe {
         if let Err(e) = codec.SetValue(api, &v) {
@@ -96,8 +152,7 @@ fn set_codec_api(codec: &ICodecAPI, s: &EncoderSettings, verbose: bool) {
             }
         }
     };
-    set(&CODECAPI_AVEncCommonRateControlMode, VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32), "rate control");
-    set(&CODECAPI_AVEncCommonMeanBitRate, VARIANT::from(s.bitrate), "bitrate");
+    set_rate_control(codec, s, verbose);
     // One keyframe per second: clips start at most 1s earlier than asked.
     set(&CODECAPI_AVEncMPVGOPSize, VARIANT::from(s.fps), "GOP size");
     // No B-frames keeps latency down. Low latency mode implies it on most
@@ -107,17 +162,23 @@ fn set_codec_api(codec: &ICodecAPI, s: &EncoderSettings, verbose: bool) {
     set(&CODECAPI_AVLowLatencyMode, VARIANT::from(true), "low latency");
 }
 
-impl H264Encoder {
+impl Encoder {
+    /// The best hardware encoder on this adapter. If none can do HEVC, it's
+    /// H.264, which every one of them can.
     pub fn new(device: &ID3D11Device, adapter: LUID, s: &EncoderSettings) -> Result<Self> {
-        let candidates = find_encoders(adapter)?;
-        if candidates.is_empty() {
-            return Err(windows::core::Error::new(
-                MF_E_TOPO_CODEC_NOT_FOUND,
-                "no hardware H.264 encoder found on this GPU",
-            ));
+        let result = Self::first_working(device, adapter, s);
+        if s.codec == Codec::H264 {
+            return result;
         }
+        result.or_else(|e| {
+            log!("encoder: no {} here ({e}), using H.264", s.codec.title());
+            Self::first_working(device, adapter, &EncoderSettings { codec: Codec::H264, ..s.clone() })
+        })
+    }
+
+    fn first_working(device: &ID3D11Device, adapter: LUID, s: &EncoderSettings) -> Result<Self> {
         let mut last_err = None;
-        for activate in candidates {
+        for activate in find_encoders(adapter, s.codec)? {
             let name = friendly_name(&activate);
             match Self::open(&activate, device, s, name.clone()) {
                 Ok(enc) => {
@@ -131,7 +192,10 @@ impl H264Encoder {
                 }
             }
         }
-        Err(last_err.unwrap())
+        Err(last_err.unwrap_or_else(|| {
+            let what = format!("no hardware {} encoder found on this GPU", s.codec.title());
+            windows::core::Error::new(MF_E_TOPO_CODEC_NOT_FOUND, what)
+        }))
     }
 
     fn open(activate: &IMFActivate, device: &ID3D11Device, s: &EncoderSettings, name: String) -> Result<Self> {
@@ -157,18 +221,22 @@ impl H264Encoder {
             }
             let (input_id, output_id) = (input_id[0], output_id[0]);
 
-            let codec: ICodecAPI = mft.cast()?;
-            set_codec_api(&codec, s, false);
+            let api: ICodecAPI = mft.cast()?;
+            set_codec_api(&api, s, false);
 
             let out_type = MFCreateMediaType()?;
             out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            out_type.SetGUID(&MF_MT_SUBTYPE, &subtype(s.codec))?;
             out_type.SetUINT32(&MF_MT_AVG_BITRATE, s.bitrate)?;
             out_type.SetUINT64(&MF_MT_FRAME_SIZE, pack(s.width, s.height))?;
             out_type.SetUINT64(&MF_MT_FRAME_RATE, pack(s.fps, 1))?;
             out_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
             out_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+            let profile = match s.codec {
+                Codec::H264 => eAVEncH264VProfile_High.0,
+                Codec::Hevc => eAVEncH265VProfile_Main_420_8.0,
+            };
+            out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile as u32)?;
             out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
             out_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
             out_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
@@ -185,7 +253,7 @@ impl H264Encoder {
             mft.SetInputType(input_id, &in_type, 0)?;
 
             // Some drivers only honour these once the types are set.
-            set_codec_api(&codec, s, true);
+            set_codec_api(&api, s, true);
 
             let info = mft.GetOutputStreamInfo(output_id)?;
             let provides_samples = info.dwFlags
@@ -200,7 +268,7 @@ impl H264Encoder {
             Ok(Self {
                 mft,
                 events,
-                codec,
+                api,
                 keyframe_failed: false,
                 _device_manager: manager,
                 input_id,
@@ -208,13 +276,14 @@ impl H264Encoder {
                 need_input: 0,
                 provides_samples,
                 output_size: info.cbSize,
+                codec: s.codec,
                 name,
             })
         }
     }
 
     /// Process pending encoder events without blocking. Finished packets go to
-    /// `on_packet`; a new sequence header (SPS/PPS) goes to `on_seq_header`.
+    /// `on_packet`; a new sequence header (the parameter sets) goes to `on_seq_header`.
     pub fn poll(&mut self, on_packet: &mut impl FnMut(Packet), on_seq_header: &mut impl FnMut(Vec<u8>)) -> Result<()> {
         loop {
             let event = match unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
@@ -234,7 +303,7 @@ impl H264Encoder {
     /// Make the next input frame a keyframe (certified hardware encoders must
     /// support this).
     pub fn request_keyframe(&mut self) {
-        let result = unsafe { self.codec.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32)) };
+        let result = unsafe { self.api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32)) };
         if let Err(e) = result {
             if !self.keyframe_failed {
                 self.keyframe_failed = true;
@@ -291,7 +360,7 @@ impl H264Encoder {
                 Ok(()) => {}
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                     // The encoder wants a renegotiated output type, which also
-                    // carries the final SPS/PPS.
+                    // carries the final parameter sets.
                     let t = self.mft.GetOutputAvailableType(self.output_id, 0)?;
                     self.mft.SetOutputType(self.output_id, &t, 0)?;
                     if let Some(seq) = sequence_header(&self.mft.GetOutputCurrentType(self.output_id)?) {
@@ -330,7 +399,7 @@ fn sequence_header(t: &IMFMediaType) -> Option<Vec<u8>> {
     }
 }
 
-impl Drop for H264Encoder {
+impl Drop for Encoder {
     fn drop(&mut self) {
         unsafe {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);

@@ -25,7 +25,7 @@ use crate::jobs::{self, CompressReq, ThumbPool, Tx};
 use crate::library;
 use crate::msg::{Finished, Msg, SaveKind};
 use crate::platform;
-use crate::recorder::Devices;
+use crate::recorder::{Devices, Hevc};
 use crate::search::{Submit, TextField};
 use crate::settings::{self, OpenPick, Pick, Recording};
 use crate::trace;
@@ -141,6 +141,7 @@ pub struct PirouetteApp {
     pub slides: HashMap<&'static str, Tween>,
     pub saver: std::sync::mpsc::Sender<Vec<(&'static str, String)>>,
     pub devices: Devices,
+    pub hevc: Hevc,
     /// Apps on offer in `Pick::App`.
     pub apps: Vec<String>,
     pub pick: Option<OpenPick>,
@@ -253,6 +254,7 @@ impl PirouetteApp {
             slides: HashMap::new(),
             saver,
             devices: Devices::default(),
+            hevc: Hevc::default(),
             apps: Vec::new(),
             pick: None,
             pick_places: Rc::default(),
@@ -542,6 +544,7 @@ impl PirouetteApp {
             },
             Msg::Toast { text, error } => self.say(text, error, cx),
             Msg::ShowSettings => self.show_settings(cx),
+            Msg::Hevc(hevc) => self.hevc = hevc,
             Msg::Devices(devices) => {
                 let changed = devices != self.devices;
                 self.devices = devices;

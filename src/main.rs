@@ -28,6 +28,7 @@ mod record;
 mod ring;
 mod rt;
 mod settings;
+mod spill;
 mod status;
 mod theme;
 mod trouble;
@@ -66,8 +67,10 @@ fn run_window() {
     }
     fn devices() -> pirouette_ui::Devices {
         init_com();
+        // For looking at the encoders.
+        let _ = unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) };
         let list = |v: Vec<audio::DeviceInfo>| v.into_iter().map(|d| (d.id, d.name)).collect();
-        pirouette_ui::Devices {
+        let devices = pirouette_ui::Devices {
             displays: capture::list_monitors()
                 .into_iter()
                 .map(|m| {
@@ -80,7 +83,10 @@ fn run_window() {
             outputs: list(audio::list_outputs()),
             microphones: list(audio::list_microphones()),
             app_capture: audio::app_capture_supported(),
-        }
+            hevc_encoder: capture::hevc_supported(),
+        };
+        let _ = unsafe { MFShutdown() };
+        devices
     }
     fn apps_with_audio() -> Vec<String> {
         init_com();

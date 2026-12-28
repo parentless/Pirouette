@@ -15,6 +15,7 @@ use crate::hotkey::{self, Press, Step};
 use crate::jobs::{self, Tx};
 use crate::msg::Msg;
 use crate::platform;
+use crate::recorder::Hevc;
 
 /// A setting (or action) that opens a list to pick from.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -191,7 +192,9 @@ impl PirouetteApp {
     /// Displays and audio devices come and go, so ask each time they're shown.
     pub fn ask_devices(&self) {
         jobs::spawn(&self.tx, "devices", |tx| {
-            let _ = tx.send(Msg::Devices(backend::devices()));
+            let devices = backend::devices();
+            let _ = tx.send(Msg::Devices(devices.clone()));
+            let _ = tx.send(Msg::Hevc(backend::hevc(&devices)));
         });
     }
 
@@ -218,6 +221,7 @@ impl PirouetteApp {
         let to = match key {
             "gpu_priority" => ["low", "normal", "high"].iter().position(|v| *v == self.config.gpu_priority).unwrap_or(1) as f32,
             "theme" => ["system", "light", "dark"].iter().position(|v| *v == self.config.theme).unwrap_or(0) as f32,
+            "video_format" => (self.config.video_format == "hevc") as u8 as f32,
             _ => self.config.flag(key).is_some_and(|on| *on) as u8 as f32,
         };
         let slide = self.slides.entry(key).or_insert_with(|| Tween::at(to));
@@ -240,13 +244,39 @@ impl PirouetteApp {
         cx.notify();
     }
 
-    /// `gpu_priority` or `theme`.
+    /// `gpu_priority`, `theme` or `video_format`.
     pub fn set_word(&mut self, key: &'static str, value: &'static str, cx: &mut Context<Self>) {
-        let field = if key == "theme" { &mut self.config.theme } else { &mut self.config.gpu_priority };
+        let field = match key {
+            "theme" => &mut self.config.theme,
+            "video_format" => &mut self.config.video_format,
+            _ => &mut self.config.gpu_priority,
+        };
         if field != value {
             *field = value.into();
             self.save(vec![(key, value.into())]);
             cx.notify();
+        }
+    }
+
+    /// HEVC only when it works, so nobody ends up with clips they can't watch.
+    pub fn set_format(&mut self, format: &'static str, cx: &mut Context<Self>) {
+        let why = match self.hevc {
+            _ if format == "h264" => None,
+            Hevc::Works => None,
+            Hevc::Unknown => Some("Still checking whether this PC can do HEVC"),
+            Hevc::NoEncoder => Some("Your graphics card can't record HEVC"),
+            Hevc::NoDecoder => Some("Windows can't play HEVC yet. Add the extension first."),
+        };
+        match why {
+            Some(why) => self.say(why, false, cx),
+            None => self.set_word("video_format", format, cx),
+        }
+    }
+
+    pub fn get_hevc(&mut self, cx: &mut Context<Self>) {
+        // "HEVC Video Extensions" by Microsoft.
+        if let Err(e) = platform::open_system("ms-windows-store://pdp/?ProductId=9NMZLZ57R3T7", "") {
+            self.say(format!("Couldn't open the Microsoft Store: {e}"), true, cx);
         }
     }
 

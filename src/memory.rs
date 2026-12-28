@@ -23,8 +23,9 @@ pub struct MemoryLog {
 }
 
 impl MemoryLog {
-    /// Called every couple of seconds. `buffer`: bytes in the replay buffer.
-    pub fn tick(&mut self, on: bool, buffer: impl FnOnce() -> usize) {
+    /// Called every couple of seconds. `buffer`: bytes the replay buffer has
+    /// in memory and on disk.
+    pub fn tick(&mut self, on: bool, buffer: impl FnOnce() -> (usize, u64)) {
         if self.is_due(on, clock::now()) {
             let (own, in_use) = process_bytes();
             crate::log!("{}", line(own, in_use, buffer(), graphics_bytes()));
@@ -45,11 +46,12 @@ impl MemoryLog {
     }
 }
 
-fn line(own: usize, in_use: usize, buffer: usize, graphics: Option<u64>) -> String {
+fn line(own: usize, in_use: usize, (buffer, disk): (usize, u64), graphics: Option<u64>) -> String {
     const MB: usize = 1_000_000;
     let graphics = graphics.map_or("unknown".to_string(), |b| format!("{} MB", b / MB as u64));
+    let disk = if disk > 0 { format!(", replay buffer on disk {} MB", disk / MB as u64) } else { String::new() };
     format!(
-        "memory: {} MB of its own ({} MB of that is the replay buffer), {} MB in RAM right now, graphics memory {graphics}",
+        "memory: {} MB of its own ({} MB of that is the replay buffer), {} MB in RAM right now, graphics memory {graphics}{disk}",
         own / MB,
         buffer / MB,
         in_use / MB,
@@ -93,10 +95,11 @@ mod tests {
     #[test]
     fn says_what_uses_it() {
         assert_eq!(
-            line(210_400_000, 190_000_000, 159_000_000, Some(75_000_000)),
+            line(210_400_000, 190_000_000, (159_000_000, 0), Some(75_000_000)),
             "memory: 210 MB of its own (159 MB of that is the replay buffer), 190 MB in RAM right now, graphics memory 75 MB"
         );
-        assert!(line(0, 0, 0, None).ends_with("graphics memory unknown"));
+        assert!(line(0, 0, (0, 0), None).ends_with("graphics memory unknown"));
+        assert!(line(0, 0, (0, 265_000_000), None).ends_with("unknown, replay buffer on disk 265 MB"));
     }
 
     #[test]

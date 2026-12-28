@@ -9,7 +9,7 @@ pub const CARD_MIN_W: f32 = 190.0;
 pub const GAP_X: f32 = 14.0;
 pub const GAP_Y: f32 = 18.0;
 /// Everything under a card's picture: gap, bar, gap, title, details.
-pub const META_H: f32 = 51.0;
+pub const META_H: f32 = 48.0;
 
 /// Indices of the clips shown for `filter` ("All" or a game, case-insensitive)
 /// whose file name or game contains `query`.

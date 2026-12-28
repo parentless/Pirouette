@@ -463,7 +463,9 @@ impl Settings {
     fn update_dependent(&self) {
         let h = self.hwnd;
         let cfg = self.read();
-        set_text(item(h, ID_MEMORY), &format!("uses ~{} MB of RAM", cfg.estimated_memory_mb()));
+        let (memory, disk) = cfg.buffer_mb();
+        let disk = if disk > 0 { format!(", {disk} MB of disk") } else { String::new() };
+        set_text(item(h, ID_MEMORY), &format!("uses ~{memory} MB of RAM{disk}"));
         let apps = cfg.separate_audio_tracks && audio::app_capture_supported();
         let enable = [
             (ID_SYSTEM_DEVICE, cfg.system_audio),

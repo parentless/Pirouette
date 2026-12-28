@@ -2,7 +2,7 @@ mod common;
 use pirouette_core::mp4::{self, TrimRange};
 use common::*;
 
-const FIXTURES: &[&str] = &["basic.mp4", "two_audio.mp4", "bframes.mp4", "faststart.mp4", "video_only.mp4"];
+const FIXTURES: &[&str] = &["basic.mp4", "two_audio.mp4", "bframes.mp4", "faststart.mp4", "video_only.mp4", "hevc.mp4"];
 const RANGES: &[(f64, f64)] = &[(0.5, 2.2), (1.0, 2.0), (1.7, 3.0), (0.0, 3.0), (2.5, 2.9), (0.0, 0.4), (1.2, 99.0)];
 
 /// Trim, then verify with the library and (when installed) ffprobe/ffmpeg.
@@ -26,7 +26,7 @@ pub fn check_trim(input: &std::path::Path, tag: &str, req: TrimRange) -> mp4::Tr
     // Library view of the output.
     let o = mp4::probe(&out).unwrap();
     assert_eq!(o.audio_tracks, src.audio_tracks, "{ctx}");
-    assert_eq!((o.width, o.height), (src.width, src.height), "{ctx}");
+    assert_eq!((o.width, o.height, o.hevc), (src.width, src.height, src.hevc), "{ctx}");
     assert!((o.duration_secs - (res.end - res.start)).abs() <= frame + 1e-3, "{ctx}: out duration {}", o.duration_secs);
     assert_eq!(o.keyframes[0], 0.0, "{ctx}");
     assert_eq!(res.size, std::fs::metadata(&out).unwrap().len(), "{ctx}");
@@ -47,7 +47,8 @@ pub fn check_trim(input: &std::path::Path, tag: &str, req: TrimRange) -> mp4::Tr
         for a in p.of_type("audio") {
             assert!((dur(a) - v).abs() <= 0.040, "{ctx}: audio {} vs video {v}", dur(a));
         }
-        assert_eq!(p.of_type("video")[0]["codec_name"], "h264");
+        let codec = |p: &Probed| p.of_type("video")[0]["codec_name"].clone();
+        assert_eq!(codec(&p), codec(&inp), "{ctx}");
         for a in p.of_type("audio") {
             assert_eq!(a["codec_name"], "aac");
         }
@@ -83,6 +84,9 @@ fn fixtures_probe_as_expected() {
     let bf = mp4::probe(&fixture("bframes.mp4")).unwrap();
     assert_eq!(bf.keyframes.len(), 3);
     assert!((bf.duration_secs - 3.0).abs() < 0.05, "{bf:?}");
+    let h = mp4::probe(&fixture("hevc.mp4")).unwrap();
+    assert!(h.hevc && !b.hevc);
+    assert_eq!((h.width, h.height, h.audio_tracks, h.keyframes.len()), (320, 180, 1, 3));
     if have_ffmpeg() {
         let p = ffprobe(&fixture("basic.mp4"));
         assert!((dur(p.of_type("video")[0]) - b.duration_secs).abs() < 0.04);

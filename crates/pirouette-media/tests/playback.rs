@@ -6,7 +6,12 @@
 use std::io::Write;
 use std::path::Path;
 
-use pirouette_media::{Preview, Rgba, thumbnail};
+use pirouette_media::{Preview, Rgba, can_play_hevc, thumbnail};
+
+/// The same in HEVC. Windows only plays it with an extension.
+fn hevc_clip() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/quarters-hevc.mp4")
+}
 
 fn clip() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/quarters.mp4")
@@ -88,4 +93,27 @@ fn makes_a_thumbnail() {
     if open(320).is_some() {
         check(&thumbnail(&clip(), 320).unwrap());
     }
+}
+
+#[test]
+fn plays_hevc_or_says_what_is_missing() {
+    if open(320).is_none() {
+        return;
+    }
+    let preview = Preview::open(&hevc_clip(), 320);
+    if !can_play_hevc() {
+        let why = preview.err().expect("the clip opened, but the check said it wouldn't");
+        assert!(why.contains("HEVC Video Extensions"), "{why}");
+        say(&format!("no HEVC here: {why}"));
+        return;
+    }
+    let mut p = preview.unwrap();
+    say("this Windows plays HEVC");
+    check(&p.frame_at(0.5).unwrap());
+    let mut frames = 0;
+    while p.next_frame(|_| false).unwrap().is_some() {
+        frames += 1;
+    }
+    assert!((148..=151).contains(&frames), "{frames} frames");
+    check(&thumbnail(&hevc_clip(), 320).unwrap());
 }

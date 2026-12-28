@@ -31,6 +31,7 @@ impl Pipeline {
         {
             let mut ring = ring.lock();
             ring.set_keep(cfg.replay_seconds, cfg.spare_seconds());
+            ring.set_memory_limit(cfg.memory_limit());
             ring.set_audio_tracks(audio_tracks.clone());
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -41,7 +42,9 @@ impl Pipeline {
         let video = VideoConfig {
             monitor: cfg.monitor as usize,
             fps: cfg.fps,
+            codec: cfg.video_format,
             bitrate: cfg.bitrate_mbps * 1_000_000,
+            steady_bitrate: cfg.steady_bitrate,
             height: cfg.resolution,
             cursor: cfg.capture_cursor,
             keep_stretched: cfg.keep_stretched,

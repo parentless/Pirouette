@@ -27,7 +27,7 @@ Pirouette sits in the tray and keeps the last minute of your screen in memory, a
 2. Run it. Windows may say "Windows protected your PC", because the exe isn't code-signed. Click **More info**, then **Run anyway**.
 3. The window opens. Close it whenever you like: Pirouette keeps running in the tray. Windows hides new tray icons behind the **^** arrow; drag it onto the taskbar to keep it in sight.
 
-You need Windows 10 or 11 and a graphics card with a hardware H.264 encoder (NVIDIA, AMD or Intel).
+You need Windows 10 or 11 and a graphics card with a hardware H.264 encoder (NVIDIA, AMD or Intel). HEVC is optional, for cards that can encode it.
 
 | Press | To |
 | --- | --- |
@@ -58,7 +58,7 @@ The picture is never re-encoded, so saving is quick and looks exactly like the o
   <img src="docs/menu.webp" alt="Right-click menu on a clip: Play, Edit, Show in folder, Compress for Discord, Copy file, Delete" width="720">
 </p>
 
-**Compress for Discord** gets a clip under the size you pick in the settings: 8, 10, 20, 25, 50 or 100 MB. It starts at 50. If the clip already fits, it's copied as it is. If not, it's re-encoded at the best quality that fits. The sound stays exactly as recorded, unless a long clip needs the room. The picture does lose some quality, and more so for long clips and small sizes, where it gets smaller too. Trimming first helps, and the editor can do both in one go.
+**Compress for Discord** gets a clip under the size you pick in the settings: 8, 10, 20, 25, 50 or 100 MB. It starts at 50. If the clip already fits, it's copied as it is. If not, or if it's an HEVC clip that Discord may not play, it's re-encoded to H.264 at the best quality that fits. The sound stays exactly as recorded, unless a long clip needs the room. The picture does lose some quality, and more so for long clips and small sizes, where it gets smaller too. Trimming first helps, and the editor can do both in one go.
 
 **Copy file** puts the clip on the clipboard, ready to paste into a chat. **Delete** moves it to the Recycle Bin.
 
@@ -86,19 +86,48 @@ The picture is never re-encoded, so saving is quick and looks exactly like the o
 - **The window is optional.** It's the same exe, started a second time as its own process. Close it and it's gone from memory, while the recorder carries on. Double-click the tray icon, or start Pirouette again, to get it back.
 - **Starts with your PC, if you like.** **Start with Windows** puts Pirouette in the tray when you sign in. The window stays closed, unless you turn on **Open this window at sign-in**.
 - **Nothing in your game.** No overlay and nothing injected. The screen is captured with Windows Desktop Duplication and encoded on the graphics card.
+- **A lid on memory.** A long replay holds about 500 MB of video in memory. The older part waits on disk.
 - **As little memory as you like.** Four switches under **Memory** on the Settings page, all off at first: record only while a game is open, keep less spare footage, use less graphics memory, and write the real memory use to the log.
 - **You decide who goes first.** **GPU priority** and **Low-impact mode** set how much the recorder gives way to your game.
 - **Updates only when you ask.** **Check for updates** downloads the newest release, swaps the exe and restarts. Pirouette doesn't go online otherwise.
 
+## Why it works this way
+
+A replay recorder runs all the time, for the few moments you want to keep. So every choice here follows one rule: **do as little as possible while you play, and never touch the game.**
+
+| What Pirouette does | Instead of | Why |
+| --- | --- | --- |
+| Keeps the replay in **memory** | Writing it to disk all the time | At 20 Mbps, constant recording writes about 9 GB an hour, nearly all of it thrown away. In memory, no video is written until you save. |
+| Keeps it **encoded** | Keeping raw pictures | A minute of raw 1080p at 60 fps is about 11 GB. Encoded at 20 Mbps it's about 150 MB. |
+| Keeps it in **normal memory** | Graphics memory | Games need their graphics memory for textures, and the encoded video has to leave the card to become a file anyway. |
+| Encodes on the **graphics card's video encoder** | The processor | That's a separate part of the card, made for this. Your processor has little to do with it. |
+| Copies the screen with **Desktop Duplication** | Hooking into the game | It's a normal Windows feature. Nothing runs inside the game, so there's nothing in there to crash it. |
+| Saves and trims by **copying** the video | Encoding it again | It's quick, and not a pixel changes. Only Compress encodes again, because it has to. |
+
+**Memory isn't free, so there's a limit.** A minute fits easily. Twenty minutes at 20 Mbps would take about 3 GB, and that's memory your game may want. So Pirouette holds about 500 MB of video in memory, and the older part of a longer replay moves to temporary files. They're written in the background, a chunk at a time, at the lowest disk priority, and they delete themselves. At 20 Mbps, replays of up to about four minutes never touch the disk. And if the disk is nearly full, the video stays in memory after all.
+
+**Calm scenes take less.** The bitrate you pick is what fast scenes get. In a menu or a quiet corner there's little to describe, so the encoder may spend less once the picture is already very good. Not every graphics driver supports this. Where it doesn't work, the bitrate stays the same all the time.
+
+**H.264 first, HEVC if you want it.** H.264 plays on practically everything, and a clip is only worth something if your friends can watch it. HEVC needs less space for the same picture, so it's there under **Video format**. The catch is playing it: Windows needs Microsoft's [HEVC Video Extensions](https://apps.microsoft.com/detail/9nmzlz57r3t7), a small paid download, and some apps and websites don't play it at all. Pirouette uses your graphics card to encode it and Windows to play it, rather than bringing a decoder of its own: that keeps the exe small, and the graphics card can do the work.
+
+**What this costs.** Memory is quick but forgetful: if the PC crashes or loses power, the replay is gone. And a clip starts at a keyframe, so it can be up to a second longer than you asked for.
+
 ## Recording options
 
 - **Hotkeys:** any key with Ctrl, Alt or Shift, like <kbd>Ctrl</kbd>+<kbd>\\</kbd>, even if another app already uses it. Then both apps react.
-- **Video:** monitor, resolution, 10 to 360 fps, bitrate, and whether the cursor is drawn.
+- **Video:** monitor, resolution, 10 to 360 fps, H.264 or HEVC, bitrate, and whether the cursor is drawn.
 - **Audio:** system sound from the default or a chosen output, plus a microphone with its own volume. Each can get a separate track. On Windows 11, single apps can too (`Discord: discord.exe`).
 - **Clip names:** after the app on screen, like `cs2 2026-12-26 21-14-03.mp4`. That's how the window sorts them by game.
 - **Audio trouble:** if a device can't be recorded, a warning sign shows up at the bottom of the window. Click it for what's wrong and how to fix it, and for details to send to someone who helps you.
 
 Everything is on the window's **Settings** page, which the tray menu opens too. Settings and the log live in `%APPDATA%\pirouette\`.
+
+Two more are only in `config.toml` there:
+
+| Setting | At first | What it does |
+| --- | --- | --- |
+| `replay_memory_mb` | `500` | How much video a long replay holds in memory before the rest goes to disk. At least 100. |
+| `steady_bitrate` | `false` | `true` uses the same bitrate all the time, also for calm scenes. |
 
 ## Build it yourself
 
