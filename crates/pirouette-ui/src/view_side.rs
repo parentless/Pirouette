@@ -7,6 +7,8 @@ use gpui::{
     AnyElement, App, Context, FontWeight, MouseButton, MouseDownEvent, SharedString, Window, WindowControlArea, div, px,
 };
 
+use pirouette_core::settings::AudioTrouble;
+
 use crate::anim::Tween;
 use crate::app::{PirouetteApp, Tab};
 use crate::fmt;
@@ -14,6 +16,7 @@ use crate::gfx::{self, Kind};
 use crate::icons::Icon;
 use crate::library;
 use crate::theme::*;
+use crate::trouble;
 use crate::widgets::{Tnum, tile};
 
 pub const SIDE_W: f32 = 182.0;
@@ -193,25 +196,23 @@ impl PirouetteApp {
             .child(brand)
             .child(div().flex_none().mt(px(4.)).mb(px(14.)).child(self.search.clone()))
             .child(div().id("nav-scroll").flex_1().min_h_0().overflow_y_scroll().child(nav))
-            .child(self.render_status())
+            .child(self.render_status(cx))
             .child(settings)
     }
 
-    /// (recording, text, audio problem)
-    pub fn status_line(&self) -> (bool, String, String) {
+    /// (recording, text, sound that isn't recorded)
+    pub fn status_line(&self) -> (bool, String, Vec<AudioTrouble>) {
         match &self.status {
-            Some(s) if s.waiting() => (false, s.video.clone(), s.audio_problem.clone()),
-            Some(s) => {
-                (true, format!("Buffering · {} s", s.replay_seconds), s.audio_problem.clone())
-            }
-            _ => (false, "Recorder not running".into(), String::new()),
+            Some(s) if s.waiting() => (false, s.video.clone(), s.audio_troubles.clone()),
+            Some(s) => (true, format!("Buffering · {} s", s.replay_seconds), s.audio_troubles.clone()),
+            _ => (false, "Recorder not running".into(), Vec::new()),
         }
     }
 
-    fn render_status(&self) -> AnyElement {
-        let (running, text, problem) = self.status_line();
-        let warn = !problem.is_empty();
-        let dot_color = if warn && self.narrow { WARN } else if running { RED } else { DIM };
+    fn render_status(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (running, text, troubles) = self.status_line();
+        let warn = !troubles.is_empty();
+        let sign = || div().flex_none().child(gfx::icon(Icon::Warn, WARN));
         let dot = div()
             .flex_none()
             .w(px(24.))
@@ -219,34 +220,37 @@ impl PirouetteApp {
             .flex()
             .items_center()
             .justify_center()
-            .child(div().size(px(6.)).rounded_full().bg(c(dot_color)));
-        let line = div()
-            .flex()
-            .items_start()
-            .gap(px(10.))
-            .child(dot)
-            .when(!self.narrow, |d| d.child(div().flex_1().min_w_0().child(text.clone())));
+            // Without room for words, the sign takes the dot's place.
+            .child(if warn && self.narrow {
+                sign()
+            } else {
+                div().size(px(6.)).rounded_full().bg(c(if running { RED } else { DIM }))
+            });
         let body = div()
             .id("status")
             .flex_none()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
+            .mb(px(4.))
+            .h(px(30.))
             .px(px(if self.narrow { 8. } else { 6. }))
-            .pt(px(6.))
-            .pb(px(10.))
+            .rounded(px(7.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
             .text_size(px(12.))
             .text_color(c(DIM))
             .tnum()
-            .child(line);
+            .child(dot)
+            .when(!self.narrow, |d| d.child(div().flex_1().min_w_0().truncate().child(text)));
         if !warn {
-            body.into_any_element()
-        } else if self.narrow {
-            let problem: SharedString = problem.into();
-            body.tooltip(move |_, cx| cx.new(|_| Tip::warn(problem.clone())).into()).into_any_element()
-        } else {
-            body.child(div().pl(px(34.)).text_color(c(WARN)).child(problem)).into_any_element()
+            return body.into_any_element();
         }
+        let tip: SharedString = trouble::tip(&troubles).into();
+        body.cursor_pointer()
+            .hover(|s| s.bg(ca(0xffffff, 0x08)).text_color(c(TEXT)))
+            .tooltip(move |_, cx| cx.new(|_| Tip::warn(tip.clone())).into())
+            .when(!self.narrow, |d| d.child(sign()))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_help(cx)))
+            .into_any_element()
     }
 }
 

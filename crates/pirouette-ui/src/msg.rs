@@ -22,6 +22,8 @@ pub enum SaveKind {
 pub struct Finished {
     pub path: PathBuf,
     pub size: u64,
+    /// Nothing had to be encoded again.
+    pub lossless: bool,
     /// Whether the new file made it onto the clipboard (or why not).
     pub copied: Result<(), String>,
 }

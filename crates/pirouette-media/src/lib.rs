@@ -61,6 +61,13 @@ impl Preview {
         #[cfg(not(windows))]
         0.0
     }
+    /// For the pictures from now on.
+    pub fn set_max_width(&mut self, max_width: u32) {
+        #[cfg(windows)]
+        self.inner.set_max_width(max_width);
+        #[cfg(not(windows))]
+        let _ = max_width;
+    }
     /// The frame shown at `secs`.
     pub fn frame_at(&mut self, secs: f64) -> Result<Rgba> {
         #[cfg(windows)]

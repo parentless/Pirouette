@@ -190,15 +190,23 @@ pub fn start_compress(tx: &Tx, req: CompressReq, cancel: Arc<AtomicBool>) {
 
 fn compress_flow(tx: &Tx, req: &CompressReq, cancel: &AtomicBool) -> Result<Finished, String> {
     let limit = limit_bytes(req.limit_mb);
-    let plan = backend::plan(req.duration, squeeze::AUDIO_BPS, limit).ok_or_else(|| {
+    let output = backend::unused_copy_path(&req.naming, "discord");
+    let made = backend::temp_path(&output);
+    if let Some(size) = backend::fit_without_extras(&req.input, &made, req.duration, limit) {
+        return finish(&made, output, size, true);
+    }
+    // The sound goes in as it was recorded, unless a long clip needs the room.
+    let mut sound = backend::whole_sound(&req.input);
+    let audio_bps = sound.as_ref().map_or(squeeze::AUDIO_BPS, |s| s.1);
+    let plan = backend::plan(req.duration, audio_bps, limit).ok_or_else(|| {
         format!("This clip is too long for {} MB. Trim it first, or pick a bigger size in Settings.", req.limit_mb)
     })?;
+    sound = sound.filter(|_| plan.audio_bps == audio_bps);
     let mut video_bps = plan.video_bps;
     for attempt in 0..squeeze::MAX_ATTEMPTS {
-        let output = backend::unused_copy_path(&req.naming, "discord");
         let job = CompressJob {
             input: req.input.clone(),
-            output: output.clone(),
+            output: made.clone(),
             start: 0.0,
             end: req.duration,
             video_bps,
@@ -218,17 +226,38 @@ fn compress_flow(tx: &Tx, req: &CompressReq, cancel: &AtomicBool) -> Result<Fini
             });
         };
         let reported = backend::compress(&job, &report, cancel)?;
-        let size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(reported);
-        if size <= limit {
-            return Ok(Finished { copied: platform::copy_file(&output), path: output, size });
+        let mut size = std::fs::metadata(&made).map(|m| m.len()).unwrap_or(reported);
+        let mut file = &made;
+        let joined = backend::temp_path(&made);
+        if let Some((aac, _)) = &sound {
+            // If that fails, there's still the sound Windows encoded.
+            match pirouette_core::mp4::join(&made, aac.clone(), &joined) {
+                Ok(n) => {
+                    let _ = std::fs::remove_file(&made);
+                    (size, file) = (n, &joined);
+                }
+                Err(e) => crate::trace::log(&format!("compress: couldn't keep the original sound: {e}")),
+            }
         }
-        let _ = std::fs::remove_file(&output);
+        if size <= limit {
+            return finish(file, output, size, false);
+        }
+        let _ = std::fs::remove_file(file);
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
         video_bps = squeeze::retry_video_bps(video_bps, limit, size);
     }
     Err(format!("Couldn't get this clip under {} MB", req.limit_mb))
+}
+
+/// Give a finished copy its real name, and put it on the clipboard.
+fn finish(made: &Path, output: PathBuf, size: u64, lossless: bool) -> Result<Finished, String> {
+    if let Err(e) = std::fs::rename(made, &output) {
+        let _ = std::fs::remove_file(made);
+        return Err(format!("Couldn't save the copy: {e}"));
+    }
+    Ok(Finished { copied: platform::copy_file(&output), path: output, size, lossless })
 }
 
 // ----------------------------------------------------------------- editor

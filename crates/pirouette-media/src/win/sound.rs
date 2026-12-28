@@ -342,7 +342,7 @@ fn encode(frames: usize, mut read: impl FnMut(&mut [Frame]) -> Result<()>) -> Re
         return Err(format!("the AAC encoder made {} of {packets} packets", made.len()));
     }
     made.truncate(packets);
-    Ok(Aac { packets: made, delay: AAC_FRAME })
+    Ok(Aac { packets: made, delay: AAC_FRAME as i32 })
 }
 
 // ------------------------------------------------------------------ files
@@ -646,7 +646,7 @@ mod tests {
         for (click_at, froms) in [(30_000, &[0.0, 0.3, 0.6][..]), (200, &[0.0]), (95_900, &[0.0, 1.0])] {
             let aac = click(click_at);
             assert_eq!((aac.packets.len(), aac.delay), (1 + 96_000usize.div_ceil(FRAME), 1024));
-            let decoder = Decoder::new(Made(aac.packets, aac.delay), &[0x11, 0x90], 48_000, 2).unwrap();
+            let decoder = Decoder::new(Made(aac.packets, aac.delay as u32), &[0x11, 0x90], 48_000, 2).unwrap();
             let mut stem = Stem::new(decoder, 2.0);
             for from in froms {
                 stem.seek(*from).unwrap();

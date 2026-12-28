@@ -268,6 +268,10 @@ impl VideoReader {
         Ok(Self { reader, info, pixels, max_width, duration, _mf: mf })
     }
 
+    pub fn set_max_width(&mut self, max_width: u32) {
+        self.max_width = max_width;
+    }
+
     pub fn duration_secs(&self) -> f64 {
         pure::hns_to_secs(self.duration)
     }

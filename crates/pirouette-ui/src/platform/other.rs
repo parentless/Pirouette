@@ -16,6 +16,11 @@ pub fn open_default(path: &Path) -> Result<(), String> {
     Command::new("open").arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// Open one of Windows' own settings pages.
+pub fn open_system(_file: &str, _args: &str) -> Result<(), String> {
+    Err("This opens Windows' settings".into())
+}
+
 pub fn reveal(path: &Path) -> Result<(), String> {
     Command::new("open").arg("-R").arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
 }

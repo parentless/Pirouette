@@ -11,8 +11,8 @@ use std::time::{Duration, SystemTime};
 
 use pirouette_core::clips::{ClipInfo, Stamp};
 use pirouette_core::discord::Plan;
-use pirouette_core::mp4::{Movie, Probe, Sound, TrimRange, TrimResult};
-use pirouette_core::settings::{Config, RecorderStatus};
+use pirouette_core::mp4::{Aac, Movie, Probe, Sound, TrimRange, TrimResult};
+use pirouette_core::settings::{AudioTrouble, Config, RecorderStatus};
 use pirouette_core::sound::{Action, Levels};
 pub use pirouette_media::{CompressJob, Playback, Rgba};
 
@@ -106,6 +106,12 @@ pub fn read_status() -> Option<RecorderStatus> {
         return Some(RecorderStatus {
             video: "Recording 1080p60 with NVIDIA H.264 Encoder MFT".into(),
             audio_problem: std::env::var("PIROUETTE_DEMO_AUDIO_PROBLEM").unwrap_or_default(),
+            // "output 8889000A Speakers;mic 80070005 Headset"
+            audio_troubles: std::env::var("PIROUETTE_DEMO_AUDIO_TROUBLE")
+                .unwrap_or_default()
+                .split(';')
+                .filter_map(AudioTrouble::parse)
+                .collect(),
             replay_seconds: 60,
             updated_unix: now_unix(),
         });
@@ -201,6 +207,43 @@ pub fn compress(job: &CompressJob, progress: &dyn Fn(f32), cancel: &AtomicBool) 
     if is_demo() { demo::compress(job, progress, cancel) } else { pirouette_media::compress(job, progress, cancel) }
 }
 
+/// A copy without the extra tracks ("Separate tracks"), if that alone gets it
+/// under `limit`. The first track has all the sounds, so nothing is lost.
+pub fn fit_without_extras(input: &Path, output: &Path, duration: f64, limit: u64) -> Option<u64> {
+    if is_demo() {
+        return None;
+    }
+    let movie = Movie::open(input).ok()?;
+    let tracks = movie.probe().ok()?.audio_tracks;
+    let all = TrimRange { start: 0.0, end: duration };
+    let mut actions = vec![Action::Drop; tracks];
+    *actions.first_mut().filter(|_| tracks > 1)? = Action::Copy;
+    // The estimate leaves out the tables, well under 1 %.
+    if movie.estimate_size_with(all, &actions).ok()? > limit / 100 * 99 {
+        return None;
+    }
+    let mut sounds = vec![Sound::Drop; tracks];
+    sounds[0] = Sound::Copy;
+    match movie.trim_with(output, all, &sounds) {
+        Ok(r) if r.size <= limit => Some(r.size),
+        Ok(_) => {
+            let _ = std::fs::remove_file(output);
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+/// The clip's sound and its bitrate, if it can go into another file as it is.
+pub fn whole_sound(path: &Path) -> Option<(Aac, u32)> {
+    if is_demo() {
+        return None;
+    }
+    let mut track = Movie::open(path).ok()?.sound(0).ok()?;
+    let aac = track.whole().ok()??;
+    Some((aac, track.bitrate()))
+}
+
 /// Frame source for the editor (lives on one worker thread).
 pub enum PreviewHandle {
     Real(pirouette_media::Preview),
@@ -214,6 +257,13 @@ impl PreviewHandle {
             return Ok(Self::Demo { path: path.into(), duration: d, next: 0.0, w: max_width });
         }
         pirouette_media::Preview::open(path, max_width).map(Self::Real)
+    }
+
+    pub fn set_max_width(&mut self, max_width: u32) {
+        match self {
+            Self::Real(p) => p.set_max_width(max_width),
+            Self::Demo { w, .. } => *w = max_width,
+        }
     }
 
     pub fn frame_at(&mut self, secs: f64) -> Result<Rgba, String> {

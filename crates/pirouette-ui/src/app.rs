@@ -9,7 +9,7 @@ use async_channel::Receiver;
 use std::time::{Duration, Instant};
 
 use pirouette_core::clips::ClipInfo;
-use pirouette_core::settings::{Config, RecorderStatus};
+use pirouette_core::settings::{AudioTrouble, Config, RecorderStatus};
 use gpui::{
     AppContext, Bounds, Context, Entity, FocusHandle, ListAlignment, ListState, Pixels, Point, RenderImage,
     ScrollHandle, Subscription, Window, px,
@@ -30,6 +30,7 @@ use crate::search::{Submit, TextField};
 use crate::settings::{self, OpenPick, Pick, Recording};
 use crate::trace;
 use crate::update;
+use crate::view_full::Full;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -119,7 +120,11 @@ pub struct PirouetteApp {
     saving: usize,
     pub menu: Option<Menu>,
     pub toast: Option<Toast>,
+    /// The card about missing sound is open; the number restarts its motion.
+    pub help: Option<u64>,
     pub editor: Option<Editor>,
+    /// The editor's clip fills the screen.
+    pub full: Option<Full>,
     pub list: ListState,
     /// What the list's items were built for; `None` starts again from the top.
     pub list_shape: Option<(usize, usize, u32)>,
@@ -158,7 +163,7 @@ pub struct PirouetteApp {
     pub editor_scroll: ScrollHandle,
     renders: u64,
     /// What the sidebar last showed, so an unchanged status redraws nothing.
-    shown_status: (bool, String, String),
+    shown_status: (bool, String, Vec<AudioTrouble>),
     pub sel_bounds: Rc<Cell<Bounds<Pixels>>>,
     counter: u64,
     scanning: bool,
@@ -234,7 +239,9 @@ impl PirouetteApp {
             saving: 0,
             menu: None,
             toast: None,
+            help: None,
             editor: None,
+            full: None,
             list: ListState::new(0, ListAlignment::Top, px(300.)),
             list_shape: None,
             list_still: true,
@@ -262,7 +269,7 @@ impl PirouetteApp {
             settings_scroll: ScrollHandle::new(),
             editor_scroll: ScrollHandle::new(),
             renders: 0,
-            shown_status: (false, String::new(), String::new()),
+            shown_status: (false, String::new(), Vec::new()),
             sel_bounds: Rc::new(Cell::new(Bounds::default())),
             counter: 0,
             scanning: false,
@@ -378,8 +385,15 @@ impl PirouetteApp {
                         })
                         .detach();
                     }
+                    ("full", _) => {
+                        let Some(p) = app.clips.get(5).map(|c| c.path.clone()) else { return };
+                        app.open_editor(&p, cx);
+                        app.set_full(Some(2560), cx);
+                        app.editor.as_mut().unwrap().seek(12.);
+                    }
                     ("compress", Some(p)) => app.compress_clip(&p, cx),
                     ("search", _) => app.search.update(cx, |s, cx| s.set_text("val", cx)),
+                    ("help", _) => app.toggle_help(cx),
                     ("hero", _) => app.selected = app.clips.get(2).map(|c| c.path.clone()),
                     _ => {}
                 }
@@ -741,7 +755,11 @@ impl PirouetteApp {
 
     pub fn say(&mut self, text: impl Into<String>, error: bool, cx: &mut Context<Self>) {
         let id = self.next_id();
-        self.toast = Some(Toast { id, text: text.into(), error, closing: false });
+        let text = text.into();
+        if error && !backend::is_demo() {
+            crate::trace::log(&format!("told the user: {text}"));
+        }
+        self.toast = Some(Toast { id, text, error, closing: false });
         let hold = if error { 4500 } else { 2600 };
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(hold)).await;
@@ -913,7 +931,8 @@ impl PirouetteApp {
                 self.pending_select = Some(f.path.clone());
                 self.scanning = false;
                 self.rescan();
-                let head = format!("Discord copy ready · {}", crate::fmt::size(f.size));
+                let lossless = if f.lossless { ", nothing lost" } else { "" };
+                let head = format!("Discord copy ready · {}{lossless}", crate::fmt::size(f.size));
                 match f.copied {
                     Ok(()) => self.say(format!("{head} · copied to clipboard"), false, cx),
                     Err(e) => self.say(format!("{head} · {e}"), false, cx),

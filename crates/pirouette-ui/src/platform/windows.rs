@@ -118,6 +118,16 @@ pub fn open_default(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Open one of Windows' own settings pages: a "ms-settings:" address, or a
+/// program with its arguments.
+pub fn open_system(file: &str, args: &str) -> Result<(), String> {
+    let (wfile, wargs) = (to_wide_nul(file), to_wide_nul(args));
+    let h = unsafe {
+        ShellExecuteW(None, w!("open"), PCWSTR(wfile.as_ptr()), PCWSTR(wargs.as_ptr()), None, SW_SHOWNORMAL)
+    };
+    if (h.0 as isize) > 32 { Ok(()) } else { Err(format!("couldn't open {file} ({})", h.0 as isize)) }
+}
+
 pub fn reveal(path: &Path) -> Result<(), String> {
     let abs = clean_abs_path(path);
     Command::new("explorer.exe")

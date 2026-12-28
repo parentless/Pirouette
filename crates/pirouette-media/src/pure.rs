@@ -230,39 +230,56 @@ pub fn nv12_to_rgba_scaled(
         (a, b.max(a + 1))
     };
     let xs: Vec<(usize, usize)> = (0..dw).map(|x| span(x, sw, dw)).collect();
-    let mut acc = vec![[0u32; 3]; dw as usize];
-    let mut out = vec![0u8; dw as usize * dh as usize * 4];
-    for (dy, line) in out.chunks_exact_mut(dw as usize * 4).enumerate() {
-        let (y0, y1) = span(dy as u32, sh, dh);
-        acc.fill([0; 3]);
-        for y in y0..y1 {
-            let s = &src[y * pitch..][..sw];
-            for (a, &(x0, x1)) in acc.iter_mut().zip(&xs) {
-                a[0] += s[x0..x1].iter().map(|&v| v as u32).sum::<u32>();
-            }
-        }
-        let (c0, c1) = (y0 / 2, (y1 - 1) / 2 + 1);
-        for y in c0..c1 {
-            let s = &src[(rows + y) * pitch..][..row_bytes];
-            for (a, &(x0, x1)) in acc.iter_mut().zip(&xs) {
-                for uv in s[x0 / 2 * 2..((x1 - 1) / 2 + 1) * 2].chunks_exact(2) {
-                    a[1] += uv[0] as u32;
-                    a[2] += uv[1] as u32;
+    let line = dw as usize * 4;
+    // The rows from `first` on.
+    let convert = |first: usize, out: &mut [u8]| {
+        let mut acc = vec![[0u32; 3]; dw as usize];
+        for (dy, line) in out.chunks_exact_mut(line).enumerate().map(|(i, l)| (first + i, l)) {
+            let (y0, y1) = span(dy as u32, sh, dh);
+            acc.fill([0; 3]);
+            for y in y0..y1 {
+                let s = &src[y * pitch..][..sw];
+                for (a, &(x0, x1)) in acc.iter_mut().zip(&xs) {
+                    a[0] += s[x0..x1].iter().map(|&v| v as u32).sum::<u32>();
                 }
             }
+            let (c0, c1) = (y0 / 2, (y1 - 1) / 2 + 1);
+            for y in c0..c1 {
+                let s = &src[(rows + y) * pitch..][..row_bytes];
+                for (a, &(x0, x1)) in acc.iter_mut().zip(&xs) {
+                    for uv in s[x0 / 2 * 2..((x1 - 1) / 2 + 1) * 2].chunks_exact(2) {
+                        a[1] += uv[0] as u32;
+                        a[2] += uv[1] as u32;
+                    }
+                }
+            }
+            for ((px, a), &(x0, x1)) in line.chunks_exact_mut(4).zip(&acc).zip(&xs) {
+                let n = ((y1 - y0) * (x1 - x0)) as f32;
+                let cn = ((c1 - c0) * ((x1 - 1) / 2 + 1 - x0 / 2)) as f32;
+                let y = (a[0] as f32 / n - black) * y_gain;
+                let u = (a[1] as f32 / cn - 128.0) * c_gain;
+                let v = (a[2] as f32 / cn - 128.0) * c_gain;
+                // `as u8` clamps to 0..=255.
+                px[0] = (y + r_v * v + 0.5) as u8;
+                px[1] = (y - g_u * u - g_v * v + 0.5) as u8;
+                px[2] = (y + b_u * u + 0.5) as u8;
+                px[3] = 255;
+            }
         }
-        for ((px, a), &(x0, x1)) in line.chunks_exact_mut(4).zip(&acc).zip(&xs) {
-            let n = ((y1 - y0) * (x1 - x0)) as f32;
-            let cn = ((c1 - c0) * ((x1 - 1) / 2 + 1 - x0 / 2)) as f32;
-            let y = (a[0] as f32 / n - black) * y_gain;
-            let u = (a[1] as f32 / cn - 128.0) * c_gain;
-            let v = (a[2] as f32 / cn - 128.0) * c_gain;
-            // `as u8` clamps to 0..=255.
-            px[0] = (y + r_v * v + 0.5) as u8;
-            px[1] = (y - g_u * u - g_v * v + 0.5) as u8;
-            px[2] = (y + b_u * u + 0.5) as u8;
-            px[3] = 255;
-        }
+    };
+    let mut out = vec![0u8; line * dh as usize];
+    // A picture for the whole screen takes one core too long to play smoothly.
+    let threads = if dw as usize * dh as usize > 1_000_000 { 4 } else { 1 };
+    let rows = (dh as usize).div_ceil(threads);
+    if threads == 1 {
+        convert(0, &mut out);
+    } else {
+        std::thread::scope(|s| {
+            for (i, part) in out.chunks_mut(rows * line).enumerate() {
+                let convert = &convert;
+                s.spawn(move || convert(i * rows, part));
+            }
+        });
     }
     Ok(out)
 }
@@ -730,5 +747,19 @@ mod tests {
         assert!(nv12_fit(&buf, layout, (64, 36), (63, 36), &mut out).is_err());
         assert!(nv12_fit(&buf, layout, (64, 36), (32, 18), &mut out).is_err());
         assert!(nv12_fit(&buf, layout, (0, 36), (32, 18), &mut out).is_err());
+    }
+
+    /// Large pictures are made by several threads, small ones by one.
+    #[test]
+    fn nv12_threads_agree_with_one() {
+        let (w, h) = (1600u32, 900u32);
+        let layout = Nv12Layout { pitch: 1664, rows: 912 };
+        let src: Vec<u8> = (0..layout.pitch * (layout.rows + 450)).map(|i| (i * i / 7 + i / 5) as u8).collect();
+        let yuv = Yuv { bt601: false, full_range: false };
+        let make = |h: u32| nv12_to_rgba_scaled(&src, layout, (w, h), (w, h), yuv).unwrap();
+        let (all, top) = (make(h), make(450));
+        assert_eq!(all.len(), (w * h * 4) as usize);
+        assert!(all[..top.len()] == top[..], "the bands don't line up");
+        assert!(all.iter().skip(3).step_by(4).all(|&a| a == 255), "rows were left out");
     }
 }

@@ -4,7 +4,7 @@
 use crate::prelude::*;
 
 use alloc::sync::Arc;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 use crate::rt::Mutex;
 
@@ -23,6 +23,7 @@ use crate::record::{self, Recording};
 use crate::ring::Ring;
 use crate::rt::{self, UiCell, fs, path};
 use crate::status::{StatusFile, WAITING};
+use crate::trouble::{self, Trouble};
 use crate::util::{copy_wide, hotkey_name, wide};
 use crate::{clock, icon, log, mux, settings, theme, util};
 
@@ -65,7 +66,7 @@ const CMD_QUIT: usize = 103;
 const CMD_RECORD: usize = 104;
 const CMD_OPEN_PIROUETTE: usize = 105;
 
-type TrayState = (usize, String, String, Option<bool>);
+type TrayState = (usize, String, Vec<Trouble>, Option<bool>);
 
 struct TrayIcons {
     ok: HICON,
@@ -116,6 +117,8 @@ struct App {
     hover_refreshed: i64,
     /// The current audio problem has already been announced.
     audio_warned: bool,
+    /// The notification shown last is about that.
+    audio_toast: Cell<bool>,
     taskbar_created: u32,
     msg_show_settings: u32,
     msg_reload_config: u32,
@@ -190,6 +193,7 @@ pub fn run(first_run: bool) {
             tray_shown: None,
             hover_refreshed: 0,
             audio_warned: false,
+            audio_toast: Cell::new(false),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             msg_show_settings: show_settings_message(),
             msg_reload_config: reload_config_message(),
@@ -318,6 +322,10 @@ impl App {
         self.memory.tick(self.cfg.log_memory, || ring.lock().bytes());
     }
 
+    fn audio_problem(&self) -> Vec<Trouble> {
+        self.pipeline.as_ref().map(|p| p.audio_problem()).unwrap_or_default()
+    }
+
     fn tooltip(&self) -> String {
         let status = self.status();
         let (buffered, bytes) = {
@@ -327,7 +335,7 @@ impl App {
         // The ring keeps a few extra seconds so clips can start on a keyframe,
         // but a clip is never longer than the replay length.
         let buffered = buffered.min(self.cfg.replay_seconds);
-        let audio = self.pipeline.as_ref().map(|p| p.audio_problem()).unwrap_or_default();
+        let audio = self.audio_problem();
         let buffer = if self.pipeline.is_some() {
             format!("{buffered}s of {}s buffered ({} MB)", self.cfg.replay_seconds, bytes / 1_000_000)
         } else {
@@ -338,7 +346,7 @@ impl App {
         let mut tip = if audio.is_empty() {
             format!("Pirouette\n{status}\n{buffer}")
         } else {
-            format!("{status}\n{audio}\n{buffer}")
+            format!("{status}\n{}\n{buffer}", trouble::line(&audio))
         };
         if let Some(r) = &self.recording {
             let s = r.seconds();
@@ -364,13 +372,15 @@ impl App {
     /// other than the buffer numbers changed.
     fn update_tray(&mut self, force: bool) {
         let status = self.status();
-        let audio = self.pipeline.as_ref().map(|p| p.audio_problem()).unwrap_or_default();
+        let audio = self.audio_problem();
         self.showing_error = status.contains("error") || !audio.is_empty();
         if audio.is_empty() {
             self.audio_warned = false;
         } else if !self.audio_warned {
             self.audio_warned = true;
-            self.notify("Pirouette can't record audio", &audio);
+            let what = if crate::HAS_WINDOW { "Click here, then on the warning sign, to see how to fix it." } else { "" };
+            self.notify("Pirouette can't record audio", &format!("{}\n{what}", trouble::line(&audio)));
+            self.audio_toast.set(true);
         }
         let recording = self.recording.as_ref().map(|r| r.stopping());
         let state = (self.current_icon().0 as usize, status, audio, recording);
@@ -389,7 +399,7 @@ impl App {
     /// Refresh status.txt for the Pirouette window (only writes on change).
     fn write_status(&mut self) {
         let video = self.status();
-        let audio = self.pipeline.as_ref().map(|p| p.audio_problem()).unwrap_or_default();
+        let audio = self.audio_problem();
         self.status_file.update(&video, &audio, self.cfg.replay_seconds);
     }
 
@@ -398,6 +408,7 @@ impl App {
     }
 
     fn toast(&self, title: &str, text: &str, flags: NOTIFY_ICON_INFOTIP_FLAGS) {
+        self.audio_toast.set(false);
         let mut nid = self.tray_data();
         nid.uFlags = NIF_INFO;
         copy_wide(&mut nid.szInfoTitle, title);
@@ -771,7 +782,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     with_app(|a| a.on_tray_hover());
                 }
                 NIN_BALLOONUSERCLICK => {
-                    if let Some((folder, clip)) = with_app(|a| (a.cfg.save_folder.clone(), a.last_clip.clone())) {
+                    if with_app(|a| a.audio_toast.get()).unwrap_or(false) {
+                        open_pirouette();
+                    } else if let Some((folder, clip)) = with_app(|a| (a.cfg.save_folder.clone(), a.last_clip.clone())) {
                         open_folder(&folder, clip.as_ref());
                     }
                 }

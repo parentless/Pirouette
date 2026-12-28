@@ -165,10 +165,40 @@ impl Render for PirouetteApp {
         crate::gfx::begin_frame(playing, window, cx);
         self.follow_playback(window, cx);
         self.count_render();
+        self.drop_full(window);
         let w = f32::from(window.viewport_size().width);
         self.view_h = f32::from(window.viewport_size().height);
         self.narrow = w < NARROW_BELOW;
         self.main_w = (w - if self.narrow { SIDE_NARROW_W } else { SIDE_W }).max(100.0);
+
+        let root = div()
+            .id("root")
+            .key_context("Pirouette")
+            .on_key_down(cx.listener(Self::on_key))
+            // Clicking anywhere that doesn't take the keyboard itself brings
+            // it back here. Not with `track_focus`: that claims the click, and
+            // Windows then won't move the window by its title bar.
+            .on_any_mouse_down(cx.listener(|this, _, window, _| {
+                this.stop_recording_hotkey();
+                if !window.default_prevented() {
+                    window.focus(&this.focus);
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.on_move(ev, cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| this.on_up(cx)))
+            .relative()
+            .size_full()
+            .flex()
+            .bg(c(MAIN))
+            .text_color(c(TEXT))
+            .text_size(px(13.))
+            .line_height(px(18.))
+            .when(crate::has_inter(), |d| d.font_family("Inter"))
+            // Holds the keyboard focus; its keys bubble up to `on_key`.
+            .child(div().absolute().size_0().track_focus(&self.focus));
+        if let Some(full) = self.render_full(cx) {
+            return root.child(full).children(self.render_toast()).into_any_element();
+        }
 
         let settings = self.editor.is_none() && self.tab == Tab::Settings;
         let (body, at_top): (AnyElement, bool) = if self.editor.is_some() {
@@ -209,43 +239,28 @@ impl Render for PirouetteApp {
             .children(footer)
             .child(window_controls(window));
 
-        div()
-            .id("root")
-            .key_context("Pirouette")
-            .on_key_down(cx.listener(Self::on_key))
-            // Clicking anywhere that doesn't take the keyboard itself brings
-            // it back here. Not with `track_focus`: that claims the click, and
-            // Windows then won't move the window by its title bar.
-            .on_any_mouse_down(cx.listener(|this, _, window, _| {
-                this.stop_recording_hotkey();
-                if !window.default_prevented() {
-                    window.focus(&this.focus);
-                }
-            }))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.on_move(ev, cx)))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| this.on_up(cx)))
-            .relative()
-            .size_full()
-            .flex()
-            .bg(c(MAIN))
-            .text_color(c(TEXT))
-            .text_size(px(13.))
-            .line_height(px(18.))
-            .when(crate::has_inter(), |d| d.font_family("Inter"))
-            // Holds the keyboard focus; its keys bubble up to `on_key`.
-            .child(div().absolute().size_0().track_focus(&self.focus))
-            .child(self.render_sidebar(window, cx))
+        root.child(self.render_sidebar(window, cx))
             .child(main)
             .children(self.render_menu(window, cx))
             .children(self.render_pick(window, cx))
+            .children(self.render_help(window, cx))
             .children(self.render_toast())
             // Outer frame, drawn last so it sits on top of everything.
             .child(div().absolute().top_0().left_0().size_full().border_1().border_color(c(EDGE)))
+            .into_any_element()
     }
 }
 
 impl PirouetteApp {
-    fn on_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+    pub fn on_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        self.stir(Some(ev.position), cx);
+        if self.full.is_some() && ev.pressed_button == Some(MouseButton::Left) {
+            if self.editor.as_ref().is_some_and(|e| e.drag.is_some()) {
+                self.full_seek(ev.position.x);
+                cx.notify();
+            }
+            return;
+        }
         if let Some(e) = self.editor.as_mut() {
             if e.drag.is_some() || e.volume_drag.is_some() {
                 if ev.pressed_button != Some(MouseButton::Left) {
@@ -262,7 +277,7 @@ impl PirouetteApp {
         }
     }
 
-    fn on_up(&mut self, cx: &mut Context<Self>) {
+    pub fn on_up(&mut self, cx: &mut Context<Self>) {
         if let Some(e) = self.editor.as_mut() {
             if e.drag.is_some() || e.volume_drag.is_some() {
                 e.release();
@@ -282,6 +297,12 @@ impl PirouetteApp {
             self.pick_key(k, cx);
             return;
         }
+        if self.help.is_some() {
+            if k == "escape" {
+                self.toggle_help(cx);
+            }
+            return;
+        }
         if self.menu.as_ref().is_some_and(|m| !m.closing) {
             self.menu_key(k, cx);
             window.focus(&self.focus);
@@ -291,7 +312,7 @@ impl PirouetteApp {
         if self.typing(window, cx) {
             return;
         }
-        if k == "f" && m.secondary() {
+        if k == "f" && m.secondary() && self.full.is_none() {
             if self.editor.as_ref().is_none_or(|e| e.busy.is_none()) {
                 let focus = self.search.read(cx).focus.clone();
                 window.focus(&focus);
@@ -301,6 +322,9 @@ impl PirouetteApp {
             return;
         }
         if self.editor.is_some() {
+            if (k == "f" && !m.secondary()) || (k == "escape" && self.full.is_some()) {
+                return self.toggle_full(window, cx);
+            }
             self.editor_key(k, m.shift, cx);
             return;
         }
@@ -758,6 +782,158 @@ mod window_tests {
             (e.playhead, e.duration)
         });
         assert!((head - length / 2.0).abs() < 0.1, "{head} of {length}");
+    }
+
+    fn open_clip(app: &gpui::Entity<PirouetteApp>, cx: &mut gpui::VisualTestContext) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        app.update(cx, |app, cx| {
+            let mut clip = crate::library::tests::clip("cs2");
+            clip.path = path.clone();
+            app.clips = vec![clip];
+            app.open_editor(&path, cx);
+            app.editor.as_mut().unwrap().on_probe(crate::backend::probe(&path).unwrap());
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn skipping_plays_from_there(cx: &mut TestAppContext) {
+        crate::backend::use_demo();
+        let (app, cx) = cx.add_window_view(|window, cx| PirouetteApp::new(window, cx));
+        open_clip(&app, cx);
+        let now = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                let e = app.read(cx).editor.as_ref().unwrap();
+                (e.playing, e.playhead / e.duration)
+            })
+        };
+        let b = cx.update(|_, cx| app.read(cx).editor.as_ref().unwrap().bounds.get());
+        let at = |frac: f32| point(b.origin.x + b.size.width * frac, b.origin.y + px(30.));
+        assert!(!now(cx).0);
+        // Quiet while the button is down, and playing once it's up.
+        cx.simulate_mouse_down(at(0.3), MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(at(0.6), MouseButton::Left, Default::default());
+        assert!(!now(cx).0 && (now(cx).1 - 0.6).abs() < 0.01);
+        cx.simulate_mouse_up(at(0.6), MouseButton::Left, Default::default());
+        assert!(now(cx).0 && (now(cx).1 - 0.6).abs() < 0.02);
+        // Skipping on goes on playing.
+        cx.simulate_click(at(0.2), Default::default());
+        assert!(now(cx).0 && (now(cx).1 - 0.2).abs() < 0.02);
+        // Trimming doesn't start it, and neither does stepping.
+        cx.simulate_mouse_down(at(0.0), MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(at(0.1), MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(at(0.1), MouseButton::Left, Default::default());
+        cx.simulate_keystrokes("right");
+        assert!(!now(cx).0);
+    }
+
+    #[gpui::test]
+    fn the_clip_fills_the_screen_and_comes_back(cx: &mut TestAppContext) {
+        crate::backend::use_demo();
+        let (app, cx) = cx.add_window_view(|window, cx| PirouetteApp::new(window, cx));
+        let full = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| (app.read(cx).full.is_some(), window.is_fullscreen(), app.read(cx).editor.is_some()))
+        };
+        // Nothing to show yet.
+        cx.simulate_keystrokes("f");
+        assert_eq!(full(cx), (false, false, false));
+        open_clip(&app, cx);
+        cx.simulate_keystrokes("f");
+        assert_eq!(full(cx), (true, true, true));
+        // The bar skips, within the trim.
+        app.update(cx, |app, cx| {
+            let e = app.editor.as_mut().unwrap();
+            e.end = e.duration / 2.0;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let bar = cx.update(|_, cx| app.read(cx).full.as_ref().unwrap().bar.get());
+        assert!(bar.size.width > px(100.), "{bar:?}");
+        cx.simulate_click(bar.center(), Default::default());
+        cx.update(|_, cx| {
+            let e = app.read(cx).editor.as_ref().unwrap();
+            assert!(e.playing && (e.playhead / e.duration - 0.25).abs() < 0.02, "{} of {}", e.playhead, e.duration);
+        });
+        // Dragging along it, and off it into the picture.
+        let on_bar = |frac: f32| point(bar.origin.x + bar.size.width * frac, bar.center().y);
+        cx.simulate_mouse_down(on_bar(0.1), MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(on_bar(0.8), MouseButton::Left, Default::default());
+        let head = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                let e = app.read(cx).editor.as_ref().unwrap();
+                (e.playing, (e.playhead / e.duration * 100.).round())
+            })
+        };
+        assert_eq!(head(cx), (false, 40.));
+        let off = point(on_bar(0.6).x, px(100.));
+        cx.simulate_mouse_move(off, MouseButton::Left, Default::default());
+        assert_eq!(head(cx), (false, 30.));
+        cx.simulate_mouse_up(off, MouseButton::Left, Default::default());
+        assert_eq!(head(cx), (true, 30.));
+        // A click on the picture pauses it.
+        cx.simulate_click(off, Default::default());
+        assert!(!head(cx).0);
+        // Escape goes back to the editor, not out of it.
+        cx.simulate_keystrokes("escape");
+        assert_eq!(full(cx), (false, false, true));
+        // The button does the same, and closing the clip gives the window back.
+        app.update_in(cx, |app, window, cx| app.toggle_full(window, cx));
+        assert_eq!(full(cx), (true, true, true));
+        app.update(cx, |app, cx| app.show_settings(cx));
+        assert_eq!(full(cx), (false, false, false));
+    }
+
+    #[gpui::test]
+    fn the_warning_sign_explains_missing_sound(cx: &mut TestAppContext) {
+        use pirouette_core::settings::{AudioPart, AudioTrouble, RecorderStatus};
+        crate::backend::use_demo();
+        let (app, cx) = cx.add_window_view(|window, cx| PirouetteApp::new(window, cx));
+        let status = |troubles: Vec<AudioTrouble>| RecorderStatus { audio_troubles: troubles, replay_seconds: 60, ..Default::default() };
+        let set = |s: RecorderStatus, cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |app, cx| {
+                app.status = Some(s);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let open = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|_, cx| app.read(cx).help.is_some())
+        };
+        // Right above Settings, at the end of the line.
+        let sign = cx.update(|window, _| point(px(SIDE_W - 28.), window.viewport_size().height - px(66.)));
+        set(status(vec![]), cx);
+        cx.simulate_click(sign, Default::default());
+        assert!(!open(cx), "nothing is wrong");
+        let gone = AudioTrouble { part: AudioPart::Mic, code: 0x8007_0490, device: String::new() };
+        set(status(vec![gone]), cx);
+        cx.simulate_click(sign, Default::default());
+        assert!(open(cx));
+        cx.simulate_keystrokes("escape");
+        assert!(!open(cx));
+        cx.simulate_click(sign, Default::default());
+        cx.simulate_click(point(px(700.), px(100.)), Default::default());
+        assert!(!open(cx), "a click elsewhere closes it");
+        cx.simulate_click(sign, Default::default());
+        assert!(open(cx));
+        set(status(vec![]), cx);
+        assert!(!open(cx), "it works again");
+    }
+
+    #[gpui::test]
+    fn help_leads_to_the_audio_settings(cx: &mut TestAppContext) {
+        use crate::settings::Pick;
+        crate::backend::use_demo();
+        let (app, cx) = cx.add_window_view(|window, cx| PirouetteApp::new(window, cx));
+        app.update(cx, |app, cx| app.show_audio_settings(cx));
+        for _ in 0..3 {
+            app.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        let at = cx.update(|_, cx| app.read(cx).pick_places.borrow()[&Pick::Output]);
+        assert!(at.top() > px(0.) && at.top() < px(200.), "{at:?}");
     }
 
     #[gpui::test]

@@ -33,14 +33,18 @@ pub enum Icon {
     Mic,
     Loud,
     Mute,
+    Warn,
+    Full,
+    Unfull,
 }
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Icon; 22] = [
+    pub const ALL: [Icon; 25] = [
         Icon::Search, Icon::Grid, Icon::Cross, Icon::Bomb, Icon::Peak, Icon::Screen, Icon::Gear, Icon::Play,
         Icon::Pause, Icon::Cut, Icon::Shrink, Icon::Back, Icon::Folder, Icon::Copy, Icon::Trash, Icon::Down, Icon::Close,
-        Icon::Pad, Icon::Voice, Icon::Mic, Icon::Loud, Icon::Mute,
+        Icon::Pad, Icon::Voice, Icon::Mic, Icon::Loud, Icon::Mute, Icon::Warn,
+        Icon::Full, Icon::Unfull,
     ];
 
     /// The sidebar tile's icon for a game.
@@ -85,6 +89,9 @@ impl Icon {
             }
             Icon::Loud => "f1,5,2,5 f3,4,2,7 f5,3,1,9 f6,2,1,11 l9,5,9,9 l11,3,11,11",
             Icon::Mute => "f1,5,2,5 f3,4,2,7 f5,3,1,9 f6,2,1,11 l9,5,13,9 l13,5,9,9",
+            Icon::Warn => "l7,1,1,12 l7,1,13,12 l1,13,13,13 f7,5,1,4 f7,10,1,1",
+            Icon::Full => "l1,1,5,1 l1,1,1,5 l9,1,13,1 l13,1,13,5 l1,13,5,13 l1,9,1,13 l9,13,13,13 l13,9,13,13",
+            Icon::Unfull => "l5,1,5,5 l1,5,5,5 l9,1,9,5 l9,5,13,5 l5,9,5,13 l1,9,5,9 l9,9,9,13 l9,9,13,9",
         }
     }
 

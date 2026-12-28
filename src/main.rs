@@ -30,6 +30,7 @@ mod rt;
 mod settings;
 mod status;
 mod theme;
+mod trouble;
 mod util;
 
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};

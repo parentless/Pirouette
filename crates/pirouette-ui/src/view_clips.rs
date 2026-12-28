@@ -180,14 +180,13 @@ impl PirouetteApp {
         let fits = self.fits(clip.size);
         let limit = self.limit();
         let (progress, meter) = match &job {
-            Some((shown, note)) => (*shown, compressing(*shown, note.as_deref())),
+            Some((shown, note)) => (Some(*shown), compressing(*shown, note.as_deref())),
             None => (
-                clip.size as f32 / self.config.compress_bytes() as f32,
+                None,
                 format!(
-                    "{}  ·  {}, {}",
+                    "{}  ·  {}",
                     fmt::time_whole(clip.duration_secs),
-                    fmt::size(clip.size),
-                    if fits { format!("fits {limit}") } else { format!("over {limit}") }
+                    fmt::size(clip.size)
                 ),
             ),
         };
@@ -237,7 +236,10 @@ impl PirouetteApp {
             .text_size(px(12.5))
             .whitespace_nowrap()
             .tnum()
-            .child(div().flex_none().w(px(if self.narrow { 90. } else { 150. })).child(bar(progress)))
+            // Compressing, so there's something to wait for.
+            .when_some(progress, |d, p| {
+                d.child(div().flex_none().w(px(if self.narrow { 90. } else { 150. })).child(bar(p)))
+            })
             .child(div().min_w_0().truncate().child(meter));
 
         let text = div().absolute().left(px(PAD)).right(px(PAD)).bottom_0().flex().flex_col();

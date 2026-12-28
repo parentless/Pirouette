@@ -77,14 +77,29 @@ pub enum Sound {
 pub struct Aac {
     /// Raw frames of 1024 samples.
     pub packets: Vec<Vec<u8>>,
-    /// Samples the encoder put in front of the sound.
-    pub delay: u32,
+    /// Samples in front that aren't played, like the ones an encoder adds. If
+    /// it's negative, the sound starts that much after the picture.
+    pub delay: i32,
 }
 
 pub const AAC_RATE: u32 = 48_000;
 pub const AAC_FRAME: u32 = 1024;
+/// AAC-LC, 48 kHz, stereo.
+const AAC_CONFIG: u16 = 2 << 11 | 3 << 7 | 2 << 3;
 /// Bits per second new sound is encoded with, the same as when recording.
 pub const AAC_BITRATE: u32 = 192_000;
+
+/// The picture of one file with sound from another, both as they are, and
+/// starting together. `picture`'s own sound (it has to have some) is left out.
+pub fn join(picture: &Path, sound: Aac, output: &Path) -> io::Result<u64> {
+    let movie = Movie::open(picture)?;
+    if movie.audio.is_empty() {
+        return Err(bad("no sound to replace"));
+    }
+    let mut sounds = vec![Sound::Drop; movie.audio.len()];
+    sounds[0] = Sound::New(sound);
+    Ok(movie.trim_with(output, TrimRange { start: 0.0, end: f64::MAX }, &sounds)?.size)
+}
 
 /// Cheap estimate of the trimmed file's size from the sample tables
 /// (sum of sample sizes in range), for the editor's live "≈ 92 MB" readout.
@@ -894,11 +909,16 @@ impl<'a> OutTrack<'a> {
             sync: true,
         };
         let samples: Vec<Sample> = aac.packets.iter().enumerate().map(sample).collect();
+        let late = (aac.delay.min(0).unsigned_abs() as u64 * OUT_MOVIE_TS as u64 / AAC_RATE as u64).min(duration);
+        let mut edits = vec![(duration - late, aac.delay.max(0) as i64)];
+        if late > 0 {
+            edits.insert(0, (late, -1));
+        }
         Self {
             src,
             sort_keys: samples.iter().map(|s| (s.dts as f64 - aac.delay as f64) / AAC_RATE as f64).collect(),
             samples,
-            edits: vec![(duration, aac.delay as i64)],
+            edits,
             offsets: Vec::new(),
             new: Some(NewSound { packets: &aac.packets, stsd }),
         }
@@ -952,6 +972,29 @@ impl SoundTrack {
     /// The packet playing at `t` (the first one if it's before that).
     pub fn at(&self, t: f64) -> usize {
         self.times.partition_point(|&x| x <= t + EPS).saturating_sub(1)
+    }
+
+    /// All of it, untouched. None if it isn't the kind of sound `Aac` is, or
+    /// has holes.
+    pub fn whole(&mut self) -> io::Result<Option<Aac>> {
+        let frame = AAC_FRAME as f64 / AAC_RATE as f64;
+        // Some encoders add that there's no extra high band.
+        let extra = self.config.strip_prefix(&AAC_CONFIG.to_be_bytes());
+        let plain = matches!(extra, Some([] | [0x56, 0xe5, 0]));
+        let ours = plain && self.channels == 2 && self.rate == AAC_RATE;
+        let Some(&first) = self.times.first().filter(|_| ours) else { return Ok(None) };
+        if self.times.iter().enumerate().any(|(i, t)| (t - first - i as f64 * frame).abs() > 0.001) {
+            return Ok(None);
+        }
+        let packets = (0..self.len()).map(|i| self.read(i)).collect::<io::Result<_>>()?;
+        Ok(Some(Aac { packets, delay: (-first * AAC_RATE as f64).round() as i32 }))
+    }
+
+    /// Bits per second.
+    pub fn bitrate(&self) -> u32 {
+        let bytes: u64 = self.samples.iter().map(|s| s.size as u64).sum();
+        let secs = self.len() as f64 * AAC_FRAME as f64 / self.rate.max(1) as f64;
+        if secs > 0.0 { (bytes as f64 * 8.0 / secs).ceil() as u32 } else { 0 }
     }
 
     pub fn read(&mut self, i: usize) -> io::Result<Vec<u8>> {
@@ -1030,7 +1073,7 @@ fn aac_stsd() -> Vec<u8> {
     m.u32(AAC_BITRATE);
     m.u32(AAC_BITRATE);
     m.bytes(&[5, 2]);
-    m.u16(2 << 11 | 3 << 7 | 2 << 3); // AAC-LC, 48 kHz, stereo
+    m.u16(AAC_CONFIG);
     m.bytes(&[6, 1, 2]);
     m.end();
     m.end();
@@ -1675,6 +1718,40 @@ mod pirouette_layout {
         for f in [&made, &out] {
             let _ = std::fs::remove_file(f);
         }
+    }
+
+    /// What compressing does: the picture is made anew, and the sound comes
+    /// from the original, packet for packet and at the same time.
+    #[test]
+    fn sound_moves_to_another_picture_untouched() {
+        let made = scratch("join-picture.mp4");
+        mux(&made, false, &make_tracks(0));
+        for late in [0, 500] {
+            let src = scratch("join-src.mp4");
+            mux(&src, true, &make_tracks(late));
+            let mut from = Movie::open(&src).unwrap().sound(1).unwrap();
+            let aac = from.whole().unwrap().unwrap();
+            assert_eq!(aac.delay, -48 * late as i32);
+            assert!(from.bitrate() > 0);
+            let out = scratch("join-out.mp4");
+            assert_eq!(join(&made, aac.clone(), &out).unwrap(), std::fs::metadata(&out).unwrap().len());
+            let m = Movie::open(&out).unwrap();
+            assert_eq!(m.audio.len(), 1);
+            let mut to = m.sound(0).unwrap();
+            assert_eq!(to.whole().unwrap().unwrap(), aac);
+            assert!((to.time(0) - from.time(0)).abs() < 1e-6, "{} {}", to.time(0), from.time(0));
+            assert_eq!(load(&out, None).1, load(&made, None).1, "the picture");
+            if have_ffmpeg() {
+                assert_eq!(decode_errors(&out), "");
+            }
+            for f in [&src, &out] {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+        let _ = std::fs::remove_file(&made);
+        // Another rate isn't ours to move.
+        let other = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pirouette-media/tests/sounds.mp4");
+        assert!(Movie::open(&other).unwrap().sound(2).unwrap().whole().unwrap().is_none());
     }
 
     #[test]

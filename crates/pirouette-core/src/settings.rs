@@ -351,6 +351,39 @@ pub fn save_keys(dir: &Path, updates: &[(&str, String)]) -> std::io::Result<()> 
     })
 }
 
+/// What can go wrong with sound: one device, or all of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioPart {
+    Output,
+    Mic,
+    Encoder,
+}
+
+/// Why something isn't recorded, as the recorder saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioTrouble {
+    pub part: AudioPart,
+    /// Windows' error code (HRESULT).
+    pub code: u32,
+    /// The device's name, or empty if it wasn't found.
+    pub device: String,
+}
+
+impl AudioTrouble {
+    /// "mic 8889000A Headset (USB)"
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut words = text.trim().splitn(3, ' ');
+        let part = match words.next()? {
+            "output" => AudioPart::Output,
+            "mic" => AudioPart::Mic,
+            "encoder" => AudioPart::Encoder,
+            _ => return None,
+        };
+        let code = u32::from_str_radix(words.next()?, 16).ok()?;
+        Some(Self { part, code, device: words.next().unwrap_or("").trim().to_string() })
+    }
+}
+
 /// What the recorder wrote to status.txt when its state last changed. The file
 /// alone doesn't say whether the recorder is still running.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -359,6 +392,8 @@ pub struct RecorderStatus {
     pub video: String,
     /// e.g. "Audio error: output locked by another app", or empty.
     pub audio_problem: String,
+    /// The same in detail.
+    pub audio_troubles: Vec<AudioTrouble>,
     pub replay_seconds: u32,
     /// Unix seconds of the last write.
     pub updated_unix: u64,
@@ -382,6 +417,7 @@ pub fn read_status(dir: &Path) -> Option<RecorderStatus> {
         match k.trim() {
             "video" => s.video = v.to_string(),
             "audio_problem" => s.audio_problem = v.to_string(),
+            "audio_trouble" => s.audio_troubles.extend(AudioTrouble::parse(v)),
             "replay_seconds" => s.replay_seconds = v.parse().unwrap_or(0),
             "updated" => s.updated_unix = v.parse().unwrap_or(0),
             _ => {}
@@ -499,6 +535,17 @@ mod tests {
         let s = read_status(&d).unwrap();
         assert_eq!(s.video, "Recording 1080p60 with X = Y");
         assert_eq!((s.audio_problem.as_str(), s.replay_seconds, s.updated_unix), ("", 60, 1_700_000_000));
+        assert_eq!(s.audio_troubles, []);
+        std::fs::write(
+            d.join("status.txt"),
+            "audio_trouble=output 8889000A Speakers = (USB)\naudio_trouble=mic 80070490 \naudio_trouble=new 1\n",
+        )
+        .unwrap();
+        let trouble = |part, code, device: &str| AudioTrouble { part, code, device: device.into() };
+        assert_eq!(
+            read_status(&d).unwrap().audio_troubles,
+            [trouble(AudioPart::Output, 0x8889000A, "Speakers = (USB)"), trouble(AudioPart::Mic, 0x80070490, "")]
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

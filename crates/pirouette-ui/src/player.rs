@@ -16,6 +16,9 @@ use crate::msg::Msg;
 use crate::playclock::{Gate, PlayClock};
 use crate::trace;
 
+/// Width of the pictures while the clip is shown in the window.
+pub const PREVIEW_W: u32 = 720;
+
 /// Pictures decoded ahead, about 1 MB each: rides out a hitch of 1/8 s.
 const AHEAD: usize = 8;
 /// Start the clock once this many are ready.
@@ -36,6 +39,8 @@ struct State {
     frames: VecDeque<(f64, Arc<RenderImage>)>,
     /// Nothing more will be queued for this run.
     ended: bool,
+    /// How wide to make the pictures, if not `PREVIEW_W`.
+    width: Option<u32>,
     /// Decoding can't keep up: make fewer pictures.
     coarse: bool,
     /// The window or the thread is done with this.
@@ -103,6 +108,14 @@ impl Player {
         self.shared.wake.notify_one();
     }
 
+    /// From the next picture made. A clip is never enlarged.
+    pub fn set_width(&mut self, width: u32) {
+        let mut s = self.shared.lock();
+        s.width = Some(width);
+        // Smaller pictures may be quick enough again.
+        s.coarse = false;
+    }
+
     /// The clip couldn't be opened.
     pub fn broken(&self) -> bool {
         self.shared.lock().closed
@@ -158,7 +171,7 @@ impl Player {
 }
 
 fn run(tx: &Tx, ver: u64, path: &Path, shared: &Shared) {
-    let mut pv = match PreviewHandle::open(path, 720) {
+    let mut pv = match PreviewHandle::open(path, PREVIEW_W) {
         Ok(p) => p,
         Err(e) => {
             shared.lock().closed = true;
@@ -167,18 +180,21 @@ fn run(tx: &Tx, ver: u64, path: &Path, shared: &Shared) {
     };
     let mut playing: Option<Gate> = None;
     loop {
-        let (cmd, run, coarse) = {
+        let (cmd, run, coarse, width) = {
             let mut s = shared.lock();
             loop {
                 if s.closed {
                     return;
                 }
                 if s.cmd.is_some() || (playing.is_some() && s.frames.len() < AHEAD) {
-                    break (s.cmd.take(), s.run, s.coarse);
+                    break (s.cmd.take(), s.run, s.coarse, s.width);
                 }
                 s = shared.wake.wait(s).unwrap_or_else(|e| e.into_inner());
             }
         };
+        if let Some(w) = width {
+            pv.set_max_width(w);
+        }
         let queue = |t: f64, img: Arc<RenderImage>| {
             let mut s = shared.lock();
             if s.run == run {

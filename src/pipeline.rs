@@ -13,6 +13,7 @@ use crate::audio;
 use crate::capture::{self, VideoConfig};
 use crate::config::Config;
 use crate::ring::Ring;
+use crate::trouble::Trouble;
 
 pub struct Pipeline {
     stop: Arc<AtomicBool>,
@@ -20,7 +21,7 @@ pub struct Pipeline {
     pub status: Arc<Mutex<String>>,
     /// What's wrong with audio right now, or empty. Kept apart from `status`
     /// because video and audio fail independently.
-    audio_problem: Arc<Mutex<String>>,
+    audio_problem: Arc<Mutex<Vec<Trouble>>>,
 }
 
 impl Pipeline {
@@ -34,7 +35,7 @@ impl Pipeline {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new("Starting...".to_string()));
-        let audio_problem = Arc::new(Mutex::new(String::new()));
+        let audio_problem = Arc::new(Mutex::new(Vec::new()));
         let mut threads = Vec::new();
 
         let video = VideoConfig {
@@ -67,7 +68,7 @@ impl Pipeline {
         self.status.lock().clone()
     }
 
-    pub fn audio_problem(&self) -> String {
+    pub fn audio_problem(&self) -> Vec<Trouble> {
         self.audio_problem.lock().clone()
     }
 }

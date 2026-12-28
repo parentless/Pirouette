@@ -28,6 +28,7 @@ use crate::clock::{self, SECOND};
 use crate::log;
 use crate::mux::{AUDIO_BITRATE, AUDIO_CHANNELS, AUDIO_RATE};
 use crate::ring::{Packet, Ring};
+use crate::trouble::{self, Part, Trouble};
 
 const CH: usize = AUDIO_CHANNELS as usize;
 const FRAME: usize = 1024; // AAC frame size in samples per channel
@@ -169,6 +170,15 @@ fn device_id(d: &IMMDevice) -> String {
     }
 }
 
+fn device_name(d: &IMMDevice) -> String {
+    unsafe {
+        d.OpenPropertyStore(STGM_READ)
+            .and_then(|s| s.GetValue(&PKEY_Device_FriendlyName))
+            .map(|v| v.to_string())
+            .unwrap_or_else(|_| "Unknown device".into())
+    }
+}
+
 fn list_devices(flow: EDataFlow) -> Vec<DeviceInfo> {
     let mut out = Vec::new();
     unsafe {
@@ -176,12 +186,7 @@ fn list_devices(flow: EDataFlow) -> Vec<DeviceInfo> {
         let Ok(list) = e.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else { return out };
         for i in 0..list.GetCount().unwrap_or(0) {
             let Ok(d) = list.Item(i) else { continue };
-            let name = d
-                .OpenPropertyStore(STGM_READ)
-                .and_then(|s| s.GetValue(&PKEY_Device_FriendlyName))
-                .map(|v| v.to_string())
-                .unwrap_or_else(|_| "Unknown device".into());
-            out.push(DeviceInfo { id: device_id(&d), name });
+            out.push(DeviceInfo { id: device_id(&d), name: device_name(&d) });
         }
     }
     out
@@ -264,10 +269,18 @@ struct Source {
     block: Vec<f32>,
     /// The device went away; drop this source and reopen it.
     lost: bool,
+    health: Health,
+}
+
+/// Which step of opening a device failed, and why.
+type Step<T> = core::result::Result<T, (&'static str, windows::core::Error)>;
+
+fn step(name: &'static str) -> impl FnOnce(windows::core::Error) -> (&'static str, windows::core::Error) {
+    move |e| (name, e)
 }
 
 /// Ask WASAPI to hand us 48k stereo float whatever the device runs at.
-fn start_client(client: &IAudioClient, loopback: bool) -> Result<IAudioCaptureClient> {
+fn start_client(client: &IAudioClient, loopback: bool) -> Step<IAudioCaptureClient> {
     let format = WAVEFORMATEXTENSIBLE {
         Format: WAVEFORMATEX {
             wFormatTag: WAVE_FORMAT_EXTENSIBLE as u16,
@@ -294,29 +307,95 @@ fn start_client(client: &IAudioClient, loopback: bool) -> Result<IAudioCaptureCl
             0,
             &format as *const _ as *const WAVEFORMATEX,
             None,
-        )?;
-        let capture: IAudioCaptureClient = client.GetService()?;
-        client.Start()?;
+        )
+        .map_err(step("setting it up"))?;
+        let capture: IAudioCaptureClient = client.GetService().map_err(step("asking for its sound"))?;
+        client.Start().map_err(step("starting it"))?;
         Ok(capture)
     }
 }
 
+/// How a stream is doing, for the log.
+struct Health {
+    opened: i64,
+    packets: u32,
+    /// Places where Windows lost some sound before we got it.
+    gaps: u32,
+    bad_times: u32,
+    /// Loudest sample, 0 to 1.
+    peak: f32,
+    reported: bool,
+}
+
+impl Health {
+    fn new() -> Self {
+        Self { opened: clock::now(), packets: 0, gaps: 0, bad_times: 0, peak: 0.0, reported: false }
+    }
+
+    fn text(&self) -> String {
+        let quiet = match (self.packets, self.peak) {
+            (0, _) => ", nothing arrived",
+            (_, 0.0) => ", only silence",
+            _ => "",
+        };
+        format!(
+            "{} packets, loudest {}%{quiet}, {} gaps, {} bad timestamps",
+            self.packets,
+            (self.peak * 100.0) as u32,
+            self.gaps,
+            self.bad_times
+        )
+    }
+
+    /// Once, a while after opening: shows whether any sound came in at all.
+    fn report(&mut self, kind: Kind) {
+        if !self.reported && clock::now() - self.opened > 10 * SECOND {
+            self.reported = true;
+            log!("audio: {}, first 10 s: {}", kind.describe(), self.text());
+        }
+    }
+}
+
+/// "48000 Hz, 2 channels, 32 bit": what the device itself runs at.
+fn device_format(client: &IAudioClient) -> String {
+    unsafe {
+        let Ok(p) = client.GetMixFormat() else { return "unknown format".into() };
+        let f = p.read_unaligned();
+        CoTaskMemFree(Some(p as _));
+        let (rate, channels, bits) = (f.nSamplesPerSec, f.nChannels, f.wBitsPerSample);
+        format!("{rate} Hz, {channels} channels, {bits} bit")
+    }
+}
+
 impl Source {
-    fn open(kind: Kind, cfg: &AudioConfig) -> Result<Self> {
+    /// Fails with the device's name, if it was found.
+    fn open(kind: Kind, cfg: &AudioConfig) -> core::result::Result<Self, (String, &'static str, windows::core::Error)> {
+        let mut name = String::new();
+        Self::open_named(kind, cfg, &mut name).map_err(|(step, e)| (name, step, e))
+    }
+
+    fn open_named(kind: Kind, cfg: &AudioConfig, name: &mut String) -> Step<Self> {
         let (client, device) = match kind {
             Kind::System | Kind::Mic => unsafe {
-                let e = enumerator()?;
-                let device = match kind {
-                    Kind::System if cfg.system_device.is_empty() => e.GetDefaultAudioEndpoint(eRender, eConsole)?,
-                    Kind::System => e.GetDevice(&HSTRING::from(&cfg.system_device))?,
-                    _ if cfg.mic_device.is_empty() => e.GetDefaultAudioEndpoint(eCapture, eConsole)?,
-                    _ => e.GetDevice(&HSTRING::from(&cfg.mic_device))?,
+                let e = enumerator().map_err(step("asking Windows for its devices"))?;
+                let (flow, chosen) =
+                    if kind == Kind::Mic { (eCapture, &cfg.mic_device) } else { (eRender, &cfg.system_device) };
+                let device = if chosen.is_empty() {
+                    e.GetDefaultAudioEndpoint(flow, eConsole).map_err(step("finding the default device"))?
+                } else {
+                    e.GetDevice(&HSTRING::from(chosen)).map_err(step("finding the chosen device"))?
                 };
-                (device.Activate::<IAudioClient>(CLSCTX_ALL, None)?, device_id(&device))
+                *name = device_name(&device);
+                (device.Activate::<IAudioClient>(CLSCTX_ALL, None).map_err(step("opening it"))?, device_id(&device))
             },
-            Kind::App { pid, .. } => (process_loopback::activate(pid)?, String::new()),
+            Kind::App { pid, .. } => (process_loopback::activate(pid).map_err(step("opening it"))?, String::new()),
         };
         let capture = start_client(&client, kind != Kind::Mic)?;
+        if !name.is_empty() {
+            let chosen = if kind == Kind::Mic { &cfg.mic_device } else { &cfg.system_device };
+            let which = if chosen.is_empty() { "the default" } else { "chosen in the settings" };
+            log!("audio: {} is \"{name}\", {which}, {}", kind.describe(), device_format(&client));
+        }
         Ok(Self {
             kind,
             device,
@@ -327,6 +406,7 @@ impl Source {
             start: 0,
             block: vec![0.0; FRAME * CH],
             lost: false,
+            health: Health::new(),
         })
     }
 
@@ -344,6 +424,11 @@ impl Source {
                 let mut qpc = 0u64;
                 self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
                 let bad_time = flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0;
+                // The very first packet always counts as one.
+                let gap = flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 && self.health.packets > 0;
+                self.health.packets = self.health.packets.wrapping_add(1);
+                self.health.gaps += gap as u32;
+                self.health.bad_times = self.health.bad_times.saturating_add(bad_time as u32);
                 let at = if qpc != 0 && !bad_time { qpc as i64 } else { clock::now() };
                 let idx = ((at - origin) as i128 * AUDIO_RATE as i128 / SECOND as i128) as i64;
 
@@ -371,6 +456,7 @@ impl Source {
                 for f in skip..frames as usize {
                     for c in 0..CH {
                         let s = samples.get(f * CH + c).copied().unwrap_or(0.0);
+                        self.health.peak = self.health.peak.max(s.abs());
                         self.fifo.push_back(s * self.gain);
                     }
                 }
@@ -407,6 +493,8 @@ impl Drop for Source {
         unsafe {
             let _ = self.client.Stop();
         }
+        let secs = (clock::now() - self.health.opened) / SECOND;
+        log!("audio: closed {} after {secs} s: {}", self.kind.describe(), self.health.text());
     }
 }
 
@@ -609,7 +697,7 @@ impl AacEncoder {
     }
 }
 
-pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, stop: Arc<AtomicBool>, problem: Arc<Mutex<String>>) {
+pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, stop: Arc<AtomicBool>, problem: Arc<Mutex<Vec<Trouble>>>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -628,12 +716,22 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, stop: Arc<AtomicBool>, prob
     // downtime with silence instead of leaving a hole that breaks A/V sync.
     let origin = clock::now();
     let mut pos: i64 = 0;
+    // Sessions that failed right away, one after the other, and the last code.
+    let (mut failures, mut last) = (0, None);
     while !stop.load(Ordering::Relaxed) {
+        let started = clock::now();
         match session(&cfg, &ring, &stop, &problem, origin, &mut pos) {
             Ok(()) => break,
             Err(e) => {
-                log!("audio: session ended: {e}");
-                problem.lock().clear();
+                let code = e.code().0 as u32;
+                failures = if clock::now() - started < 10 * SECOND { failures + 1 } else { 0 };
+                if trouble::worth_logging(last, code, failures) {
+                    log!("audio: stopped, starting again in a second: {}", trouble::describe(&e));
+                }
+                last = Some(code);
+                // No sound at all, although every device may be fine.
+                let trouble = Trouble { part: Part::Encoder, code, device: String::new() };
+                set_problem(&problem, if failures >= trouble::TELL_AFTER { vec![trouble] } else { Vec::new() });
                 for _ in 0..10 {
                     if stop.load(Ordering::Relaxed) {
                         break;
@@ -655,7 +753,7 @@ fn default_device(kind: Kind) -> Option<String> {
 /// start and exit.
 struct Sources {
     list: Vec<Source>,
-    /// Sources that failed to open, so each failure is only logged once.
+    /// Apps that failed to open; they aren't tried again.
     failed: Vec<Kind>,
     /// When to try the system and mic devices again, and why they failed.
     retry: Vec<Retry>,
@@ -665,8 +763,8 @@ struct Retry {
     kind: Kind,
     attempts: u32,
     next: i64,
-    /// Another app has the device locked (AUDCLNT_E_DEVICE_IN_USE).
-    in_use: bool,
+    code: u32,
+    device: String,
 }
 
 /// Wait before the next try: 1, 2, 5, 15, then every 30 seconds. Retrying
@@ -680,42 +778,53 @@ impl Sources {
     fn open(&mut self, kind: Kind, cfg: &AudioConfig) {
         match Source::open(kind, cfg) {
             Ok(s) => {
-                log!("audio: opened {}", kind.describe());
+                match self.retry.iter().find(|r| r.kind == kind) {
+                    Some(r) => log!("audio: opened {} on try {}", kind.describe(), r.attempts + 2),
+                    None => log!("audio: opened {}", kind.describe()),
+                }
                 self.failed.retain(|&k| k != kind);
                 self.retry.retain(|r| r.kind != kind);
                 self.list.push(s);
             }
-            Err(e) => {
-                if !self.failed.contains(&kind) {
-                    log!("audio: couldn't open {}: {e}", kind.describe());
+            Err((device, step, e)) => {
+                let code = e.code().0 as u32;
+                let on = if device.is_empty() { String::new() } else { format!(" (\"{device}\")") };
+                if matches!(kind, Kind::App { .. }) {
+                    // Tried once per process.
+                    log!("audio: couldn't open {}, {step} failed: {}", kind.describe(), trouble::describe(&e));
                     self.failed.push(kind);
+                    return;
                 }
-                if !matches!(kind, Kind::App { .. }) {
-                    let attempts = self.retry.iter().find(|r| r.kind == kind).map_or(0, |r| r.attempts + 1);
-                    self.retry.retain(|r| r.kind != kind);
-                    self.retry.push(Retry {
-                        kind,
-                        attempts,
-                        next: clock::now() + backoff(attempts),
-                        in_use: e.code() == AUDCLNT_E_DEVICE_IN_USE,
-                    });
+                let before = self.retry.iter().position(|r| r.kind == kind).map(|i| self.retry.remove(i));
+                let attempts = before.as_ref().map_or(0, |r| r.attempts + 1);
+                let wait = backoff(attempts);
+                if trouble::worth_logging(before.map(|r| r.code), code, attempts) {
+                    log!(
+                        "audio: couldn't open {}{on}, {step} failed: {}. Try {}, the next in {} s",
+                        kind.describe(),
+                        trouble::describe(&e),
+                        attempts + 1,
+                        wait / SECOND
+                    );
                 }
+                if attempts == trouble::TELL_AFTER {
+                    // Not on this thread: a stuck driver would hold up the
+                    // devices that work.
+                    crate::rt::thread::spawn("audio-report", log_devices);
+                }
+                self.retry.push(Retry { kind, attempts, next: clock::now() + wait, code, device });
             }
         }
     }
 
-    /// One line for the tray tooltip about the devices we can't open, or empty.
-    fn problem(&self) -> String {
-        let name = |k: Kind| if k == Kind::Mic { "mic" } else { "output" };
-        // The first tries often fail while apps are still starting up and
-        // then work, so only speak up once it keeps failing.
-        let stuck: Vec<&Retry> = self.retry.iter().filter(|r| r.attempts >= 2).collect();
-        let names: Vec<&str> = stuck.iter().map(|r| name(r.kind)).collect();
-        if names.is_empty() {
-            return String::new();
+    /// The devices that keep failing to open.
+    fn problem(&self) -> Vec<Trouble> {
+        let mut stuck: Vec<Trouble> = Vec::new();
+        for (kind, part) in [(Kind::System, Part::Output), (Kind::Mic, Part::Mic)] {
+            let failing = self.retry.iter().filter(|r| r.kind == kind && r.attempts >= trouble::TELL_AFTER);
+            stuck.extend(failing.map(|r| Trouble { part, code: r.code, device: r.device.clone() }));
         }
-        let why = if stuck.iter().any(|r| r.in_use) { "locked by another app" } else { "won't open (see log)" };
-        format!("Audio error: {} {why}", names.join(" and "))
+        stuck
     }
 
     /// `changed`: Windows reported a device change since the last call.
@@ -785,12 +894,13 @@ fn session(
     cfg: &AudioConfig,
     ring: &Mutex<Ring>,
     stop: &AtomicBool,
-    problem: &Mutex<String>,
+    problem: &Mutex<Vec<Trouble>>,
     origin: i64,
     pos: &mut i64,
 ) -> Result<()> {
     let tracks = cfg.tracks();
-    let mut encoders = tracks.iter().map(|_| AacEncoder::new()).collect::<Result<Vec<_>>>()?;
+    let encoders = tracks.iter().map(|_| AacEncoder::new()).collect::<Result<Vec<_>>>();
+    let mut encoders = encoders.inspect_err(|_| log!("audio: couldn't set up Windows' AAC encoder"))?;
     let mut sources = Sources { list: Vec::new(), failed: Vec::new(), retry: Vec::new() };
     // Windows tells us when devices come and go. If that's unavailable, fall
     // back to checking every second.
@@ -813,18 +923,23 @@ fn session(
         for s in sources.list.iter_mut() {
             if let Err(e) = s.read(origin) {
                 if e.code() == AUDCLNT_E_DEVICE_INVALIDATED {
-                    log!("audio: {} went away", s.kind.describe());
+                    log!("audio: {} went away: {}", s.kind.describe(), trouble::describe(&e));
                     s.lost = true;
                 } else {
+                    log!("audio: reading {} failed", s.kind.describe());
                     return Err(e);
                 }
             }
+            s.health.report(s.kind);
         }
 
         let now = clock::now();
         if now - last_device_check > SECOND {
             last_device_check = now;
             let (changed, settled) = device_events(now);
+            if changed {
+                log!("audio: Windows reported a device change");
+            }
             sources.update_devices(cfg, changed || watch.is_none(), settled);
             set_problem(problem, sources.problem());
         }
@@ -863,16 +978,51 @@ fn session(
     Ok(())
 }
 
-fn set_problem(problem: &Mutex<String>, text: String) {
+fn set_problem(problem: &Mutex<Vec<Trouble>>, now: Vec<Trouble>) {
     let mut current = problem.lock();
-    if *current != text {
-        *current = text;
+    if *current != now {
+        *current = now;
     }
 }
 
 /// How long a burst of device events has to stay quiet before we react.
 /// Voicemeeter and friends fire dozens while they start up.
 const SETTLE: i64 = SECOND * 3 / 2;
+
+/// Every audio device and the apps using sound, to go with an error. One of
+/// them may be what holds the device.
+fn log_devices() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        for (what, flow) in [("output", eRender), ("microphone", eCapture)] {
+            let list = enumerator().and_then(|e| {
+                let default = e.GetDefaultAudioEndpoint(flow, eConsole).map(|d| device_id(&d)).unwrap_or_default();
+                Ok((e.EnumAudioEndpoints(flow, DEVICE_STATE(DEVICE_STATEMASK_ALL))?, default))
+            });
+            let (list, default) = match list {
+                Ok(l) => l,
+                Err(e) => {
+                    log!("audio: can't list the {what}s: {}", trouble::describe(&e));
+                    continue;
+                }
+            };
+            for i in 0..list.GetCount().unwrap_or(0) {
+                let Ok(d) = list.Item(i) else { continue };
+                let state = match d.GetState().unwrap_or_default() {
+                    DEVICE_STATE_ACTIVE => "ready",
+                    DEVICE_STATE_DISABLED => "turned off in Windows",
+                    DEVICE_STATE_UNPLUGGED => "unplugged",
+                    // Old drivers leave dozens of these behind.
+                    _ => continue,
+                };
+                let is_default = if device_id(&d) == default { ", the default" } else { "" };
+                log!("audio:   {what} \"{}\": {state}{is_default}", device_name(&d));
+            }
+        }
+        log!("audio:   apps using sound: {}", apps_with_audio().join(", "));
+        CoUninitialize();
+    }
+}
 
 /// (a device change is due for handling, no change is still in flight)
 fn device_events(now: i64) -> (bool, bool) {
@@ -1019,15 +1169,19 @@ mod tests {
 
     #[test]
     fn reports_locked_devices_only_once_they_keep_failing() {
-        let retry = |kind, attempts, in_use| Retry { kind, attempts, next: 0, in_use };
+        let retry = |kind, attempts, in_use: bool| {
+            let code = if in_use { AUDCLNT_E_DEVICE_IN_USE } else { windows::Win32::Foundation::E_FAIL };
+            Retry { kind, attempts, next: 0, code: code.0 as u32, device: "Headset".into() }
+        };
         let mut sources = Sources { list: Vec::new(), failed: Vec::new(), retry: vec![retry(Kind::System, 1, true)] };
-        assert_eq!(sources.problem(), "");
+        let line = |s: &Sources| trouble::line(&s.problem());
+        assert_eq!(line(&sources), "");
         sources.retry = vec![retry(Kind::System, 2, true)];
-        assert_eq!(sources.problem(), "Audio error: output locked by another app");
+        assert_eq!(line(&sources), "Audio error: output locked by another app");
         sources.retry = vec![retry(Kind::System, 3, true), retry(Kind::Mic, 2, false)];
-        assert_eq!(sources.problem(), "Audio error: output and mic locked by another app");
+        assert_eq!(line(&sources), "Audio error: output locked by another app, mic won't open (0x80004005)");
         sources.retry = vec![retry(Kind::Mic, 5, false)];
-        assert_eq!(sources.problem(), "Audio error: mic won't open (see log)");
+        assert_eq!(line(&sources), "Audio error: mic won't open (0x80004005)");
     }
 
     #[test]

@@ -183,15 +183,25 @@ impl Editor {
         self.player.seek(self.playhead);
     }
 
+    /// How wide the pictures are made, in device pixels.
+    pub fn set_picture_width(&mut self, width: u32) {
+        self.player.set_width(width);
+        if !self.playing {
+            self.player.seek(self.playhead);
+        }
+    }
+
     pub fn pause(&mut self) {
         self.playing = false;
         self.player.hush();
     }
 
     pub fn toggle_play(&mut self) {
-        if self.playing {
-            return self.pause();
-        }
+        if self.playing { self.pause() } else { self.play_on() }
+    }
+
+    /// Play from the playhead, or from the start if it's at the end.
+    fn play_on(&mut self) {
         if self.player.broken() {
             return;
         }
@@ -276,8 +286,11 @@ impl Editor {
         }
     }
 
+    /// The mouse button went up. Skipping somewhere plays from there.
     pub fn release(&mut self) {
-        self.drag = None;
+        if let Some((Grab::Playhead, _)) = self.drag.take() {
+            self.play_on();
+        }
         self.volume_drag = None;
     }
 

@@ -182,6 +182,12 @@ impl PirouetteApp {
         cx.notify();
     }
 
+    /// The settings, with their Audio part in view.
+    pub fn show_audio_settings(&mut self, cx: &mut Context<Self>) {
+        self.show_settings(cx);
+        self.settings_scroll.scroll_to_top_of_item(crate::view_settings::AUDIO_AT);
+    }
+
     /// Displays and audio devices come and go, so ask each time they're shown.
     pub fn ask_devices(&self) {
         jobs::spawn(&self.tx, "devices", |tx| {

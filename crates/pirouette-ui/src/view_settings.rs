@@ -52,6 +52,9 @@ const LIST_ROW: f32 = 32.0;
 const LIST_PAD: f32 = 5.0;
 const LIST_MAX: f32 = 330.0;
 
+/// Which of the page's children starts the Audio part.
+pub const AUDIO_AT: usize = 12;
+
 impl PirouetteApp {
     pub fn render_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = self.narrow;
@@ -103,7 +106,7 @@ impl PirouetteApp {
                 cx,
             ));
 
-        page = page.child(group("Audio", RESTARTS));
+        page = page.child(group("Audio", RESTARTS)); // `AUDIO_AT`
         page = page.child(self.device_row(Pick::Output, "system_audio", "System audio", "Everything you hear.", now, cx));
         page = page.child(self.device_row(Pick::Microphone, "microphone", "Microphone", "", now, cx));
         if self.config.microphone {
@@ -129,7 +132,7 @@ impl PirouetteApp {
             .child(self.pick_row(
                 Pick::CompressSize,
                 "Compress to",
-                "The size Compress stays under. For small sizes and long clips, the picture gets smaller too, to stay clean.",
+                "The size Compress stays under. The sound stays as recorded, the picture loses some detail to fit. Trimming loses nothing.",
                 cx,
             ))
             .child(self.sound_row(now, cx))

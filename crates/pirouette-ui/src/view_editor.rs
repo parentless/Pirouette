@@ -19,6 +19,7 @@ use crate::theme::*;
 use pirouette_core::sound::{self, Lane, MAX_PERCENT};
 use crate::timeline::{self, Grab};
 use crate::view::{FOOT_H, TOP_H, foot};
+use crate::view_side::Tip;
 use crate::widgets::{self, Look, Tnum, action, kbd};
 
 const PAD: f32 = 26.0;
@@ -155,7 +156,15 @@ impl PirouetteApp {
         cx.notify();
     }
 
-    fn toggle_editor_play(&mut self, cx: &mut Context<Self>) {
+    /// A click on the picture pauses or plays, a double click fills the screen.
+    pub fn click_picture(&mut self, ev: &gpui::ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_editor_play(cx);
+        if ev.click_count() == 2 {
+            self.toggle_full(window, cx);
+        }
+    }
+
+    pub fn toggle_editor_play(&mut self, cx: &mut Context<Self>) {
         if let Some(e) = self.editor.as_mut() {
             e.toggle_play();
         }
@@ -278,7 +287,7 @@ impl PirouetteApp {
             timeline::time_to_frac(e.end, dur),
             timeline::time_to_frac(e.playhead, dur),
         );
-        let (fits, limit) = (self.fits(e.est_size()), self.limit());
+        let fits = self.fits(e.est_size());
 
         // ------------------------------------------------------ preview
         // The clip's own shape, as large as the window allows.
@@ -304,7 +313,7 @@ impl PirouetteApp {
             .overflow_hidden()
             .bg(c(if e.frame.is_some() { 0x000000 } else { FIELD }))
             .when(ready, |d| d.cursor_pointer())
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_editor_play(cx)));
+            .on_click(cx.listener(|this, ev: &gpui::ClickEvent, window, cx| this.click_picture(ev, window, cx)));
         match e.frame.clone() {
             None => view = view.child(crate::widgets::missing_media(44.)),
             Some(f) => {
@@ -352,10 +361,11 @@ impl PirouetteApp {
                     .child(div().font_weight(FontWeight::MEDIUM).text_color(c(TEXT)).child(fmt::time_tenths(e.playhead)))
                     .child(format!("/ {}", fmt::time_tenths(dur))),
             )
+            .child(div().flex_1())
             .when(!narrow, |d| {
                 d.child(
                     div()
-                        .ml_auto()
+                        .mr(px(14.))
                         .flex()
                         .items_center()
                         .gap(px(7.))
@@ -365,7 +375,22 @@ impl PirouetteApp {
                         .child(kbd("O"))
                         .child("set start and end"),
                 )
-            });
+            })
+            .child(
+                div()
+                    .id("ed-full")
+                    .flex_none()
+                    .size(px(34.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.))
+                    .bg(c(BTN2))
+                    .when(ready, |d| d.cursor_pointer().hover(|s| s.bg(c(BTN2_HOVER))).active(|s| s.bg(c(BTN2_PRESS))))
+                    .child(gfx::icon(Icon::Full, TEXT))
+                    .tooltip(|_, cx| cx.new(|_| Tip::note("Full screen (F)")).into())
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_full(window, cx))),
+            );
 
         // ------------------------------------------------------ timeline
         // Square at the bottom when lanes follow.
@@ -482,8 +507,7 @@ impl PirouetteApp {
             .child("Length")
             .child(value(fmt::time_tenths(e.len())))
             .child("· Size")
-            .child(value(fmt::size(e.est_size())))
-            .child(format!("({} {limit})", if fits { "fits" } else { "over" }));
+            .child(value(fmt::size(e.est_size())));
         let off = lanes.iter().any(|l| !l.on);
         let note = match (e.levels.changed(), off) {
             (true, true) => "The picture is kept as it is, only the sound is mixed again. Sounds that are off aren't saved.",
