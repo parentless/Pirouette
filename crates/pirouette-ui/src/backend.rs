@@ -11,9 +11,10 @@ use std::time::{Duration, SystemTime};
 
 use pirouette_core::clips::{ClipInfo, Stamp};
 use pirouette_core::discord::Plan;
-use pirouette_core::mp4::{Probe, TrimRange, TrimResult};
+use pirouette_core::mp4::{Movie, Probe, Sound, TrimRange, TrimResult};
 use pirouette_core::settings::{Config, RecorderStatus};
-pub use pirouette_media::{CompressJob, Rgba};
+use pirouette_core::sound::{Action, Levels};
+pub use pirouette_media::{CompressJob, Playback, Rgba};
 
 use crate::recorder::{Devices, Recorder};
 
@@ -156,16 +157,40 @@ pub fn probe(path: &Path) -> io::Result<Probe> {
     if is_demo() { demo::probe(path) } else { pirouette_core::mp4::probe(path) }
 }
 
-pub fn estimate_size(path: &Path, range: TrimRange) -> io::Result<u64> {
+/// `sounds`: what happens to each audio track.
+pub fn estimate_size(path: &Path, range: TrimRange, sounds: &[Action]) -> io::Result<u64> {
     if is_demo() {
         let p = demo::probe(path)?;
         return Ok((p.file_size as f64 * (range.end - range.start) / p.duration_secs) as u64);
     }
-    pirouette_core::mp4::estimate_size(path, range)
+    Movie::open(path)?.estimate_size_with(range, sounds)
 }
 
-pub fn trim(input: &Path, output: &Path, range: TrimRange) -> io::Result<TrimResult> {
-    if is_demo() { demo::trim(input, output, range) } else { pirouette_core::mp4::trim(input, output, range) }
+/// Lossless, except for sounds whose volume was changed.
+pub fn trim(input: &Path, output: &Path, range: TrimRange, levels: &Levels) -> Result<TrimResult, String> {
+    let text = |e: io::Error| e.to_string();
+    if is_demo() {
+        return demo::trim(input, output, range).map_err(text);
+    }
+    let movie = Movie::open(input).map_err(text)?;
+    let kept = movie.kept(range).map_err(text)?;
+    let sound = |action| match action {
+        Action::Copy => Ok(Sound::Copy),
+        Action::Drop => Ok(Sound::Drop),
+        Action::Mix(gains) => pirouette_media::mix(input, &gains, kept).map(Sound::New),
+    };
+    let sounds = levels.actions().into_iter().map(sound).collect::<Result<Vec<_>, String>>()?;
+    movie.trim_with(output, range, &sounds).map_err(text)
+}
+
+/// The clip's sound, for playing along with the preview.
+pub fn playback(path: &Path, tracks: Vec<usize>, length: f64, failed: impl Fn(String) + Send + 'static) -> Option<Playback> {
+    (!is_demo() && !tracks.is_empty()).then(|| Playback::open(path, tracks, length, failed))
+}
+
+/// How loud an audio track is over the clip (see `pirouette_media::peaks`).
+pub fn peaks(path: &Path, track: usize, duration: f64, n: usize, progress: &mut dyn FnMut(&[f32]) -> bool) -> Result<Vec<f32>, String> {
+    if is_demo() { Ok(demo::peaks(track, n)) } else { pirouette_media::peaks(path, track, duration, n, progress) }
 }
 
 pub fn thumbnail(path: &Path, max_width: u32) -> pirouette_media::Result<Rgba> {
@@ -325,13 +350,15 @@ mod demo {
     pub fn probe(path: &Path) -> io::Result<Probe> {
         let meta = std::fs::metadata(path)?;
         let d = duration(path);
+        let names: Vec<String> = ["All audio", "Microphone", "Voice chat", "Game"].map(String::from).into();
         Ok(Probe {
             duration_secs: d,
             width: 1920,
             height: 1080,
             fps: 60.0,
             keyframes: (0..d.floor() as usize).map(|i| i as f64).collect(),
-            audio_tracks: 1,
+            audio_tracks: names.len(),
+            audio_names: names,
             file_size: meta.len(),
         })
     }
@@ -343,6 +370,31 @@ mod demo {
         let size = (p.file_size as f64 * (r.end - start) / p.duration_secs) as u64;
         File::create(output)?.set_len(size)?;
         Ok(TrimResult { start, end: r.end, size })
+    }
+
+    /// Bursts for the game, phrases with silence between for the voices.
+    pub fn peaks(track: usize, n: usize) -> Vec<f32> {
+        let noise = |i: usize| {
+            let x = ((i + track * 900) as f32 * 127.1 + 311.7).sin() * 43758.547;
+            x - x.floor()
+        };
+        let bump = |t: f32, at: f32, w: f32| (-((t - at) / w).powi(2)).exp();
+        let phrases: &[(f32, f32)] = match track {
+            1 => &[(0.11, 0.15), (0.26, 0.33), (0.49, 0.58), (0.69, 0.73), (0.84, 0.89)],
+            _ => &[(0.04, 0.1), (0.16, 0.25), (0.34, 0.47), (0.6, 0.68), (0.74, 0.83), (0.9, 0.96)],
+        };
+        let level = |i: usize| {
+            let (t, r) = (i as f32 / n as f32, noise(i));
+            if track == 3 {
+                let bursts = 0.75 * bump(t, 0.3, 0.035) + 0.55 * bump(t, 0.44, 0.02) + 0.85 * bump(t, 0.63, 0.05);
+                return (0.16 + 0.12 * r + bursts * (0.45 + 0.55 * r)).min(1.0);
+            }
+            phrases.iter().find(|p| t > p.0 && t < p.1).map_or(0.004, |p| {
+                let edge = ((t - p.0) / 0.01).min((p.1 - t) / 0.015).min(1.0);
+                edge * (0.2 + 0.6 * r * (0.55 + 0.45 * (t * 170.0).sin()))
+            })
+        };
+        (0..n).map(level).collect()
     }
 
     fn rgb_at(g: u32, u: f32, v: f32, shift: f32) -> [u8; 4] {

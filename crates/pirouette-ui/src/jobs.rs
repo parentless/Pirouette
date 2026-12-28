@@ -7,14 +7,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use pirouette_core::discord::limit_bytes;
 use pirouette_core::mp4::TrimRange;
+use pirouette_core::sound::Levels;
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 
 use crate::backend::{self, CompressJob, PreviewHandle, Rgba};
+use crate::editor::Plan;
 use crate::msg::{Finished, Msg, SaveKind};
 use crate::platform;
 use crate::squeeze;
@@ -248,13 +250,45 @@ pub fn spawn_strip(tx: &Tx, ver: u64, path: PathBuf, duration: f64, n: usize, st
     });
 }
 
-pub fn spawn_estimator(tx: &Tx, ver: u64, path: PathBuf) -> Sender<(f64, f64)> {
+pub fn spawn_estimator(tx: &Tx, ver: u64, path: PathBuf) -> Sender<Plan> {
     let tx = tx.clone();
-    latest_worker(move |(start, end): (f64, f64)| {
-        if let Ok(size) = backend::estimate_size(&path, TrimRange { start, end }) {
-            let _ = tx.send(Msg::EditorEstimate { ver, start, end, size });
+    latest_worker(move |plan: Plan| {
+        let range = TrimRange { start: plan.start, end: plan.end };
+        if let Ok(size) = backend::estimate_size(&path, range, &plan.sounds) {
+            let _ = tx.send(Msg::EditorEstimate { ver, plan, size });
         }
     })
+}
+
+/// Points in a lane's picture of its sound. Enough for a wide window.
+const PEAKS: usize = 1024;
+
+/// Listens through `tracks` one after the other, for the lanes' pictures.
+pub fn spawn_peaks(tx: &Tx, ver: u64, path: PathBuf, tracks: Vec<usize>, duration: f64, stop: Arc<AtomicBool>) {
+    spawn(tx, "peaks", move |tx| {
+        for track in tracks {
+            let send = |peaks: &[f32]| {
+                let _ = tx.send(Msg::EditorPeaks { ver, track, peaks: Arc::new(peaks.to_vec()) });
+            };
+            // A long clip fills in from the left.
+            let mut sent = Instant::now();
+            let mut progress = |peaks: &[f32]| {
+                if sent.elapsed() > Duration::from_millis(250) {
+                    sent = Instant::now();
+                    send(peaks);
+                }
+                !stop.load(Ordering::Relaxed)
+            };
+            // Without it the lane works too, so an error isn't worth a toast.
+            // Playing or saving will say what's wrong.
+            if let Ok(peaks) = backend::peaks(&path, track, duration, PEAKS, &mut progress) {
+                send(&peaks);
+            }
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+        }
+    });
 }
 
 pub fn probe(tx: &Tx, ver: u64, path: PathBuf) {
@@ -265,41 +299,49 @@ pub fn probe(tx: &Tx, ver: u64, path: PathBuf) {
 }
 
 /// Trim next to the original ("<stem> (trim).mp4") or replace the original.
-pub fn save_trim(tx: &Tx, ver: u64, kind: SaveKind, path: PathBuf, range: TrimRange) {
+pub fn save_trim(tx: &Tx, ver: u64, kind: SaveKind, path: PathBuf, range: TrimRange, levels: Levels) {
     spawn(tx, "save", move |tx| {
         let result = match kind {
             SaveKind::Copy => {
                 let out = backend::unused_copy_path(&path, "trim");
-                backend::trim(&path, &out, range).map(|_| out).map_err(|e| format!("Trim failed: {e}"))
+                let saved = backend::trim(&path, &out, range, &levels);
+                saved.map(|_| out).map_err(|e| format!("Couldn't save: {e}"))
             }
-            _ => replace_original(&path, range),
+            _ => replace_original(&path, range, &levels),
         };
         let _ = tx.send(Msg::EditorSaved { ver, kind, result });
     });
 }
 
-fn replace_original(path: &Path, range: TrimRange) -> Result<PathBuf, String> {
+fn replace_original(path: &Path, range: TrimRange, levels: &Levels) -> Result<PathBuf, String> {
     let tmp = backend::temp_path(path);
-    if let Err(e) = backend::trim(path, &tmp, range) {
+    if let Err(e) = backend::trim(path, &tmp, range, levels) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Trim failed: {e}"));
+        return Err(format!("Couldn't save: {e}"));
     }
     if let Err(e) = platform::trash(path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("Couldn't remove the original: {e}"));
     }
     std::fs::rename(&tmp, path)
-        .map_err(|e| format!("The trimmed clip is at {} ({e})", tmp.display()))?;
+        .map_err(|e| format!("The new clip is at {} ({e})", tmp.display()))?;
     Ok(path.to_path_buf())
 }
 
 /// Trim to a scratch file, then run the compress flow on it. Progress and
 /// the result show on the original's card.
-pub fn trim_then_compress(tx: &Tx, path: PathBuf, range: TrimRange, limit_mb: u32, cancel: Arc<AtomicBool>) {
+pub fn trim_then_compress(
+    tx: &Tx,
+    path: PathBuf,
+    range: TrimRange,
+    levels: Levels,
+    limit_mb: u32,
+    cancel: Arc<AtomicBool>,
+) {
     let tx = tx.clone();
     let _ = thread::Builder::new().name("trim-compress".into()).spawn(move || {
         let tmp = backend::temp_path(&path);
-        let r = catch_unwind(AssertUnwindSafe(|| backend::trim(&path, &tmp, range)));
+        let r = catch_unwind(AssertUnwindSafe(|| backend::trim(&path, &tmp, range, &levels)));
         match r {
             Ok(Ok(t)) => {
                 let req = CompressReq {

@@ -7,6 +7,7 @@ pub mod clips;
 pub mod discord;
 pub mod mp4;
 pub mod settings;
+pub mod sound;
 
 pub use clips::ClipInfo;
 pub use mp4::{Probe, TrimRange};

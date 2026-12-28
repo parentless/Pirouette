@@ -31,6 +31,7 @@ mod view_clips;
 mod view_editor;
 mod view_settings;
 mod view_side;
+mod wave;
 mod widgets;
 
 use std::borrow::Cow;
@@ -79,12 +80,16 @@ pub fn run(recorder: Recorder) {
         let screen = cx.primary_display().map_or(size(px(1920.), px(1080.)), |d| d.bounds().size);
         let room = size(screen.width - px(40.), screen.height - px(80.));
         let mut bounds = Bounds::centered(None, size(px(1120.), px(760.)).min(&room), cx);
-        // Demo only: park the window at x,y so a stray pointer doesn't hover it while screenshotting.
-        if let Some((x, y)) = std::env::var("PIROUETTE_DEMO_POS").ok().and_then(|v| {
-            let (a, b) = v.split_once(',')?;
-            Some((a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?))
-        }) {
+        // Demo only, "x,y" or "x,y,w,h": park the window so a stray pointer
+        // doesn't hover it while screenshotting, or try another size.
+        let place: Vec<f32> = std::env::var("PIROUETTE_DEMO_POS")
+            .map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect())
+            .unwrap_or_default();
+        if let [x, y, ref dims @ ..] = place[..] {
             bounds.origin = gpui::point(px(x), px(y));
+            if let [w, h] = *dims {
+                bounds.size = size(px(w), px(h));
+            }
         }
         let opened = cx.open_window(
             WindowOptions {

@@ -40,15 +40,17 @@ The shortcuts and the replay length (15 seconds to 20 minutes) can be changed in
 > [!NOTE]
 > Pirouette is young and has only run on a few PCs. Its effect on game performance hasn't been measured yet either. If something breaks, please [open an issue](../../issues) and attach `%APPDATA%\pirouette\pirouette.log`.
 
-## Trim without losing quality
+## Trim it, mix it
 
 <p align="center">
-  <img src="docs/editor.webp" alt="The trim editor: a preview, a timeline with a selected part and the size of the result" width="860">
+  <img src="docs/editor.webp" alt="The editor: a preview, a timeline with a selected part, and below it a lane with a volume for the game, voice chat and microphone" width="860">
 </p>
 
 Drag the two handles, or press <kbd>I</kbd> and <kbd>O</kbd> while it plays. The size of the result updates as you go. **Save** replaces the clip and **Save as copy** keeps both.
 
-Nothing is re-encoded, so a trim is quick and looks exactly like the original. In return, the start snaps back to the nearest keyframe before it, about one a second. The preview has no sound yet; the saved clip does.
+The picture is never re-encoded, so saving is quick and looks exactly like the original. In return, the start snaps back to the nearest keyframe before it, about one a second.
+
+**Every sound gets a lane.** Turn the game down, your friends up, or your microphone off, and hear it while the clip plays. Sounds that are off aren't left in the saved file. Clips from before, and clips with a single track, have one lane for everything. For one lane each, turn on **Separate tracks** in the settings, and on Windows 11 add apps like your game or Discord.
 
 ## Right-click, done
 

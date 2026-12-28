@@ -247,9 +247,12 @@ impl Render for PirouetteApp {
 impl PirouetteApp {
     fn on_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
         if let Some(e) = self.editor.as_mut() {
-            if e.drag.is_some() {
+            if e.drag.is_some() || e.volume_drag.is_some() {
                 if ev.pressed_button != Some(MouseButton::Left) {
                     e.release();
+                } else if let Some(i) = e.volume_drag {
+                    let b = e.sliders[i].get();
+                    e.set_volume(i, f32::from(ev.position.x - b.origin.x), f32::from(b.size.width));
                 } else {
                     let b = e.bounds.get();
                     e.drag_to(f32::from(ev.position.x - b.origin.x), f32::from(b.size.width));
@@ -261,7 +264,7 @@ impl PirouetteApp {
 
     fn on_up(&mut self, cx: &mut Context<Self>) {
         if let Some(e) = self.editor.as_mut() {
-            if e.drag.is_some() {
+            if e.drag.is_some() || e.volume_drag.is_some() {
                 e.release();
                 cx.notify();
             }
@@ -703,6 +706,58 @@ mod window_tests {
             app.remove_track(0, cx);
         });
         assert_eq!(tracks(cx), ["Spotify: Spotify.exe"]);
+    }
+
+    #[gpui::test]
+    fn sounds_are_turned_down_and_off_with_the_mouse(cx: &mut TestAppContext) {
+        crate::backend::use_demo();
+        let (app, cx) = cx.add_window_view(|window, cx| PirouetteApp::new(window, cx));
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        app.update(cx, |app, cx| {
+            let mut clip = crate::library::tests::clip("cs2");
+            clip.path = path.clone();
+            app.clips = vec![clip];
+            app.open_editor(&path, cx);
+            app.editor.as_mut().unwrap().on_probe(crate::backend::probe(&path).unwrap());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let voice = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                let lane = &app.read(cx).editor.as_ref().unwrap().levels.lanes[1];
+                (lane.percent, lane.on)
+            })
+        };
+        let slider = cx.update(|_, cx| app.read(cx).editor.as_ref().unwrap().sliders[1].get());
+        assert!(slider.size.width > px(60.), "{slider:?}");
+        let at = |frac: f32| point(slider.origin.x + slider.size.width * frac, slider.center().y);
+        cx.simulate_mouse_down(at(0.5), MouseButton::Left, Default::default());
+        assert_eq!(voice(cx), (75, true));
+        // Dragged past its end, and up into the video.
+        cx.simulate_mouse_move(at(1.4) - point(px(0.), px(200.)), MouseButton::Left, Default::default());
+        assert_eq!(voice(cx), (150, true));
+        cx.simulate_mouse_move(at(0.2), MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(at(0.2), MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(at(0.9), None, Default::default());
+        assert_eq!(voice(cx), (30, true));
+        // The button right of it, off and on.
+        let button = point(slider.right() + px(5. + 9. + 13.), slider.center().y - px(8.));
+        cx.simulate_click(button, Default::default());
+        assert_eq!(voice(cx), (30, false));
+        cx.simulate_click(button, Default::default());
+        assert_eq!(voice(cx), (30, true));
+        // A double click puts it back.
+        cx.simulate_event(MouseDownEvent { button: MouseButton::Left, position: at(0.2), click_count: 2, ..Default::default() });
+        assert_eq!(voice(cx), (100, true));
+        // The lanes move the playhead too, like the strip.
+        let lane = cx.update(|_, cx| app.read(cx).editor.as_ref().unwrap().bounds.get());
+        assert_eq!(lane.size.height, px(62. + 3. * 52.));
+        cx.simulate_click(point(lane.center().x, lane.bottom() - px(20.)), Default::default());
+        let (head, length) = cx.update(|_, cx| {
+            let e = app.read(cx).editor.as_ref().unwrap();
+            (e.playhead, e.duration)
+        });
+        assert!((head - length / 2.0).abs() < 0.1, "{head} of {length}");
     }
 
     #[gpui::test]

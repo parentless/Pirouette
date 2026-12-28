@@ -4,6 +4,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+use pirouette_core::mp4::{Aac, TrimRange};
+use pirouette_core::sound::Gain;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+mod mix;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod pure;
 #[cfg(windows)]
@@ -33,8 +38,8 @@ pub fn thumbnail(path: &Path, max_width: u32) -> Result<Rgba> {
 }
 
 /// Frame-accurate preview for the editor. Seeking decodes from the previous
-/// keyframe; `next_frame` just keeps reading (used to "play" in real time,
-/// silently).
+/// keyframe; `next_frame` just keeps reading (used to "play" in real time;
+/// the sound is `Playback`'s).
 pub struct Preview {
     #[cfg(windows)]
     inner: win::reader::VideoReader,
@@ -104,5 +109,74 @@ pub fn compress(job: &CompressJob, progress: &dyn Fn(f32), cancel: &AtomicBool) 
     {
         let _ = (job, progress, cancel);
         Err("Windows only".into())
+    }
+}
+
+/// These audio tracks of a clip at these volumes as one, from exactly `start`
+/// to `end`.
+pub fn mix(path: &Path, gains: &[Gain], range: TrimRange) -> Result<Aac> {
+    #[cfg(windows)]
+    return win::sound::mix(path, gains, range);
+    #[cfg(not(windows))]
+    {
+        let _ = (path, gains, range);
+        Err("Windows only".into())
+    }
+}
+
+/// How loud an audio track is in each of `buckets` equal parts of the clip,
+/// 0 to 1. `progress` gets what's there so far after each part, and stops it by
+/// returning false.
+pub fn peaks(
+    path: &Path,
+    track: usize,
+    duration: f64,
+    buckets: usize,
+    progress: &mut dyn FnMut(&[f32]) -> bool,
+) -> Result<Vec<f32>> {
+    #[cfg(windows)]
+    return win::sound::peaks(path, track, duration, buckets, progress);
+    #[cfg(not(windows))]
+    {
+        let _ = (path, track, duration, buckets, progress);
+        Err("Windows only".into())
+    }
+}
+
+/// Plays a clip's sound along with a picture that something else shows. Has a
+/// thread of its own, and opens nothing until it's first played.
+pub struct Playback {
+    #[cfg(windows)]
+    inner: win::sound::Playback,
+}
+
+impl Playback {
+    /// `tracks`: all that will ever be heard. `failed` is told once each time
+    /// the sound can't be played.
+    pub fn open(path: &Path, tracks: Vec<usize>, length: f64, failed: impl Fn(String) + Send + 'static) -> Self {
+        #[cfg(windows)]
+        return Self { inner: win::sound::Playback::open(path, tracks, length, failed) };
+        #[cfg(not(windows))]
+        {
+            let _ = (path, tracks, length, failed);
+            Self {}
+        }
+    }
+
+    /// Call at every refresh with the clip time on screen this instant, and
+    /// with None to stop.
+    pub fn follow(&self, at: Option<f64>) {
+        #[cfg(windows)]
+        self.inner.follow(at);
+        #[cfg(not(windows))]
+        let _ = at;
+    }
+
+    /// Tracks that aren't mentioned are silent.
+    pub fn set_gains(&self, gains: Vec<Gain>) {
+        #[cfg(windows)]
+        self.inner.set_gains(gains);
+        #[cfg(not(windows))]
+        let _ = gains;
     }
 }

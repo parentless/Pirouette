@@ -112,7 +112,7 @@ impl PirouetteApp {
         page = page.child(self.switch_row(
             "separate_audio_tracks",
             "Separate tracks",
-            "Also saves each source on a track of its own, for video editors. The first track always has everything.",
+            "Also saves each source on a track of its own, so the editor can turn it down or off. The first track always has everything.",
             now,
             cx,
         ));

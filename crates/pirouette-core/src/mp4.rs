@@ -12,6 +12,8 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use crate::sound::Action;
+
 #[derive(Clone, Debug)]
 pub struct Probe {
     pub duration_secs: f64,
@@ -21,6 +23,8 @@ pub struct Probe {
     /// Keyframe times in seconds, ascending. A trim can only START on these.
     pub keyframes: Vec<f64>,
     pub audio_tracks: usize,
+    /// What the audio tracks are called, in order.
+    pub audio_names: Vec<String>,
     pub file_size: u64,
 }
 
@@ -57,6 +61,30 @@ pub fn snap_start(keyframes: &[f64], t: f64) -> f64 {
 pub fn trim(input: &Path, output: &Path, range: TrimRange) -> io::Result<TrimResult> {
     Movie::open(input)?.trim(output, range)
 }
+
+/// What a trim does with one of the file's audio tracks.
+#[derive(Clone, Debug, Default)]
+pub enum Sound {
+    #[default]
+    Copy,
+    Drop,
+    /// Put this in its place. It has to be as long as what `kept` says.
+    New(Aac),
+}
+
+/// Newly encoded sound: AAC-LC, 48 kHz, stereo.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Aac {
+    /// Raw frames of 1024 samples.
+    pub packets: Vec<Vec<u8>>,
+    /// Samples the encoder put in front of the sound.
+    pub delay: u32,
+}
+
+pub const AAC_RATE: u32 = 48_000;
+pub const AAC_FRAME: u32 = 1024;
+/// Bits per second new sound is encoded with, the same as when recording.
+pub const AAC_BITRATE: u32 = 192_000;
 
 /// Cheap estimate of the trimmed file's size from the sample tables
 /// (sum of sample sizes in range), for the editor's live "≈ 92 MB" readout.
@@ -244,7 +272,8 @@ struct Track {
     lang: u16,
     /// Payload of the hdlr box (carries the track name).
     hdlr: Vec<u8>,
-    /// The whole stsd box, copied verbatim into trimmed output.
+    /// The whole stsd box, copied verbatim into trimmed output (except for
+    /// sound that's new).
     stsd: Vec<u8>,
     /// Seconds the track's media is shifted later by leading empty edits.
     delay: f64,
@@ -501,6 +530,12 @@ impl Track {
         Ok(out)
     }
 
+    fn name(&self) -> String {
+        let text = self.hdlr.get(24..).unwrap_or_default();
+        let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+        String::from_utf8_lossy(&text[..end]).into_owned()
+    }
+
     /// Presentation time in seconds on the file's own clock.
     fn pres(&self, s: &Sample) -> f64 {
         let ticks = s.dts as i128 + s.cts as i128 - self.media_time as i128;
@@ -591,18 +626,43 @@ impl Movie {
             fps: fps as f32,
             keyframes,
             audio_tracks: self.audio.len(),
+            audio_names: self.audio.iter().map(Track::name).collect(),
             file_size: self.file_size,
         })
     }
 
     pub fn estimate_size(&self, range: TrimRange) -> io::Result<u64> {
+        self.estimate_size_with(range, &[])
+    }
+
+    /// The size with other sound: what to do with each audio track, in order.
+    /// Tracks beyond the list are copied.
+    pub fn estimate_size_with(&self, range: TrimRange, sounds: &[Action]) -> io::Result<u64> {
         let vt = self.video_timeline()?;
         let plan = self.plan(&vt, range)?;
         let mut total: u64 = vt.samples[plan.video.clone()].iter().map(|s| s.size as u64).sum();
-        for a in &plan.audio {
+        for a in plan.audio.iter().filter(|a| matches!(sounds.get(a.track), None | Some(Action::Copy))) {
             total += a.samples[a.range.clone()].iter().map(|s| s.size as u64).sum::<u64>();
         }
-        Ok(total)
+        let new = sounds.iter().filter(|s| matches!(s, Action::Mix(_))).count() as f64;
+        Ok(total + (new * (plan.ve - plan.vs) * AAC_BITRATE as f64 / 8.0) as u64)
+    }
+
+    /// What a trim to `range` really keeps, on the preview's clock.
+    pub fn kept(&self, range: TrimRange) -> io::Result<TrimRange> {
+        let plan = self.plan(&self.video_timeline()?, range)?;
+        Ok(TrimRange { start: plan.vs, end: plan.ve })
+    }
+
+    /// The packets of an audio track (0 = the first).
+    pub fn sound(&self, track: usize) -> io::Result<SoundTrack> {
+        let t = self.audio.get(track).ok_or_else(|| bad("no such audio track"))?;
+        let (config, channels) = aac_config(&t.stsd)?;
+        let origin = self.video_timeline()?.origin;
+        let samples = t.samples()?;
+        let times = samples.iter().map(|s| t.pres(s) - origin).collect();
+        let src = SourceReader::new(File::open(&self.path)?, self.file_size);
+        Ok(SoundTrack { config, rate: t.timescale, channels, times, samples, src })
     }
 
     /// Decide which samples of which tracks belong to `range`.
@@ -667,6 +727,12 @@ impl Movie {
 
     /// Lossless trim into `output` (see [`trim`]).
     pub fn trim(&self, output: &Path, range: TrimRange) -> io::Result<TrimResult> {
+        self.trim_with(output, range, &[])
+    }
+
+    /// A trim with other sound: what goes in the place of each audio track, in
+    /// order. Tracks beyond the list are copied, and so is the picture, always.
+    pub fn trim_with(&self, output: &Path, range: TrimRange, sounds: &[Sound]) -> io::Result<TrimResult> {
         if let (Ok(a), Ok(b)) = (output.canonicalize(), self.path.canonicalize()) {
             if a == b {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "output must differ from input"));
@@ -674,14 +740,14 @@ impl Movie {
         }
         let vt = self.video_timeline()?;
         let plan = self.plan(&vt, range)?;
-        let result = self.write_trimmed(&vt, &plan, output);
+        let result = self.write_trimmed(&vt, &plan, output, sounds);
         if result.is_err() {
             let _ = std::fs::remove_file(output);
         }
         result
     }
 
-    fn write_trimmed(&self, vt: &VideoTimeline, plan: &Plan, output: &Path) -> io::Result<TrimResult> {
+    fn write_trimmed(&self, vt: &VideoTimeline, plan: &Plan, output: &Path, sounds: &[Sound]) -> io::Result<TrimResult> {
         let ms = |secs: f64| (secs * OUT_MOVIE_TS as f64).round().max(0.0) as u64;
         let vts = self.video.timescale as f64;
 
@@ -697,10 +763,19 @@ impl Movie {
             edits: vec![(video_dur, first_off)],
             sort_keys: vsamples.iter().map(|s| s.dts.saturating_sub(dts0) as f64 / vts).collect(),
             offsets: Vec::new(),
+            new: None,
         });
-        for a in &plan.audio {
-            let t = &self.audio[a.track];
-            let ts = t.timescale as f64;
+        let new_stsd = aac_stsd();
+        for (i, t) in self.audio.iter().enumerate() {
+            match sounds.get(i) {
+                None | Some(Sound::Copy) => {}
+                Some(Sound::Drop) => continue,
+                Some(Sound::New(aac)) => {
+                    out.push(OutTrack::encoded(t, aac, &new_stsd, ms(plan.ve - plan.vs)));
+                    continue;
+                }
+            }
+            let Some(a) = plan.audio.iter().find(|a| a.track == i) else { continue };
             let kept = &a.samples[a.range.clone()];
             let d0 = kept[0].dts;
             let mut edits = Vec::new();
@@ -717,8 +792,8 @@ impl Movie {
                     .map(|s| (t.pres(s) - vt.origin) - a.window_start)
                     .collect(),
                 offsets: Vec::new(),
+                new: None,
             });
-            let _ = ts;
         }
 
         // Interleave by time like the recorder does (video in decode order).
@@ -759,7 +834,10 @@ impl Movie {
         let mut src = SourceReader::new(File::open(&self.path)?, self.file_size);
         for &(_, ti, si) in &order {
             let s = &out[ti].samples[si];
-            src.copy(s.offset, s.size as usize, &mut w)?;
+            match &out[ti].new {
+                Some(new) => w.write_all(&new.packets[si])?,
+                None => src.copy(s.offset, s.size as usize, &mut w)?,
+            }
         }
         w.flush()?;
         Ok(TrimResult { start: plan.vs, end: plan.ve, size: base + payload })
@@ -794,15 +872,170 @@ struct OutTrack<'a> {
     edits: Vec<(u64, i64)>,
     sort_keys: Vec<f64>,
     offsets: Vec<u64>,
+    /// Sound that isn't from the file. `src` still names the track.
+    new: Option<NewSound<'a>>,
 }
 
-impl OutTrack<'_> {
+#[derive(Clone, Copy)]
+struct NewSound<'a> {
+    packets: &'a [Vec<u8>],
+    stsd: &'a [u8],
+}
+
+impl<'a> OutTrack<'a> {
+    /// `aac` in the place of `src`, playing for `duration` (movie ticks).
+    fn encoded(src: &'a Track, aac: &'a Aac, stsd: &'a [u8], duration: u64) -> Self {
+        let sample = |(i, p): (usize, &Vec<u8>)| Sample {
+            size: p.len() as u32,
+            offset: 0,
+            dts: i as u64 * AAC_FRAME as u64,
+            delta: AAC_FRAME,
+            cts: 0,
+            sync: true,
+        };
+        let samples: Vec<Sample> = aac.packets.iter().enumerate().map(sample).collect();
+        Self {
+            src,
+            sort_keys: samples.iter().map(|s| (s.dts as f64 - aac.delay as f64) / AAC_RATE as f64).collect(),
+            samples,
+            edits: vec![(duration, aac.delay as i64)],
+            offsets: Vec::new(),
+            new: Some(NewSound { packets: &aac.packets, stsd }),
+        }
+    }
+
+    fn timescale(&self) -> u32 {
+        if self.new.is_some() { AAC_RATE } else { self.src.timescale }
+    }
+
+    fn stsd(&self) -> &[u8] {
+        self.new.map_or(&self.src.stsd, |n| n.stsd)
+    }
+
     fn media_duration(&self) -> u64 {
         self.samples.iter().map(|s| s.delta as u64).sum()
     }
     fn track_duration(&self) -> u64 {
         self.edits.iter().fold(0u64, |a, e| a.saturating_add(e.0))
     }
+}
+
+// ---------------------------------------------------------------------------
+// Sound
+
+/// The packets of one audio track, for decoding.
+pub struct SoundTrack {
+    /// MPEG-4 AudioSpecificConfig.
+    pub config: Vec<u8>,
+    pub rate: u32,
+    pub channels: u16,
+    /// When each packet starts, in seconds from the first picture. Can be
+    /// before it.
+    times: Vec<f64>,
+    samples: Vec<Sample>,
+    src: SourceReader,
+}
+
+impl SoundTrack {
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    pub fn time(&self, i: usize) -> f64 {
+        self.times[i]
+    }
+
+    /// The packet playing at `t` (the first one if it's before that).
+    pub fn at(&self, t: f64) -> usize {
+        self.times.partition_point(|&x| x <= t + EPS).saturating_sub(1)
+    }
+
+    pub fn read(&mut self, i: usize) -> io::Result<Vec<u8>> {
+        let s = self.samples[i];
+        let mut data = Vec::with_capacity(s.size as usize);
+        self.src.copy(s.offset, s.size as usize, &mut data)?;
+        Ok(data)
+    }
+}
+
+/// The AudioSpecificConfig and channel count from an AAC track's stsd box.
+fn aac_config(stsd: &[u8]) -> io::Result<(Vec<u8>, u16)> {
+    let not_aac = || bad("the sound isn't AAC");
+    let stsd = child_boxes(stsd)?;
+    let entries = child_boxes(stsd.first().and_then(|b| b.payload().get(8..)).ok_or_else(not_aac)?)?;
+    let entry = need(&entries, b"mp4a").map_err(|_| not_aac())?.payload();
+    let channels = entry.get(16..18).map(|b| u16::from_be_bytes([b[0], b[1]])).ok_or_else(not_aac)?;
+    let kids = child_boxes(entry.get(28..).ok_or_else(not_aac)?)?;
+    let mut r = Rd::new(need(&kids, b"esds").map_err(|_| not_aac())?.payload());
+    r.full()?;
+    // Descriptors inside descriptors: a tag, a length of up to four bytes with
+    // seven bits each, and the contents.
+    let open = |r: &mut Rd, tag: u8| -> io::Result<usize> {
+        if r.bytes(1)?[0] != tag {
+            return Err(not_aac());
+        }
+        let mut len = 0usize;
+        for _ in 0..4 {
+            let b = r.bytes(1)?[0];
+            len = len << 7 | (b & 0x7f) as usize;
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+        Ok(len)
+    };
+    open(&mut r, 3)?; // ES_Descriptor
+    r.skip(2)?;
+    let flags = r.bytes(1)?[0];
+    if flags & 0x80 != 0 {
+        r.skip(2)?;
+    }
+    if flags & 0x40 != 0 {
+        let n = r.bytes(1)?[0];
+        r.skip(n as usize)?;
+    }
+    if flags & 0x20 != 0 {
+        r.skip(2)?;
+    }
+    open(&mut r, 4)?; // DecoderConfigDescriptor
+    r.skip(13)?;
+    let len = open(&mut r, 5)?; // DecoderSpecificInfo
+    let config = r.bytes(len)?.to_vec();
+    if config.len() < 2 {
+        return Err(not_aac());
+    }
+    Ok((config, channels))
+}
+
+/// The stsd box for `Aac`, like the recorder's.
+fn aac_stsd() -> Vec<u8> {
+    let mut m = W::new();
+    m.begin_full(b"stsd", 0, 0);
+    m.u32(1);
+    m.begin(b"mp4a");
+    m.zeros(6);
+    m.u16(1);
+    m.zeros(8);
+    m.u16(2); // channels
+    m.u16(16);
+    m.u32(0);
+    m.u32(AAC_RATE << 16);
+    m.begin_full(b"esds", 0, 0);
+    m.bytes(&[3, 25, 0, 0, 0]);
+    m.bytes(&[4, 17, 0x40, 0x15, 0, 0, 0]);
+    m.u32(AAC_BITRATE);
+    m.u32(AAC_BITRATE);
+    m.bytes(&[5, 2]);
+    m.u16(2 << 11 | 3 << 7 | 2 << 3); // AAC-LC, 48 kHz, stereo
+    m.bytes(&[6, 1, 2]);
+    m.end();
+    m.end();
+    m.end();
+    m.buf
 }
 
 // ---------------------------------------------------------------------------
@@ -960,7 +1193,7 @@ fn write_moov(movie: &Movie, tracks: &[OutTrack]) -> Vec<u8> {
         m.begin_full(b"mdhd", 0, 0);
         m.u32(0);
         m.u32(0);
-        m.u32(src.timescale);
+        m.u32(t.timescale());
         m.u32(clamp32(t.media_duration()));
         m.u16(src.lang);
         m.u16(0);
@@ -985,7 +1218,7 @@ fn write_moov(movie: &Movie, tracks: &[OutTrack]) -> Vec<u8> {
         m.end();
         m.end();
         m.begin(b"stbl");
-        m.bytes(&src.stsd);
+        m.bytes(t.stsd());
 
         m.begin_full(b"stts", 0, 0);
         let mut runs: Vec<(u32, u32)> = Vec::new();
@@ -1338,6 +1571,109 @@ mod pirouette_layout {
                 trim_and_check(&src, TrimRange { start: s, end: e }, &tag);
             }
             let _ = std::fs::remove_file(&src);
+        }
+    }
+
+    /// What ffmpeg hears on an audio track, as 48 kHz mono samples.
+    fn heard(path: &Path, track: usize) -> Vec<i16> {
+        let map = format!("0:a:{track}");
+        let out = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-map", &map, "-ac", "1", "-ar", "48000", "-f", "s16le", "-"])
+            .output()
+            .unwrap();
+        assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+        out.stdout.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect()
+    }
+
+    #[test]
+    fn sounds_can_be_replaced_and_left_out() {
+        let src = scratch("pirouette-sounds.mp4");
+        mux(&src, true, &make_tracks(0));
+        let m = Movie::open(&src).unwrap();
+        assert_eq!(m.probe().unwrap().audio_names, ["Mix", "Microphone"]);
+        let range = TrimRange { start: 1.2, end: 2.5 };
+        let kept = m.kept(range).unwrap();
+        assert!((kept.start - 1.0).abs() < 1e-6 && (kept.end - 2.5).abs() < 0.05, "{kept:?}");
+
+        // The other track's packets stand in for newly encoded ones. ffmpeg's
+        // encoder puts 1024 samples in front.
+        let mut mic = m.sound(1).unwrap();
+        assert_eq!((mic.rate, mic.channels), (48_000, 2));
+        let packets: Vec<Vec<u8>> = (0..mic.len()).map(|i| mic.read(i).unwrap()).collect();
+        let n = ((kept.end - kept.start) * 48_000.0) as usize / 1024 + 2;
+        let aac = Aac { packets: packets[..n].to_vec(), delay: 1024 };
+        let out = scratch("pirouette-sounds-out.mp4");
+        let result = m.trim_with(&out, range, &[Sound::New(aac.clone()), Sound::Drop]).unwrap();
+        let t = Movie::open(&out).unwrap();
+        assert_eq!(t.probe().unwrap().audio_names, ["Mix"]);
+        assert_eq!(result.size, std::fs::metadata(&out).unwrap().len());
+        assert_eq!((t.audio[0].tkhd.flags, t.audio[0].media_time, t.audio[0].timescale), (3, 1024, 48_000));
+        assert_eq!(t.audio[0].stsd, aac_stsd());
+        let mut new = t.sound(0).unwrap();
+        assert_eq!((new.config.as_slice(), new.channels, new.len()), ([0x11, 0x90].as_slice(), 2, n));
+        assert!((new.time(0) + 1024.0 / 48_000.0).abs() < 1e-9 && new.time(1).abs() < 1e-9);
+        assert_eq!((new.at(-1.0), new.at(0.0), new.at(0.03)), (0, 1, 2));
+        assert_eq!(new.read(n - 1).unwrap(), aac.packets[n - 1]);
+        // The picture is the same as in any other trim.
+        let plain = scratch("pirouette-sounds-plain.mp4");
+        m.trim(&plain, range).unwrap();
+        let frames = |p: &Path| load(p, None).1;
+        assert_eq!(frames(&out), frames(&plain));
+
+        // No sound at all.
+        m.trim_with(&out, range, &[Sound::Drop, Sound::Drop]).unwrap();
+        assert_eq!(probe(&out).unwrap().audio_tracks, 0);
+        if have_ffmpeg() {
+            assert_eq!(decode_errors(&out), "");
+        }
+        // A copy next to a new one.
+        m.trim_with(&out, range, &[Sound::Copy, Sound::New(aac)]).unwrap();
+        assert_eq!(probe(&out).unwrap().audio_names, ["Mix", "Microphone"]);
+
+        let size = |a: &[Action]| m.estimate_size_with(range, a).unwrap();
+        let mix = Action::Mix(vec![(0, 0.5)]);
+        assert_eq!(size(&[]), size(&[Action::Copy, Action::Copy]));
+        let silent = size(&[Action::Drop, Action::Drop]);
+        assert!(silent < size(&[Action::Drop]) && size(&[Action::Drop]) < size(&[]));
+        let grown = size(&[mix, Action::Drop]) - silent;
+        assert_eq!(grown, ((kept.end - kept.start) * 24_000.0) as u64);
+        for f in [&src, &out, &plain] {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    /// Sound encoded with a known delay lands exactly where it was.
+    #[test]
+    fn new_sound_is_in_time() {
+        if !have_ffmpeg() {
+            return;
+        }
+        // 3 s of silence with a click at 0.7 s, as an ffmpeg-made AAC track.
+        let made = scratch("click.mp4");
+        let click = "aevalsrc='if(between(t,0.7,0.702),0.8,0)':s=48000:d=3:c=stereo";
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-i"])
+            .arg(fixture("basic.mp4"))
+            .args(["-f", "lavfi", "-i", click, "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac"])
+            .arg(&made)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let loudest = |v: &[i16]| v.iter().enumerate().max_by_key(|(_, s)| s.unsigned_abs()).unwrap().0 as f64 / 48_000.0;
+        let before = loudest(&heard(&made, 0));
+        assert!((before - 0.701).abs() < 0.003, "{before}");
+        let m = Movie::open(&made).unwrap();
+        let mut s = m.sound(0).unwrap();
+        let packets = (0..s.len()).map(|i| s.read(i).unwrap()).collect();
+        let out = scratch("click-out.mp4");
+        m.trim_with(&out, TrimRange { start: 0.0, end: 2.0 }, &[Sound::New(Aac { packets, delay: 1024 })]).unwrap();
+        assert_eq!(decode_errors(&out), "");
+        let after = loudest(&heard(&out, 0));
+        assert!((after - before).abs() < 0.0002, "{before} {after}");
+        for f in [&made, &out] {
+            let _ = std::fs::remove_file(f);
         }
     }
 

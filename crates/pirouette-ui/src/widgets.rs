@@ -43,15 +43,16 @@ pub trait Tnum: Styled + Sized {
 
 impl<T: Styled> Tnum for T {}
 
-/// 24 x 24 checkered tile with a pixel icon.
-pub fn tile(icon: Icon) -> Div {
+/// Checkered tile with a pixel icon, `size` wide.
+pub fn tile(icon: Icon, size: f32) -> Div {
+    let inset = (size - crate::icons::GRID as f32) / 2.0;
     div()
         .relative()
         .flex_none()
-        .size(px(24.))
+        .size(px(size))
         .child(gfx::fill(Kind::Tile, 6.).absolute().top_0().left_0().size_full())
         .child(div().absolute().top_0().left_0().size_full().rounded(px(6.)).border_1().border_color(c(TILE_EDGE)))
-        .child(div().absolute().left(px(4.5)).top(px(4.5)).child(gfx::icon(icon, 0xfbeeec)))
+        .child(div().absolute().left(px(inset)).top(px(inset)).child(gfx::icon(icon, 0xfbeeec)))
 }
 
 #[derive(Clone, Copy, PartialEq)]

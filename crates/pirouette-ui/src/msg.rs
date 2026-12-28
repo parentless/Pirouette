@@ -8,6 +8,7 @@ use pirouette_core::mp4::Probe;
 use pirouette_core::settings::RecorderStatus;
 use gpui::RenderImage;
 
+use crate::editor::Plan;
 use crate::hotkey::Press;
 use crate::recorder::Devices;
 
@@ -50,6 +51,8 @@ pub enum Msg {
     /// The preview can't go on; a toast says why.
     EditorFailed { ver: u64 },
     EditorStrip { ver: u64, i: usize, img: Arc<RenderImage> },
-    EditorEstimate { ver: u64, start: f64, end: f64, size: u64 },
+    EditorEstimate { ver: u64, plan: Plan, size: u64 },
+    /// How loud an audio track is over the whole clip; more may follow.
+    EditorPeaks { ver: u64, track: usize, peaks: Arc<Vec<f32>> },
     EditorSaved { ver: u64, kind: SaveKind, result: Result<PathBuf, String> },
 }

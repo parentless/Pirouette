@@ -270,6 +270,6 @@ fn nav_row(
         .cursor_pointer()
         .text_color(c(if on { TEXT } else { SOFT }))
         .when(!on, |d| d.hover(|s| s.text_color(c(TEXT)).bg(ca(0xffffff, 0x08))))
-        .child(tile(icon))
+        .child(tile(icon, 24.))
         .when(!narrow, |d| d.child(div().min_w_0().ml(px(10.)).mr(px(8.)).truncate().child(label)))
 }

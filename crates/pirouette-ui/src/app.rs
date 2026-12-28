@@ -346,7 +346,8 @@ impl PirouetteApp {
                     ("menu", Some(p)) => app.open_menu(p, gpui::point(gpui::px(260.), gpui::px(330.)), true, cx),
                     ("editor", Some(p)) => app.open_editor(&p, cx),
                     ("trim", _) => {
-                        // The sixth clip, cut down to about half.
+                        // The sixth clip, cut down to about half, with the
+                        // game turned down and the microphone off.
                         let Some(p) = app.clips.get(5).map(|c| c.path.clone()) else { return };
                         app.open_editor(&p, cx);
                         cx.spawn(async move |this, cx| {
@@ -356,6 +357,8 @@ impl PirouetteApp {
                                     e.set_start(e.duration * 0.3);
                                     e.set_end(e.duration * 0.8);
                                     e.seek(e.duration * 0.52);
+                                    e.set_volume(0, 70., 150.);
+                                    e.toggle_sound(2);
                                 }
                                 cx.notify();
                             });
@@ -562,7 +565,7 @@ impl PirouetteApp {
             }
             Msg::EditorFailed { ver } => {
                 if let Some(e) = self.editor.as_mut().filter(|e| e.ver == ver) {
-                    e.playing = false;
+                    e.pause();
                 }
             }
             Msg::EditorStrip { ver, i, img } => {
@@ -572,9 +575,14 @@ impl PirouetteApp {
                     }
                 }
             }
-            Msg::EditorEstimate { ver, start, end, size } => {
+            Msg::EditorEstimate { ver, plan, size } => {
                 if let Some(e) = self.editor.as_mut().filter(|e| e.ver == ver) {
-                    e.on_estimate(start, end, size);
+                    e.exact = Some((plan, size));
+                }
+            }
+            Msg::EditorPeaks { ver, track, peaks } => {
+                if let Some(e) = self.editor.as_mut().filter(|e| e.ver == ver) {
+                    e.on_peaks(track, peaks);
                 }
             }
             Msg::EditorSaved { ver, kind, result } => self.saved(ver, kind, result, cx),
@@ -975,6 +983,11 @@ impl PirouetteApp {
             for img in e.strip.iter().flatten() {
                 gfx::retire(img.clone(), cx);
             }
+            for wave in &e.waves {
+                if let Some(img) = wave.take() {
+                    gfx::retire(img, cx);
+                }
+            }
         }
         cx.notify();
     }
@@ -984,7 +997,7 @@ impl PirouetteApp {
         if e.busy.is_some() || !e.ready() {
             return;
         }
-        let (path, range) = (e.clip.path.clone(), e.range());
+        let (path, range, levels) = (e.clip.path.clone(), e.range(), e.levels.clone());
         match kind {
             SaveKind::Discord => {
                 let cancel = Arc::new(AtomicBool::new(false));
@@ -992,7 +1005,7 @@ impl PirouetteApp {
                     path.clone(),
                     JobUi { target: 0.0, shown: 0.0, cancel: cancel.clone(), note: Some("Trimming".into()) },
                 );
-                jobs::trim_then_compress(&self.tx, path.clone(), range, self.config.compress_mb, cancel);
+                jobs::trim_then_compress(&self.tx, path.clone(), range, levels, self.config.compress_mb, cancel);
                 self.pending_select = Some(path);
                 self.close_editor(cx);
                 self.say("Trimming, then compressing for Discord", false, cx);
@@ -1001,7 +1014,7 @@ impl PirouetteApp {
                 e.busy = Some(kind);
                 self.saving += 1;
                 let ver = e.ver;
-                jobs::save_trim(&self.tx, ver, kind, path, range);
+                jobs::save_trim(&self.tx, ver, kind, path, range, levels);
                 cx.notify();
             }
         }
@@ -1036,7 +1049,7 @@ impl PirouetteApp {
                         } else {
                             "replaced the original"
                         };
-                        self.say(format!("Trimmed clip saved · {tail}"), false, cx)
+                        self.say(format!("Clip saved · {tail}"), false, cx)
                     }
                 }
             }

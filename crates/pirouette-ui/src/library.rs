@@ -67,11 +67,11 @@ pub fn thumb_key(path: &Path, modified: SystemTime, size: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn clip(game: &str) -> ClipInfo {
+    pub fn clip(game: &str) -> ClipInfo {
         ClipInfo {
             path: PathBuf::from(format!("{game}.mp4")),
             file_name: format!("{game}.mp4"),

@@ -36,6 +36,11 @@ pub const BTN_PRESS: u32 = 0x2a2321;
 pub const BTN2: u32 = 0x241b1c;
 pub const BTN2_HOVER: u32 = 0x352a2b;
 pub const BTN2_PRESS: u32 = 0x1c1415;
+/// Sound: its loud tips, and one that's off.
+pub const TIP: u32 = 0xa83c46;
+pub const HUSHED: u32 = 0x3c3230;
+/// The empty part of a volume slider.
+pub const GROOVE: u32 = 0x3a2e2d;
 /// Checkered part of bars.
 pub const TRACK: u32 = 0x5f5250;
 /// Context menu and toast.

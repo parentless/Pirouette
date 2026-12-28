@@ -1,4 +1,8 @@
-//! The trim editor: preview, timeline with handles, facts and footer.
+//! The editor: preview, a timeline with handles and a lane for every sound,
+//! and the footer.
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Bounds, ContentMask, Context, CursorStyle, FontWeight, MouseButton, MouseDownEvent, ObjectFit, Pixels,
@@ -12,17 +16,25 @@ use crate::gfx::{self, Kind};
 use crate::icons::Icon;
 use crate::msg::SaveKind;
 use crate::theme::*;
+use pirouette_core::sound::{self, Lane, MAX_PERCENT};
 use crate::timeline::{self, Grab};
 use crate::view::{FOOT_H, TOP_H, foot};
-use crate::widgets::{Look, Tnum, action, kbd};
+use crate::widgets::{self, Look, Tnum, action, kbd};
 
 const PAD: f32 = 26.0;
 const STRIP_H: f32 = 62.0;
-/// Heights under the preview: play row, timeline, facts, note, bottom padding.
-const BELOW_PREVIEW: f32 = (16. + 34. + 14.) + STRIP_H + (20. + 36.) + (10. + 18.) + 20.;
-/// The extra "Trim + compress" button, and a second row of facts when narrow.
+/// One sound's row under the strip.
+const LANE_H: f32 = 52.0;
+/// The lanes' names and volumes, and the space to the timeline.
+const LABELS_W: f32 = 158.0;
+const LABELS_NARROW_W: f32 = 116.0;
+const LABELS_GAP: f32 = 14.0;
+/// Heights under the preview: play row, strip, two lines of text, bottom
+/// padding. The lanes come on top.
+const BELOW_PREVIEW: f32 = (16. + 34. + 14.) + STRIP_H + (14. + 2. * 18.) + 20.;
+/// The extra "Trim + compress" button, and two more lines of text when narrow.
 const COMPRESS_H: f32 = 14. + 34.;
-const FACTS_ROW_H: f32 = 36. + 10.;
+const NARROW_TEXT_H: f32 = 2. * 18.;
 const MIN_PREVIEW: f32 = 140.0;
 /// Length of the dots that thicken away from a handle.
 const FADE_W: f32 = 70.0;
@@ -66,6 +78,27 @@ fn cuts(start: f32, end: f32) -> impl IntoElement {
     .top_0()
     .left_0()
     .size_full()
+}
+
+/// The lanes outside the trim are dimmed.
+fn shade(from: f32, to: f32) -> gpui::Div {
+    div()
+        .absolute()
+        .top(px(STRIP_H))
+        .bottom_0()
+        .left(relative(from))
+        .w(relative((to - from).max(0.0)))
+        .bg(ca(MAIN, 0xc4))
+}
+
+fn lane_icon(lane: &Lane) -> Icon {
+    match lane.kind {
+        sound::Kind::App => Icon::Pad,
+        sound::Kind::Voice => Icon::Voice,
+        sound::Kind::Microphone => Icon::Mic,
+        sound::Kind::System => Icon::Screen,
+        sound::Kind::Everything => Icon::Loud,
+    }
 }
 
 /// One red trim handle with its grab zone.
@@ -129,12 +162,117 @@ impl PirouetteApp {
         cx.notify();
     }
 
+    /// A lane's icon, name, volume and on/off button, left of the timeline.
+    fn lane_label(&self, i: usize, lane: &Lane, place: Rc<Cell<Bounds<Pixels>>>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let on = lane.on;
+        let tile = if on {
+            widgets::tile(lane_icon(lane), 28.)
+        } else {
+            div()
+                .flex_none()
+                .size(px(28.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .bg(c(FIELD))
+                .border_1()
+                .border_color(c(EDGE))
+                .child(gfx::icon(lane_icon(lane), DIM))
+        };
+        let name = div()
+            .flex()
+            .gap(px(6.))
+            .line_height(px(16.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(if on { TEXT } else { DIM }))
+                    .child(lane.name.clone()),
+            )
+            .when(lane.percent != 100, |d| {
+                d.child(div().flex_none().text_size(px(11.5)).text_color(c(DIM)).tnum().child(format!("{}%", lane.percent)))
+            });
+        let at = lane.percent as f32 / MAX_PERCENT as f32;
+        let part = || div().absolute().top(px(6.)).h(px(4.)).rounded(px(2.));
+        let slider = div()
+            .id(("volume", i))
+            .h(px(16.))
+            // Half the thumb sticks out at either end.
+            .px(px(5.))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    let Some(e) = this.editor.as_mut() else { return };
+                    if ev.click_count == 2 {
+                        e.reset_volume(i);
+                    } else {
+                        let b = e.sliders[i].get();
+                        e.set_volume(i, f32::from(ev.position.x - b.origin.x), f32::from(b.size.width));
+                        e.volume_drag = Some(i);
+                    }
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .child(canvas(move |b, _, _| place.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+                    .child(part().left(px(-5.)).right(px(-5.)).bg(c(GROOVE)))
+                    .child(part().left(px(-5.)).w(relative(at)).bg(c(if on { RED } else { TRACK })))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(3.))
+                            .left(relative(at))
+                            .ml(px(-5.))
+                            .size(px(10.))
+                            .rounded(px(3.))
+                            .bg(c(if on { TEXT } else { DIM })),
+                    ),
+            );
+        let button = div()
+            .id(("sound", i))
+            .flex_none()
+            .size(px(26.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(|s| s.bg(c(BTN2_HOVER)))
+            .active(|s| s.bg(c(BTN2_PRESS)))
+            .child(gfx::icon(if on { Icon::Loud } else { Icon::Mute }, if on { TEXT } else { DIM }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(e) = this.editor.as_mut() {
+                    e.toggle_sound(i);
+                }
+                cx.notify();
+            }));
+        div()
+            .h(px(LANE_H))
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .when(i > 0, |d| d.border_t_1().border_color(c(LINE)))
+            .when(!self.narrow, |d| d.child(tile))
+            .child(div().flex_1().min_w_0().flex().flex_col().child(name).child(slider))
+            .child(button)
+    }
+
     pub fn render_editor(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(e) = self.editor.as_ref() else { return div().into_any_element() };
         let dur = e.duration;
         let ready = e.ready() && dur > 0.0;
         let busy = e.busy;
         let narrow = self.narrow;
+        let lanes = &e.levels.lanes;
+        let lanes_h = lanes.len() as f32 * LANE_H;
         let (sf, ef, pf) = (
             timeline::time_to_frac(e.start, dur),
             timeline::time_to_frac(e.end, dur),
@@ -151,7 +289,7 @@ impl PirouetteApp {
         };
         let aspect = (cw as f32 / ch as f32).clamp(0.4, 3.0);
         let col_w = (self.main_w - 2.0 * PAD).max(100.0);
-        let below = BELOW_PREVIEW + if fits { 0.0 } else { COMPRESS_H } + if narrow { FACTS_ROW_H } else { 0.0 };
+        let below = BELOW_PREVIEW + if fits { 0.0 } else { COMPRESS_H } + if narrow { NARROW_TEXT_H } else { 0.0 } + lanes_h;
         let avail = self.view_h - TOP_H - FOOT_H - below;
         let ph = (col_w / aspect).min(avail.max(MIN_PREVIEW)).round();
         let pw = (ph * aspect).min(col_w).round();
@@ -230,22 +368,25 @@ impl PirouetteApp {
             });
 
         // ------------------------------------------------------ timeline
-        let mut strip = div().absolute().top_0().left_0().size_full().flex().rounded(px(7.)).overflow_hidden();
+        // Square at the bottom when lanes follow.
+        let low = px(if lanes.is_empty() { 7. } else { 0. });
+        let mut strip = div().absolute().top_0().left_0().size_full().flex().overflow_hidden();
         let last_cell = e.strip.len().saturating_sub(1);
         for (idx, cell) in e.strip.iter().enumerate() {
             let (first, last) = (idx == 0, idx == last_cell);
             let mut d = div()
                 .flex_1()
+                .min_w_0()
                 .h_full()
-                .when(first, |d| d.rounded_l(px(7.)))
-                .when(last, |d| d.rounded_r(px(7.)))
+                .when(first, |d| d.rounded_tl(px(7.)).rounded_bl(low))
+                .when(last, |d| d.rounded_tr(px(7.)).rounded_br(low))
                 .bg(c(FIELD));
             if let Some(i) = cell {
                 d = d.child(
                     img(i.clone())
                         .size_full()
-                        .when(first, |im| im.rounded_l(px(7.)))
-                        .when(last, |im| im.rounded_r(px(7.)))
+                        .when(first, |im| im.rounded_tl(px(7.)).rounded_bl(low))
+                        .when(last, |im| im.rounded_tr(px(7.)).rounded_br(low))
                         .object_fit(ObjectFit::Cover),
                 );
             }
@@ -255,10 +396,13 @@ impl PirouetteApp {
         let dragging = |g: Grab| matches!(e.drag, Some((x, _)) if x == g);
         let inner = div()
             .relative()
-            .h(px(STRIP_H))
+            .h(px(STRIP_H + lanes_h))
             .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
-            .child(strip)
-            .child(cuts(sf, ef))
+            .child(div().relative().h(px(STRIP_H)).child(strip).child(cuts(sf, ef)))
+            .children(lanes.iter().zip(&e.waves).map(|(lane, wave)| {
+                div().h(px(LANE_H)).border_t_1().border_color(c(LINE)).child(wave.paint(lane.percent, lane.on))
+            }))
+            .when(!lanes.is_empty(), |d| d.child(shade(0.0, sf)).child(shade(ef, 1.0)))
             .child(
                 div()
                     .absolute()
@@ -290,7 +434,8 @@ impl PirouetteApp {
         let trimming = matches!(e.drag, Some((Grab::Start | Grab::End, _)));
         let timeline_el = div()
             .id("timeline")
-            .flex_none()
+            .flex_1()
+            .min_w_0()
             .mx(px(-8.))
             .px(px(8.))
             .when(ready, |d| d.cursor(if trimming { CursorStyle::ResizeLeftRight } else { CursorStyle::PointingHand }))
@@ -305,29 +450,53 @@ impl PirouetteApp {
                 }),
             )
             .child(inner);
-
-        // ------------------------------------------------------ facts
-        let fact = |label: String, value: String| {
-            div()
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .w(relative(if narrow { 0.5 } else { 0.25 }))
-                .child(div().text_size(px(12.)).text_color(c(DIM)).truncate().child(label))
-                .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).truncate().child(value))
-        };
-        let est = e.est_size();
-        let facts = div()
+        let labels = lanes
+            .iter()
+            .zip(&e.sliders)
+            .enumerate()
+            .map(|(i, (lane, place))| self.lane_label(i, lane, place.clone(), cx).into_any_element())
+            .collect::<Vec<_>>();
+        let timeline_el = div()
             .flex_none()
             .flex()
+            .when(!labels.is_empty(), |d| {
+                d.gap(px(LABELS_GAP)).child(
+                    div()
+                        .flex_none()
+                        .w(px(if narrow { LABELS_NARROW_W } else { LABELS_W }))
+                        .pt(px(STRIP_H))
+                        .flex()
+                        .flex_col()
+                        .children(labels),
+                )
+            })
+            .child(timeline_el);
+
+        // ------------------------------------------------------ facts
+        let value = |text: String| div().flex_none().font_weight(FontWeight::MEDIUM).text_color(c(TEXT)).child(text);
+        let facts = div()
+            .flex()
             .flex_wrap()
-            .gap_y(px(10.))
-            .mt(px(20.))
+            .gap_x(px(5.))
             .tnum()
-            .child(fact("Start".into(), fmt::time_tenths(e.start)))
-            .child(fact("End".into(), fmt::time_tenths(e.end)))
-            .child(fact("Length".into(), fmt::time_tenths(e.len())))
-            .child(fact(format!("Size, {} {limit}", if fits { "fits" } else { "over" }), fmt::size(est)));
+            .child("Length")
+            .child(value(fmt::time_tenths(e.len())))
+            .child("· Size")
+            .child(value(fmt::size(e.est_size())))
+            .child(format!("({} {limit})", if fits { "fits" } else { "over" }));
+        let off = lanes.iter().any(|l| !l.on);
+        let note = match (e.levels.changed(), off) {
+            (true, true) => "The picture is kept as it is, only the sound is mixed again. Sounds that are off aren't saved.",
+            (true, false) => "The picture is kept as it is, only the sound is mixed again.",
+            // They'd be in there twice.
+            (false, _) if e.levels.system_is_extra() => {
+                "Saved exactly as recorded. System audio is off because the apps above are in it too."
+            }
+            (false, _) if lanes.iter().any(|l| l.kind == sound::Kind::Everything) && !self.config.separate_audio_tracks => {
+                "Saved exactly as recorded. For a lane per sound in new clips, turn on Separate tracks in Settings."
+            }
+            (false, _) => "Saved exactly as recorded. The start snaps to a whole second.",
+        };
 
         let compress: Option<AnyElement> = (!fits).then(|| {
             let on = busy.is_none() && ready;
@@ -373,16 +542,18 @@ impl PirouetteApp {
             .child(view)
             .child(transport)
             .child(timeline_el)
-            .child(facts)
-            .children(compress)
             .child(
                 div()
                     .flex_none()
-                    .mt(px(10.))
+                    .mt(px(14.))
+                    .flex()
+                    .flex_col()
                     .text_size(px(12.))
                     .text_color(c(DIM))
-                    .child("Start snaps to a whole second; the preview has no sound."),
+                    .child(facts)
+                    .child(note),
             )
+            .children(compress)
             .into_any_element()
     }
 

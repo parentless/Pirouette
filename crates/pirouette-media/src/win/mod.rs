@@ -3,6 +3,7 @@
 
 pub mod compress;
 pub mod reader;
+pub mod sound;
 
 use std::cell::Cell;
 use std::sync::Mutex;

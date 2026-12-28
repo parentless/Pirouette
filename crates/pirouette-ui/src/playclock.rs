@@ -53,6 +53,11 @@ impl PlayClock {
         self.refresh = (self.refresh + error.clamp(-0.002, 0.002) * 0.1).clamp(0.003, 0.05);
     }
 
+    /// The clip time that belongs on screen at `now`.
+    pub fn at(&self, now: f64) -> f64 {
+        now - self.zero
+    }
+
     /// Whether this refresh is the nearest one to the frame at `t`, or past it.
     pub fn due(&self, now: f64, t: f64) -> bool {
         self.zero + t <= now + self.refresh / 2.0

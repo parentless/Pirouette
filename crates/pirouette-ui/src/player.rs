@@ -1,6 +1,6 @@
 //! The editor's preview: a thread that decodes, a little ahead of what's on
 //! screen while playing, and the queue it shares with the window. The window
-//! takes the frame that's due at each monitor refresh.
+//! takes the frame that's due at each monitor refresh. The sound follows along.
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
@@ -8,6 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 
 use gpui::RenderImage;
+use pirouette_media::Playback;
 
 use crate::backend::PreviewHandle;
 use crate::jobs::{self, Tx, toast};
@@ -56,6 +57,7 @@ impl Shared {
 pub struct Player {
     shared: Arc<Shared>,
     clock: Option<PlayClock>,
+    pub sound: Option<Playback>,
 }
 
 /// What a refresh brings.
@@ -79,11 +81,19 @@ impl Player {
         let shared = Arc::new(Shared::default());
         let theirs = shared.clone();
         jobs::spawn(tx, "preview", move |tx| run(tx, ver, &path, &theirs));
-        Self { shared, clock: None }
+        Self { shared, clock: None, sound: None }
+    }
+
+    /// Quiet, until the next `play`.
+    pub fn hush(&mut self) {
+        self.clock = None;
+        if let Some(sound) = &self.sound {
+            sound.follow(None);
+        }
     }
 
     fn send(&mut self, cmd: Cmd) {
-        self.clock = None;
+        self.hush();
         let mut s = self.shared.lock();
         s.cmd = Some(cmd);
         s.run += 1;
@@ -109,6 +119,16 @@ impl Player {
 
     /// Call at every refresh while playing; `now` in seconds.
     pub fn tick(&mut self, now: f64) -> Tick {
+        let tick = self.advance(now);
+        // Also when there's no new picture: a still scene may have none for
+        // a while, and its sound goes on.
+        if let (Some(sound), Some(clock)) = (&self.sound, &self.clock) {
+            sound.follow(Some(clock.at(now)));
+        }
+        tick
+    }
+
+    fn advance(&mut self, now: f64) -> Tick {
         let mut s = self.shared.lock();
         let Some(&(first, _)) = s.frames.front() else {
             return if s.ended { Tick::Ended } else { Tick::Same };

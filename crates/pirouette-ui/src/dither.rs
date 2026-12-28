@@ -3,7 +3,7 @@
 //! are always a whole number of pixels, so it stays crisp at any scale.
 //! No GPUI types here, so it is unit tested and can be dumped to PNGs.
 use crate::backend::Rgba;
-use crate::theme::{MAIN, SEL2, TILE, TILE_DOT, TRACK};
+use crate::theme::{HUSHED, MAIN, RED, SEL2, TILE, TILE_DOT, TIP, TRACK};
 
 /// The classic 8x8 Bayer order, 0..64.
 const ORDER: [[u8; 8]; 8] = bayer();
@@ -135,6 +135,44 @@ pub fn cut_flat(w: u32, h: u32, cell: u32) -> Rgba {
 pub fn tile(size: u32, cell: u32) -> Rgba {
     let (bg, dot) = (opaque(c3(TILE)), opaque(c3(TILE_DOT)));
     cells(size, size, cell, |x, y, _, _| if x % 2 == 0 && y % 2 == 0 { dot } else { bg })
+}
+
+/// A sound as bars around the middle: one cell wide, one cell apart, their
+/// tips breaking up. `peaks` (0 to 1) covers the whole width; without any
+/// there's only the thin line of silence.
+pub fn wave(w: u32, h: u32, cell: u32, peaks: &[f32], gain: f32, on: bool) -> Rgba {
+    let (body, tip, off) = (opaque(c3(RED)), opaque(c3(TIP)), opaque(c3(HUSHED)));
+    let columns = w.div_ceil(cell.max(1)) as usize;
+    let half = h.div_ceil(cell.max(1)) / 2;
+    // Leaves a little room to the lines between the lanes.
+    let tallest = (half as f32 * 0.8).floor().max(1.0);
+    let bars: Vec<u32> = (0..columns)
+        .step_by(2)
+        .map(|x| {
+            let at = |x: usize| x * peaks.len() / columns;
+            let (from, to) = (at(x), at((x + 2).min(columns)));
+            let loud = peaks[from..to.clamp((from + 1).min(peaks.len()), peaks.len())].iter().fold(0.0f32, |m, p| m.max(*p));
+            // Quiet speech should still be seen next to gunfire.
+            ((loud * gain).powf(0.7) * tallest).round().clamp(1.0, tallest) as u32
+        })
+        .collect();
+    cells(w, h, cell, |x, y, _, _| {
+        if x % 2 == 1 {
+            return [0; 4];
+        }
+        let bar = bars[x as usize / 2];
+        // Cells from the middle, the same above and below.
+        let k = if y < half { half - 1 - y } else { y - half };
+        if k >= bar {
+            [0; 4]
+        } else if !on {
+            off
+        } else if k as f32 > bar as f32 * 0.62 {
+            if (k + x / 2) % 2 == 1 { [0; 4] } else { tip }
+        } else {
+            body
+        }
+    })
 }
 
 /// A single flat colour.
@@ -344,6 +382,31 @@ mod tests {
         assert!(steps.windows(2).all(|w| w[0].0 <= w[1].0), "{steps:?}");
         let (_, left, right) = new_share(2);
         assert!(right > left, "the right side leads");
+    }
+
+    #[test]
+    fn waves_follow_the_sound() {
+        let at = |b: &Rgba, x: u32, y: u32| {
+            let i = ((y * b.width + x) * 4) as usize;
+            <[u8; 4]>::try_from(&b.pixels[i..i + 4]).unwrap()
+        };
+        let height = |b: &Rgba, x: u32| (0..b.height).filter(|y| at(b, x, *y)[3] > 0).count() as u32;
+        // Silent, then loud, on a 200 x 104 lane with 4 px cells.
+        let peaks: Vec<f32> = (0..1000).map(|i| if i < 500 { 0.0 } else { 0.8 }).collect();
+        let b = wave(200, 104, 4, &peaks, 1.0, true);
+        assert_eq!((height(&b, 0), height(&b, 80)), (8, 8));
+        assert!(height(&b, 120) > 50, "{}", height(&b, 120));
+        assert_eq!((height(&b, 4), at(&b, 120, 52)), (0, opaque(c3(RED))));
+        // The same above and below.
+        assert!((0..52).all(|y| at(&b, 160, y) == at(&b, 160, 103 - y)));
+        // Quieter, too loud, off, and with nothing known yet.
+        assert!(height(&wave(200, 104, 4, &peaks, 0.4, true), 120) < height(&b, 120));
+        assert!(height(&wave(200, 104, 4, &peaks, 9.0, true), 120) <= 80);
+        assert_eq!(at(&wave(200, 104, 4, &peaks, 1.0, false), 120, 52), opaque(c3(HUSHED)));
+        for w in [1, 3, 7, 1999] {
+            assert_eq!(wave(w, 78, 3, &[], 1.0, true).pixels.len() as u32, w * 78 * 4);
+            assert_eq!(wave(w, 78, 3, &peaks, 1.0, true).pixels.len() as u32, w * 78 * 4);
+        }
     }
 
     /// `DITHER_DUMP=/some/dir cargo test -p pirouette-ui dump -- --ignored`
