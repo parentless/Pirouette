@@ -25,7 +25,8 @@ fn say(text: &str) {
 fn job(clip: &str, name: &str, (start, end): (f64, f64), video_bps: u32) -> CompressJob {
     CompressJob {
         input: Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(clip),
-        output: std::env::temp_dir().join(format!("pirouette-{}-{name}.mp4", std::process::id())),
+        // Set to keep the files, for looking at with other tools.
+        output: std::env::var_os("PIROUETTE_TEST_OUT").map_or_else(std::env::temp_dir, PathBuf::from).join(format!("pirouette-{}-{name}.mp4", std::process::id())),
         start,
         end,
         video_bps,
@@ -78,7 +79,9 @@ fn check_picture(path: &PathBuf, p: &Probe) {
             }
         }
     }
-    let _ = std::fs::remove_file(path);
+    if std::env::var_os("PIROUETTE_TEST_OUT").is_none() {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 #[test]

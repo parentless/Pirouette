@@ -86,6 +86,7 @@ pub fn compress(job: &CompressJob, progress: &dyn Fn(f32), cancel: &AtomicBool) 
                         None => m,
                     });
                 }
+                eprintln!("{m}; trying the software encoder");
                 hw_error = Some(m);
             }
         }
@@ -376,7 +377,7 @@ impl Sink {
     ) -> Result<Self, Fail> {
         let retry = |m: String| Fail::Retry(m);
         let d3d = if enc == Encoder::Hardware { Some(d3d_manager().map_err(retry)?) } else { None };
-        let writer = Self::open_writer(job, enc, d3d.as_ref().map(|d| &d.1))?;
+        let writer = Self::open_writer(job, enc, d3d.as_ref().map(|d| &d.1)).map_err(retry)?;
         let name = |e: windows::core::Error, what: &str| Fail::Retry(format!("{} encoder: {}", if enc == Encoder::Hardware { "hardware" } else { "software" }, hr(what, e)));
 
         unsafe {
@@ -441,21 +442,10 @@ impl Sink {
         }
     }
 
-    fn open_writer(job: &CompressJob, enc: Encoder, manager: Option<&IMFDXGIDeviceManager>) -> Result<IMFSinkWriter, Fail> {
-        // First try with moov-before-mdat (fast start); older/odd setups may
-        // reject that attribute, so fall back without it.
-        let mut last = String::new();
-        for faststart in [true, false] {
-            match Self::build_writer(job, enc, manager, faststart) {
-                Ok(w) => return Ok(w),
-                Err(e) => last = e,
-            }
-            let _ = std::fs::remove_file(&job.output);
-        }
-        Err(Fail::Retry(last))
-    }
-
-    fn build_writer(job: &CompressJob, enc: Encoder, manager: Option<&IMFDXGIDeviceManager>, faststart: bool) -> Result<IMFSinkWriter, String> {
+    /// The index stays at the end of the file. Windows can put it in front
+    /// (MF_MPEG4SINK_MOOV_BEFORE_MDAT), but that either fails at the very end
+    /// with "access denied" or leaves a file nothing can play.
+    fn open_writer(job: &CompressJob, enc: Encoder, manager: Option<&IMFDXGIDeviceManager>) -> Result<IMFSinkWriter, String> {
         let url = wide(&job.output);
         unsafe {
             let mut attrs = None;
@@ -468,9 +458,6 @@ impl Sink {
                 .map_err(ctx("set ENABLE_HARDWARE_TRANSFORMS"))?;
             if let Some(m) = manager {
                 attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, m).map_err(ctx("set SINK_WRITER_D3D_MANAGER"))?;
-            }
-            if faststart {
-                attrs.SetUINT32(&MF_MPEG4SINK_MOOV_BEFORE_MDAT, 1).map_err(ctx("set MOOV_BEFORE_MDAT"))?;
             }
             MFCreateSinkWriterFromURL(windows::core::PCWSTR(url.as_ptr()), None::<&IMFByteStream>, &attrs)
                 .map_err(|e| hr(&format!("MFCreateSinkWriterFromURL({})", job.output.display()), e))
