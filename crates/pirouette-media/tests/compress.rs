@@ -68,7 +68,8 @@ fn check_picture(path: &PathBuf, p: &Probe) {
         let img = preview.frame_at(at).unwrap();
         assert_eq!((img.width, img.height), (p.width, p.height));
         let (w, h) = (img.width as usize, img.height as usize);
-        let wanted = [[255u8, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]];
+        // Red, green, blue and white, as BGR.
+        let wanted = [[0u8, 0, 255], [0, 255, 0], [255, 0, 0], [255, 255, 255]];
         for (i, want) in wanted.into_iter().enumerate() {
             let (right, below) = (i % 2, i / 2);
             for (x, y) in [
