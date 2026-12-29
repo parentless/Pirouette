@@ -271,6 +271,14 @@ impl PirouetteApp {
             cx,
         ));
         if self.config.separate_audio_tracks {
+            if self.devices.app_capture {
+                let note = if self.config.system_audio {
+                    "Your game, voice chat, music, and any other app get a track as soon as they make sound. Nothing to add or set up."
+                } else {
+                    "Only works while System audio is on, because that's where the apps are found."
+                };
+                rows.push(self.switch_row("detect_apps", "Find games and apps automatically", note, now, cx));
+            }
             rows.push(self.app_tracks(cx));
         }
         group("Audio", RESTARTS, rows)
@@ -553,7 +561,10 @@ impl PirouetteApp {
 
     /// The apps that get a track of their own.
     fn app_tracks(&self, cx: &mut Context<Self>) -> Div {
-        let intro = if self.devices.app_capture {
+        let found = self.config.detect_apps && self.config.system_audio;
+        let intro = if self.devices.app_capture && found {
+            "You don't need these for apps to be found. Use them to put several on one track, like \"Voice: discord.exe, ts3client.exe\", or to pick the name yourself."
+        } else if self.devices.app_capture {
             "Give single apps a track of their own, like voice chat. An app is only in clips made while it was open. Several apps can share one: \"Voice: discord.exe, ts3client.exe\"."
         } else {
             "Recording single apps needs Windows 11."
@@ -605,7 +616,7 @@ impl PirouetteApp {
         div()
             .flex_none()
             .py(px(13.))
-            .child(div().font_weight(FontWeight::MEDIUM).child("App tracks"))
+            .child(div().font_weight(FontWeight::MEDIUM).child(if self.devices.app_capture && found { "Your own app tracks" } else { "App tracks" }))
             .child(div().mt(px(1.)).text_size(px(12.5)).text_color(c(DIM)).child(intro))
             .child(rows)
     }

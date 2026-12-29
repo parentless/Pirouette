@@ -83,18 +83,23 @@ pub struct Recorded {
     /// The audio tracks that are in it. One whose app is closed waits until
     /// it's opened, and from then on goes on to the end.
     joined: Vec<bool>,
+    /// Those that joined since the last time, and what they're called.
+    pub names: Vec<(usize, String)>,
     /// The video format changed or the buffer was reset, so nothing more can
     /// go into the same file.
     pub ended: bool,
 }
 
 impl Recorded {
-    /// Whether `track` is part of it, or becomes it now.
-    fn takes(&mut self, track: usize, open: bool) -> bool {
+    /// Whether `track`, called `name`, is part of it, or becomes it now.
+    fn takes(&mut self, track: usize, name: &str, open: bool) -> bool {
         if track >= self.joined.len() {
             self.joined.resize(track + 1, false);
         }
-        self.joined[track] |= open;
+        if open && !self.joined[track] {
+            self.joined[track] = true;
+            self.names.push((track, name.to_string()));
+        }
         self.joined[track]
     }
 }
@@ -199,6 +204,14 @@ impl Ring {
         }
     }
 
+    /// The track of an app that was only just found. Not while it still has
+    /// another app's sound, see `needs_silence`.
+    pub fn name_audio_track(&mut self, track: usize, name: String) {
+        if let Some(old) = self.audio_names.get_mut(track) {
+            *old = name;
+        }
+    }
+
     pub fn audio_names(&self) -> Vec<String> {
         self.audio_names.clone()
     }
@@ -245,7 +258,7 @@ impl Ring {
     }
 
     /// `open`: whether there's something to record. False for the silence that
-    /// follows on an app that was closed, see `needs_silence`.
+    /// follows on an app that was closed or went quiet, see `needs_silence`.
     pub fn push_audio(&mut self, track: usize, p: Packet, open: bool) {
         let Some(queue) = self.audio.get_mut(track) else { return };
         self.bytes += p.data.len();
@@ -254,7 +267,7 @@ impl Ring {
         }
         let p = Arc::new(p);
         if let Some(r) = self.recording.as_mut().filter(|r| !r.ended)
-            && r.takes(track, open)
+            && r.takes(track, &self.audio_names[track], open)
         {
             r.audio.push((track, p.clone()));
         }
@@ -466,7 +479,7 @@ impl Ring {
             };
             r.video = self.video.range(first..).filter_map(in_memory).collect();
             for (track, queue) in self.audio.iter().enumerate() {
-                if !r.takes(track, self.last_open[track] >= Some(t0)) {
+                if !r.takes(track, &self.audio_names[track], self.last_open[track] >= Some(t0)) {
                     continue;
                 }
                 r.audio.extend(queue.iter().filter(|p| p.pts >= t0).map(|p| (track, p.clone())));
@@ -483,6 +496,7 @@ impl Ring {
                 format,
                 video: core::mem::take(&mut r.video),
                 audio: core::mem::take(&mut r.audio),
+                names: core::mem::take(&mut r.names),
                 ended: r.ended,
                 ..Default::default()
             },
@@ -808,6 +822,27 @@ mod tests {
         fill_with_app(&mut ring, 50, 3, true);
         let clip = ring.snapshot(10, 53 * SECOND).unwrap();
         assert_eq!((clip.audio[1].len(), clip.audio[1][0].pts), (30, 50 * SECOND));
+    }
+
+    #[test]
+    fn a_track_goes_to_another_app_once_it_is_empty() {
+        let mut ring = ring_with_app();
+        ring.name_audio_track(1, "Roblox".into());
+        fill_with_app(&mut ring, 0, 5, true);
+        fill_with_app(&mut ring, 5, 5, false);
+        assert!(ring.needs_silence(1));
+        ring.start_recording();
+        assert!(ring.take_recorded().names.iter().all(|(t, _)| *t == 0));
+        fill_with_app(&mut ring, 10, 20, false);
+        assert!(!ring.needs_silence(1));
+        ring.name_audio_track(1, "CS2".into());
+        fill_with_app(&mut ring, 30, 5, true);
+        assert_eq!(ring.snapshot(10, 35 * SECOND).unwrap().audio_names[1], "CS2");
+        // A recording is told the name when the app joins, and only then.
+        assert_eq!(ring.take_recorded().names, [(1, "CS2".to_string())]);
+        fill_with_app(&mut ring, 35, 60, false);
+        assert!(ring.needs_silence(1), "the recording has it");
+        assert!(ring.take_recorded().names.is_empty());
     }
 
     #[test]

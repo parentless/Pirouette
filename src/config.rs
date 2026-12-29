@@ -85,6 +85,8 @@ pub struct Config {
     pub microphone_volume: u32,
     /// Also give each audio source its own track after the mix.
     pub separate_audio_tracks: bool,
+    /// With that, also a track for every app that makes sound.
+    pub detect_apps: bool,
     /// Extra per-app tracks, each "Name: app.exe, other.exe".
     pub app_tracks: Vec<String>,
     pub save_folder: String,
@@ -161,7 +163,8 @@ impl Default for Config {
             microphone: false,
             microphone_device: String::new(),
             microphone_volume: 100,
-            separate_audio_tracks: false,
+            separate_audio_tracks: true,
+            detect_apps: true,
             app_tracks: Vec::new(),
             save_folder: path::join(&videos, "Pirouette"),
             compress_mb: 50,
@@ -232,6 +235,16 @@ impl Config {
         Some(cfg)
     }
 
+    /// Whether these settings are from before Pirouette found apps by itself.
+    /// Then "Separate tracks" was off unless someone turned it on, and without
+    /// it nothing would be found. Turned on once; whoever turns it off again
+    /// won't be asked twice, as saving writes the new setting too.
+    pub fn turn_on_detection(&mut self) -> bool {
+        let old = fs::read_to_string(&Self::path()).is_some_and(|text| is_from_before_detection(&text));
+        self.separate_audio_tracks |= old;
+        old
+    }
+
     pub fn save(&self) -> rt::Result<()> {
         fs::create_dir_all(&Self::dir())?;
         fs::write(&Self::path(), self.to_toml().as_bytes())
@@ -276,6 +289,7 @@ impl Config {
                 "microphone_device" => set(&mut self.microphone_device, text()),
                 "microphone_volume" => set(&mut self.microphone_volume, num()),
                 "separate_audio_tracks" => set(&mut self.separate_audio_tracks, flag()),
+                DETECT_APPS => set(&mut self.detect_apps, flag()),
                 "app_tracks" => set(&mut self.app_tracks, parse_string_array(value)),
                 "save_folder" => set(&mut self.save_folder, text()),
                 "compress_mb" => set(&mut self.compress_mb, num()),
@@ -333,6 +347,7 @@ impl Config {
         line("microphone_device", s(&self.microphone_device));
         line("microphone_volume", self.microphone_volume.to_string());
         line("separate_audio_tracks", self.separate_audio_tracks.to_string());
+        line(DETECT_APPS, self.detect_apps.to_string());
         line("app_tracks", list(&self.app_tracks));
         line("save_folder", s(&self.save_folder));
         line("compress_mb", self.compress_mb.to_string());
@@ -384,6 +399,7 @@ impl Config {
             mic_device: self.microphone_device.clone(),
             mic_volume: self.microphone_volume as f32 / 100.0,
             separate: self.separate_audio_tracks,
+            detect: self.detect_apps,
             apps: self.app_tracks.iter().filter_map(|t| crate::audio::AppTrack::parse(t)).collect(),
         }
     }
@@ -425,6 +441,13 @@ fn legacy_config_to_copy(new_dir: &str, old_dir: &str, exists: impl Fn(&str) -> 
     let to = path::join(new_dir, "config.toml");
     let from = path::join(old_dir, "config.toml");
     (!exists(&to) && exists(&from)).then_some((from, to))
+}
+
+const DETECT_APPS: &str = "detect_apps";
+
+fn is_from_before_detection(text: &str) -> bool {
+    let has_it = |line: &str| line.split_once('=').is_some_and(|(key, _)| key.trim() == DETECT_APPS);
+    !text.trim().is_empty() && !text.lines().any(has_it)
 }
 
 fn set<T>(field: &mut T, value: Option<T>) {
@@ -500,6 +523,7 @@ mod tests {
         (cfg.video_format, cfg.steady_bitrate, cfg.replay_memory_mb) = (Codec::Hevc, true, 900);
         (cfg.only_in_games, cfg.tight_buffer, cfg.less_video_memory, cfg.log_memory) = (true, true, true, true);
         cfg.full_quality_playback = true;
+        (cfg.separate_audio_tracks, cfg.detect_apps) = (false, false);
         cfg.app_tracks = vec!["Discord: discord.exe".into(), r#"Odd "name": a.exe, b.exe"#.into()];
         let mut back = Config::default();
         back.parse(&cfg.to_toml());
@@ -554,6 +578,16 @@ fps = nope
         assert_eq!(cfg.effective_gpu_priority(), GpuPriority::High);
         cfg.low_impact = true;
         assert_eq!(cfg.effective_gpu_priority(), GpuPriority::Low);
+    }
+
+    #[test]
+    fn older_settings_are_recognized() {
+        assert!(is_from_before_detection("fps = 60\nseparate_audio_tracks = false\n"));
+        assert!(!is_from_before_detection(&Config::default().to_toml()));
+        assert!(!is_from_before_detection("  detect_apps=false"));
+        assert!(is_from_before_detection("# detect_apps = true"));
+        // Missing or caught while it's rewritten.
+        assert!(!is_from_before_detection("\n"));
     }
 
     #[test]
@@ -689,6 +723,13 @@ fps = nope
         assert!(window.only_in_games && window.less_video_memory && window.log_memory && window.full_quality_playback && !window.tight_buffer);
         assert_eq!(window.app_tracks, cfg.app_tracks);
         assert_eq!(window.buffer_mb(crate::audio::app_capture_supported()), cfg.buffer_mb());
+        for (system, separate, detect) in [(true, true, false), (true, false, true), (false, true, true)] {
+            (cfg.system_audio, cfg.separate_audio_tracks, cfg.detect_apps) = (system, separate, detect);
+            let window = in_window(&cfg);
+            assert_eq!((window.system_audio, window.separate_audio_tracks, window.detect_apps), (system, separate, detect));
+            assert_eq!(window.buffer_mb(crate::audio::app_capture_supported()), cfg.buffer_mb());
+        }
+        (cfg.system_audio, cfg.separate_audio_tracks, cfg.detect_apps) = (true, true, true);
         cfg.tight_buffer = true;
         assert_eq!(in_window(&cfg).buffer_mb(crate::audio::app_capture_supported()), cfg.buffer_mb());
         (cfg.replay_seconds, cfg.replay_memory_mb, cfg.video_format) = (1200, 700, Codec::Hevc);

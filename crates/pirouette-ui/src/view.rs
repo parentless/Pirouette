@@ -991,7 +991,9 @@ mod window_tests {
         let tracks = |cx: &mut gpui::VisualTestContext| cx.update(|_, cx| app.read(cx).config.app_tracks.clone());
         app.update(cx, |app, cx| {
             app.show_audio_settings(cx);
-            app.toggle_setting("separate_audio_tracks", cx);
+            assert!(app.config.separate_audio_tracks && app.config.detect_apps);
+            app.toggle_setting("detect_apps", cx);
+            assert!(!app.config.detect_apps);
             app.devices = crate::backend::devices(); // arrives from a thread
             app.track_field.update(cx, |f, cx| f.set_text("discord", cx));
         });

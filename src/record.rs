@@ -116,6 +116,9 @@ fn write(ring: &Mutex<Ring>, file: &str, stop: &AtomicBool) -> Outcome {
                 w.set_format(f);
             }
         }
+        for (track, name) in batch.names {
+            w.name_audio_track(track, name);
+        }
         let wanted = |pts: i64| stop_at.is_none_or(|t| pts <= t);
         for p in batch.video.iter().filter(|p| wanted(p.pts)) {
             w.video(p).map_err(|e| e.to_string())?;

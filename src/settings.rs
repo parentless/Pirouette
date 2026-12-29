@@ -385,7 +385,7 @@ impl Settings {
         edit(ID_APP_TRACKS, &tracks, style, (cx, y, ctl_w, 3 * row - s(8)));
         y += 3 * row - s(4);
         let hint = if audio::app_capture_supported() {
-            "One per line, like \"Discord: discord.exe\". Track 1 always has everything."
+            "Apps that make sound are found on their own. To put some on one track, a line like \"Voice: discord.exe, ts3client.exe\"."
         } else {
             "App tracks need Windows 11."
         };

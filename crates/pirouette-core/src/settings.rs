@@ -49,6 +49,10 @@ pub fn format_color(rgb: u32) -> String {
 /// The recorder's audio bitrate per track, bits per second.
 const AUDIO_BPS: u64 = 192_000;
 
+/// How many tracks the recorder keeps for apps it finds by itself (`SLOTS` in
+/// `src/detect.rs`).
+const DETECTED_TRACKS: u64 = 6;
+
 /// What the window shows and changes of config.toml; the keys are named like
 /// the fields. The recorder has its own copy of this (`src/config.rs`), with
 /// the same defaults and limits. Other keys are preserved when saving (see
@@ -80,6 +84,8 @@ pub struct Config {
     /// Percent.
     pub microphone_volume: u32,
     pub separate_audio_tracks: bool,
+    /// With that, also a track for every app that makes sound.
+    pub detect_apps: bool,
     /// Extra per-app tracks, each "Name: app.exe, other.exe".
     pub app_tracks: Vec<String>,
     pub save_folder: PathBuf,
@@ -131,6 +137,7 @@ impl Config {
             "system_audio" => &mut self.system_audio,
             "microphone" => &mut self.microphone,
             "separate_audio_tracks" => &mut self.separate_audio_tracks,
+            "detect_apps" => &mut self.detect_apps,
             "save_sound" => &mut self.save_sound,
             "notifications" => &mut self.notifications,
             "low_impact" => &mut self.low_impact,
@@ -174,7 +181,9 @@ impl Config {
     /// whether this Windows can record single apps.
     pub fn buffer_mb(&self, app_capture: bool) -> (u32, u32) {
         let sources = self.system_audio as u64 + self.microphone as u64;
-        let apps = if self.separate_audio_tracks && app_capture { self.app_tracks.len() as u64 } else { 0 };
+        // Apps are found in the system audio.
+        let found = if self.system_audio && self.detect_apps { DETECTED_TRACKS } else { 0 };
+        let apps = if self.separate_audio_tracks && app_capture { self.app_tracks.len() as u64 + found } else { 0 };
         let mix = (sources + apps > 0) as u64;
         let tracks = mix + if self.separate_audio_tracks { sources + apps } else { 0 };
         let bytes_per_sec = self.bitrate_mbps as u64 * 1_000_000 / 8 + tracks * AUDIO_BPS / 8;
@@ -207,7 +216,8 @@ fn default_config(home: Option<String>) -> Config {
         microphone: false,
         microphone_device: String::new(),
         microphone_volume: 100,
-        separate_audio_tracks: false,
+        separate_audio_tracks: true,
+        detect_apps: true,
         app_tracks: Vec::new(),
         save_folder: base.join("Videos").join("Pirouette"),
         compress_mb: 50,
@@ -609,7 +619,8 @@ mod tests {
             ("microphone", "true".into()),
             ("microphone_device", "{0.0.1.00000000}.{def}".into()),
             ("microphone_volume", "150".into()),
-            ("separate_audio_tracks", "true".into()),
+            ("separate_audio_tracks", "false".into()),
+            ("detect_apps", "false".into()),
             ("app_tracks", format_list(&tracks)),
             ("save_folder", r"D:\Clips".into()),
             ("compress_mb", "20".into()),
@@ -648,7 +659,8 @@ mod tests {
             microphone: true,
             microphone_device: "{0.0.1.00000000}.{def}".into(),
             microphone_volume: 150,
-            separate_audio_tracks: true,
+            separate_audio_tracks: false,
+            detect_apps: false,
             app_tracks: tracks,
             save_folder: r"D:\Clips".into(),
             compress_mb: 20,
@@ -694,7 +706,10 @@ mod tests {
     #[test]
     fn buffer_memory_counts_the_audio_tracks() {
         let mut c = Config { bitrate_mbps: 20, replay_seconds: 60, ..Config::default() };
-        // 63 s of 2.5 MB/s video and one 24 kB/s track.
+        // 63 s of 2.5 MB/s video and 24 kB/s for each track: the mix, the
+        // system audio, and six for apps.
+        assert_eq!((c.buffer_mb(true), c.buffer_mb(false)), ((169, 0), (160, 0)));
+        (c.separate_audio_tracks, c.detect_apps) = (false, false);
         assert_eq!(c.buffer_mb(true), (159, 0));
         c.system_audio = false;
         assert_eq!(c.buffer_mb(true), (157, 0));

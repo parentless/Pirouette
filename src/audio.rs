@@ -5,7 +5,8 @@
 //!
 //! Track 1 is always the mix of system audio and mic, so clips sound right in
 //! any player. With separate tracks on, system audio and mic each get their own
-//! track too, followed by one track per configured app.
+//! track too, followed by one track per configured app and a few for apps that
+//! are found by the sound they make (see detect.rs).
 
 use crate::prelude::*;
 
@@ -30,6 +31,7 @@ use windows::Win32::System::Threading::{
 use windows::core::{HSTRING, Interface, Result, w};
 
 use crate::clock::{self, SECOND};
+use crate::detect::{self, Detected};
 use crate::follow::{self, Follow};
 use crate::line::{self, Faults, Inbox, Line};
 use crate::log;
@@ -54,6 +56,12 @@ const POLL_MS: u32 = 40;
 /// An app's stream is read when Windows says there's sound, every 10 ms. If it
 /// doesn't say so, it's read this often anyway.
 const APP_WAIT_MS: u32 = 10;
+
+/// How often to look for apps that were opened, closed, or make sound now.
+const APP_CHECK: i64 = 2 * SECOND;
+/// An app that was found has something to hear until it's been silent this
+/// long, in frames. Shorter breaks are part of the sound.
+const BREAK: i64 = AUDIO_RATE as i64 / 2;
 
 /// How long after a launch at sign-in the audio devices are left alone.
 const LOGIN_DELAY: i64 = 25 * SECOND;
@@ -97,6 +105,8 @@ pub struct AudioConfig {
     pub mic_volume: f32,
     /// Give each source its own track after the mix.
     pub separate: bool,
+    /// With that, also one for every app that makes sound.
+    pub detect: bool,
     pub apps: Vec<AppTrack>,
 }
 
@@ -105,12 +115,20 @@ enum TrackKind {
     Mix,
     System,
     Mic,
+    /// One of `AudioConfig::apps`, or after those, one for an app that's found.
     App(usize),
 }
 
 impl AudioConfig {
+    /// Apps are found in the system audio, so who has that off, or records
+    /// just one output, doesn't get other sounds in their clips.
+    fn detects(&self) -> bool {
+        self.separate && self.detect && self.system && app_capture_supported()
+    }
+
     fn tracks(&self) -> Vec<TrackKind> {
-        let apps = if self.separate && app_capture_supported() { self.apps.len() } else { 0 };
+        let found = if self.detects() { detect::SLOTS } else { 0 };
+        let apps = if self.separate && app_capture_supported() { self.apps.len() + found } else { 0 };
         let mut tracks = Vec::new();
         if self.system || self.mic || apps > 0 {
             tracks.push(TrackKind::Mix);
@@ -127,7 +145,8 @@ impl AudioConfig {
         tracks
     }
 
-    /// Track names, in the order they appear in clips. Empty = no audio.
+    /// Track names, in the order they appear in clips. Empty = no audio. The
+    /// ones for apps that are found have no name yet.
     pub fn track_names(&self) -> Vec<String> {
         let tracks = self.tracks();
         tracks
@@ -137,7 +156,7 @@ impl AudioConfig {
                 TrackKind::Mix => "All audio".to_string(),
                 TrackKind::System => "System audio".to_string(),
                 TrackKind::Mic => "Microphone".to_string(),
-                TrackKind::App(i) => self.apps[*i].name.clone(),
+                TrackKind::App(i) => self.apps.get(*i).map(|a| a.name.clone()).unwrap_or_default(),
             })
             .collect()
     }
@@ -237,6 +256,21 @@ pub fn apps_with_audio() -> Vec<String> {
 /// The same for one output.
 fn apps_on(output: &IMMDevice) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    for (pid, _) in sessions_on(output) {
+        let Some(exe) = crate::util::process_path(pid) else { continue };
+        let exe = crate::rt::path::file_name(&exe).to_string();
+        if !["pirouette.exe", "pirouette-small.exe", "pirouette-ui.exe"].iter().any(|n| exe.eq_ignore_ascii_case(n))
+            && !out.iter().any(|o| o.eq_ignore_ascii_case(&exe))
+        {
+            out.push(exe);
+        }
+    }
+    out
+}
+
+/// The processes with sound open on an output, and whether each plays any.
+fn sessions_on(output: &IMMDevice) -> Vec<(u32, bool)> {
+    let mut out = Vec::new();
     unsafe {
         let Ok(manager) = output.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { return out };
         let Ok(sessions) = manager.GetSessionEnumerator() else { return out };
@@ -245,15 +279,23 @@ fn apps_on(output: &IMMDevice) -> Vec<String> {
                 continue;
             };
             let pid = session.GetProcessId().unwrap_or(0);
-            if pid == 0 || session.IsSystemSoundsSession() == windows::Win32::Foundation::S_OK {
-                continue;
+            if pid != 0 && session.IsSystemSoundsSession() != windows::Win32::Foundation::S_OK {
+                out.push((pid, session.GetState().is_ok_and(|s| s == AudioSessionStateActive)));
             }
-            let Some(exe) = crate::util::process_path(pid) else { continue };
-            let exe = crate::rt::path::file_name(&exe).to_string();
-            if !["pirouette.exe", "pirouette-small.exe", "pirouette-ui.exe"].iter().any(|n| exe.eq_ignore_ascii_case(n))
-                && !out.iter().any(|o| o.eq_ignore_ascii_case(&exe))
-            {
-                out.push(exe);
+        }
+    }
+    out
+}
+
+/// The processes that play sound on these outputs (by id) right now.
+fn playing_on(outputs: &[&str]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let Ok(e) = enumerator() else { return out };
+    for id in outputs {
+        let Ok(d) = (unsafe { e.GetDevice(&HSTRING::from(*id)) }) else { continue };
+        for (pid, plays) in sessions_on(&d) {
+            if plays && !out.contains(&pid) {
+                out.push(pid);
             }
         }
     }
@@ -927,11 +969,13 @@ pub fn run(cfg: AudioConfig, ring: Arc<Mutex<Ring>>, stop: Arc<AtomicBool>, prob
     // downtime with silence instead of leaving a hole that breaks A/V sync.
     let origin = clock::now();
     let mut pos: i64 = 0;
+    // This does too: the tracks still have the sound of these apps.
+    let mut detected = Detected::default();
     // Sessions that failed right away, one after the other, and the last code.
     let (mut failures, mut last) = (0, None);
     while !stop.load(Ordering::Relaxed) {
         let started = clock::now();
-        match session(&cfg, &ring, &stop, &problem, origin, &mut pos) {
+        match session(&cfg, &ring, &stop, &problem, &mut detected, origin, &mut pos) {
             Ok(()) => break,
             Err(e) => {
                 let code = e.code().0 as u32;
@@ -1131,15 +1175,15 @@ impl Sources {
         }
     }
 
-    fn update_apps(&mut self, cfg: &AudioConfig, tracks: &[TrackKind]) {
-        // Listing every process isn't free, and most setups have no app tracks.
+    fn update_apps(&mut self, cfg: &AudioConfig, tracks: &[TrackKind], detected: &mut Detected, ring: &Mutex<Ring>) {
+        // Listing every process isn't free, and not everyone has app tracks.
         if !tracks.iter().any(|t| matches!(t, TrackKind::App(_))) {
             return;
         }
         let processes = crate::util::processes();
-        for &t in tracks {
-            let TrackKind::App(track) = t else { continue };
-            let exes = &cfg.apps[track].exes;
+        let mut by_hand = Vec::new();
+        for (track, app) in cfg.apps.iter().enumerate() {
+            let exes = &app.exes;
             // One stream per process tree: skip processes started by another
             // instance of the same app (browsers and Discord run dozens).
             let matching: Vec<&crate::util::Process> =
@@ -1149,16 +1193,42 @@ impl Sources {
                 .filter(|p| !matching.iter().any(|q| q.pid == p.parent && q.pid != p.pid))
                 .map(|p| p.pid)
                 .collect();
-            self.list.retain(|s| match s.kind {
-                Kind::App { track: t, pid } if t == track => !s.lost && roots.contains(&pid),
-                _ => true,
-            });
-            self.failed.retain(|k| !matches!(k, Kind::App { track: t, pid } if *t == track && !roots.contains(pid)));
-            for pid in roots {
-                let kind = Kind::App { track, pid };
-                if !self.list.iter().any(|s| s.kind == kind) && !self.failed.contains(&kind) {
-                    self.open(kind, cfg);
-                }
+            self.record_app(track, &roots, cfg);
+            by_hand.extend(roots);
+        }
+        if !cfg.detects() {
+            return;
+        }
+        let outputs: Vec<&str> = self
+            .list
+            .iter()
+            .filter(|s| matches!(s.kind, Kind::System | Kind::Elsewhere) && !s.lost)
+            .map(|s| s.device.as_str())
+            .collect();
+        let playing = playing_on(&outputs);
+        // Which of the tracks in the ring this is.
+        let index = |slot| tracks.iter().position(|&t| t == TrackKind::App(cfg.apps.len() + slot)).unwrap_or(usize::MAX);
+        let is_empty = |slot| !ring.lock().needs_silence(index(slot));
+        for (slot, name) in detected.update(&playing, &by_hand, &processes, is_empty) {
+            log!("audio: \"{name}\" plays sound, giving it a track");
+            ring.lock().name_audio_track(index(slot), name);
+        }
+        for slot in 0..detect::SLOTS {
+            self.record_app(cfg.apps.len() + slot, detected.streams(slot), cfg);
+        }
+    }
+
+    /// Have a stream open for each of `pids`, and no others, for an app track.
+    fn record_app(&mut self, track: usize, pids: &[u32], cfg: &AudioConfig) {
+        self.list.retain(|s| match s.kind {
+            Kind::App { track: t, pid } if t == track => !s.lost && pids.contains(&pid),
+            _ => true,
+        });
+        self.failed.retain(|k| !matches!(k, Kind::App { track: t, pid } if *t == track && !pids.contains(pid)));
+        for &pid in pids {
+            let kind = Kind::App { track, pid };
+            if !self.list.iter().any(|s| s.kind == kind) && !self.failed.contains(&kind) {
+                self.open(kind, cfg);
             }
         }
     }
@@ -1169,6 +1239,7 @@ fn session(
     ring: &Mutex<Ring>,
     stop: &AtomicBool,
     problem: &Mutex<Vec<Trouble>>,
+    detected: &mut Detected,
     origin: i64,
     pos: &mut i64,
 ) -> Result<()> {
@@ -1180,12 +1251,14 @@ fn session(
     // back to checking every second.
     let watch = DeviceWatch::new().map_err(|e| log!("audio: no device notifications, polling instead: {e}")).ok();
     sources.update_devices(cfg, false, true);
-    sources.update_apps(cfg, &tracks);
+    sources.update_apps(cfg, &tracks, detected, ring);
     set_problem(problem, sources.problem());
     // A track gets no packets until one of its sources opens, so a clip never
     // carries a silent track. After that it runs without gaps (silence while
     // a device is away), which the muxer relies on. Only the track of an app
-    // ends again: once the app is closed and no clip can have its sound.
+    // ends again: once the app is closed and no clip can have its sound. One
+    // that was found by its sound only starts with that, and ends the same way
+    // when it's been quiet for long, so there are no tracks with nothing on.
     log!("audio: {} track(s), {} source(s)", tracks.len(), sources.list.len());
 
     let mut mix = vec![0f32; FRAME * CH];
@@ -1193,6 +1266,8 @@ fn session(
     let delay = if tracks.iter().any(|t| matches!(t, TrackKind::App(_))) { APP_MIX_DELAY } else { MIX_DELAY };
     let mut last_device_check = clock::now();
     let mut last_app_check = clock::now();
+    // For each track, when there was last something to hear.
+    let mut heard: Vec<Option<i64>> = vec![None; tracks.len()];
 
     while !stop.load(Ordering::Relaxed) {
         for s in sources.list.iter_mut() {
@@ -1200,11 +1275,14 @@ fn session(
                 if e.code() == AUDCLNT_E_DEVICE_INVALIDATED {
                     log!("audio: {} went away: {}", s.kind.describe(), trouble::describe(&e));
                     s.lost = true;
-                } else if s.kind == Kind::Elsewhere {
-                    // Only an extra: the others carry on.
+                } else if matches!(s.kind, Kind::Elsewhere | Kind::App { .. }) {
+                    // Only an extra: the others carry on. An app gets another
+                    // try, unless it keeps failing.
                     log!("audio: reading {} failed: {}", s.kind.describe(), trouble::describe(&e));
                     s.lost = true;
-                    sources.failed.push(s.kind);
+                    if s.kind == Kind::Elsewhere || broke_early(s.health.opened) {
+                        sources.failed.push(s.kind);
+                    }
                 } else {
                     log!("audio: reading {} failed", s.kind.describe());
                     return Err(e);
@@ -1224,9 +1302,9 @@ fn session(
             sources.update_elsewhere(cfg, changed);
             set_problem(problem, sources.problem());
         }
-        if now - last_app_check > 2 * SECOND {
+        if now - last_app_check > APP_CHECK {
             last_app_check = now;
-            sources.update_apps(cfg, &tracks);
+            sources.update_apps(cfg, &tracks, detected, ring);
         }
 
         let target = (now - origin) as i128 * AUDIO_RATE as i128 / SECOND as i128 - delay as i128;
@@ -1236,12 +1314,18 @@ fn session(
             }
             let pts = origin + *pos * SECOND / AUDIO_RATE as i64;
             for (i, (&track, encoder)) in tracks.iter().zip(encoders.iter_mut()).enumerate() {
-                let open = sources.list.iter().any(|s| cfg.feeds(track, s.kind));
-                let app = if let TrackKind::App(a) = track { Some(&cfg.apps[a].name) } else { None };
-                let goes_on = match app {
-                    Some(_) => open || ring.lock().needs_silence(i),
-                    None => open || encoder.is_some(),
-                };
+                let mut open = sources.list.iter().any(|s| cfg.feeds(track, s.kind));
+                let is_app = matches!(track, TrackKind::App(_));
+                // None for one that was found: that's in the log already.
+                let app = if let TrackKind::App(a) = track { cfg.apps.get(a).map(|a| &a.name) } else { None };
+                if is_app && app.is_none() {
+                    let loud = |s: &Source| cfg.feeds(track, s.kind) && s.block.iter().any(|v| v.abs() > follow::QUIET);
+                    if open && sources.list.iter().any(loud) {
+                        heard[i] = Some(*pos);
+                    }
+                    open = heard[i].is_some_and(|t| *pos - t < BREAK);
+                }
+                let goes_on = if is_app { open || ring.lock().needs_silence(i) } else { open || encoder.is_some() };
                 if !goes_on {
                     if encoder.take().is_some() && let Some(name) = app {
                         log!("audio: \"{name}\" isn't open any more, leaving it out of clips");
@@ -1267,7 +1351,7 @@ fn session(
                 for (o, &m) in pcm.iter_mut().zip(&mix) {
                     *o = (m.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
                 }
-                encoder.encode(&pcm, pts, &mut |p| ring.lock().push_audio(i, p, app.is_none() || open))?;
+                encoder.encode(&pcm, pts, &mut |p| ring.lock().push_audio(i, p, !is_app || open))?;
             }
             *pos += FRAME as i64;
         }
@@ -1275,6 +1359,11 @@ fn session(
     }
     problem.lock().clear();
     Ok(())
+}
+
+/// Whether an app's stream that broke was only opened a moment ago.
+fn broke_early(opened: i64) -> bool {
+    clock::now() - opened < 10 * SECOND
 }
 
 fn set_problem(problem: &Mutex<Vec<Trouble>>, now: Vec<Trouble>) {
@@ -1557,6 +1646,7 @@ mod tests {
             mic_device: String::new(),
             mic_volume: 1.0,
             separate: true,
+            detect: true,
             apps: vec![AppTrack::parse("Discord: discord.exe").unwrap()],
         };
         let heard = |c: AudioConfig| {
@@ -1570,6 +1660,65 @@ mod tests {
         // Without it, the app was missing when the microphone was on.
         assert_eq!(heard(config(false, true)), [true, true, true]);
         assert_eq!(heard(config(false, false)), [true, true, true]);
+    }
+
+    #[test]
+    fn tracks_for_found_apps_come_last_and_without_a_name() {
+        let mut c = AudioConfig {
+            system: true,
+            system_device: String::new(),
+            mic: true,
+            mic_device: String::new(),
+            mic_volume: 1.0,
+            separate: true,
+            detect: true,
+            apps: vec![AppTrack::parse("Discord: discord.exe").unwrap()],
+        };
+        let supported = app_capture_supported();
+        let names = c.track_names();
+        assert_eq!(names[..3], ["All audio", "System audio", "Microphone"]);
+        assert_eq!(names.len(), if supported { 4 + detect::SLOTS } else { 3 });
+        if supported {
+            assert_eq!(names[3], "Discord");
+            assert!(names[4..].iter().all(String::is_empty));
+            let first = TrackKind::App(1);
+            assert!(c.tracks().contains(&first));
+            assert!(c.feeds(first, Kind::App { track: 1, pid: 7 }) && !c.feeds(first, Kind::App { track: 0, pid: 7 }));
+        }
+        // What isn't in the system audio isn't looked for.
+        let off: [fn(&mut AudioConfig); 3] = [|c| c.system = false, |c| c.detect = false, |c| c.separate = false];
+        for off in off {
+            let mut c = c.clone();
+            off(&mut c);
+            assert!(!c.detects() && c.track_names().iter().all(|n| !n.is_empty()));
+        }
+        (c.mic, c.separate) = (false, false);
+        assert_eq!(c.track_names(), ["SoundHandler"]);
+    }
+
+    /// There may be no sound at all on a test machine, but looking for it goes
+    /// through all of Windows' lists.
+    #[test]
+    fn looks_for_apps_without_a_hitch() {
+        use std::io::Write;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let start = clock::now();
+        let processes = crate::util::processes();
+        assert!(processes.iter().any(|p| p.pid == std::process::id()));
+        let output = default_device(Kind::System);
+        let playing = playing_on(&output.as_deref().map_or(vec!["no such output"], |id| vec![id]));
+        let new = Detected::default().update(&playing, &[], &processes, |_| true);
+        let us = (clock::now() - start) / 10;
+        let _ = writeln!(
+            std::io::stderr(),
+            "app detection test: {} processes, output {}, {} playing, {} found, {us} us",
+            processes.len(),
+            if output.is_some() { "found" } else { "missing" },
+            playing.len(),
+            new.len()
+        );
     }
 
     #[test]

@@ -52,7 +52,7 @@ The picture there is a light preview, so the clip itself looks smoother and shar
 
 The picture is never re-encoded, so saving is quick and looks exactly like the original. In return, the start snaps back to the nearest keyframe before it, about one a second.
 
-**Every sound gets a lane.** Turn the game down, your friends up, or your microphone off, and hear it while the clip plays. Sounds that are off aren't left in the saved file. Clips from before, and clips with a single track, have one lane for everything. For one lane each, turn on **Separate tracks** in the settings, and on Windows 11 add apps like your game or Discord. An app only gets a lane in clips made while it was open.
+**Every sound gets a lane.** Turn the game down, your friends up, or your microphone off, and hear it while the clip plays. Sounds that are off aren't left in the saved file. On Windows 11 you don't set anything up: your game, Discord, music, or any other app gets its own lane as soon as it makes sound, and only in clips where it can be heard. Clips from before, and clips with a single track, have one lane for everything.
 
 ## Right-click, done
 
@@ -129,7 +129,7 @@ A replay recorder runs all the time, for the few moments you want to keep. So ev
 
 - **Hotkeys:** any key with Ctrl, Alt or Shift, like <kbd>Ctrl</kbd>+<kbd>\\</kbd>, even if another app already uses it or blocks it. Then both apps react. Holding <kbd>Shift</kbd> as well, to run in a game, doesn't get in the way. One limit: if the app in front runs as administrator, and another app has the same hotkey, Pirouette has to run as administrator too.
 - **Video:** monitor, resolution, 10 to 360 fps, H.264 or HEVC, bitrate, and whether the cursor is drawn.
-- **Audio:** system sound from the default or a chosen output (if the default is silent and another output isn't, Pirouette records that one too), plus a microphone with its own volume. If your voice is only on one side of it, like with many audio interfaces, it still goes to both ears. Each can get a separate track. On Windows 11, single apps can too (`Discord: discord.exe`), and an app that's closed is left out of the clip.
+- **Audio:** system sound from the default or a chosen output (if the default is silent and another output isn't, Pirouette records that one too), plus a microphone with its own volume. If your voice is only on one side of it, like with many audio interfaces, it still goes to both ears. Each gets a separate track, unless you turn off **Separate tracks**. On Windows 11, so does every app that makes sound, up to six at once. They're looked for every two seconds, so the very first moment of an app's sound may only be on the main track. Programs that pass on the sound of others, like Voicemeeter or OBS, are left out. You can also add tracks yourself, to put several apps on one (`Voice: discord.exe, ts3client.exe`). An app that's closed is left out of the clip.
 - **Clip names:** after the app on screen, like `cs2 2026-12-26 21-14-03.mp4`. That's how the window sorts them by game.
 - **Audio trouble:** if a device can't be recorded, a warning sign shows up at the bottom of the window. Click it for what's wrong and how to fix it, and for details to send to someone who helps you.
 

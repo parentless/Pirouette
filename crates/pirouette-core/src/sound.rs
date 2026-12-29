@@ -59,10 +59,12 @@ pub struct Levels {
 
 fn kind(name: &str) -> Kind {
     let lower = name.to_lowercase();
-    let voice = ["voice", "chat", "discord", "teamspeak", "ts3", "mumble", "party", "call"];
+    let voice = ["voice", "chat", "discord", "teamspeak", "teams", "ts3", "mumble", "party", "call"];
+    let games = ["call of duty", "vrchat", "party animals"];
     match name {
         SYSTEM => Kind::System,
         MICROPHONE => Kind::Microphone,
+        _ if games.iter().any(|g| lower.contains(g)) => Kind::App,
         _ if voice.iter().any(|v| lower.contains(v)) => Kind::Voice,
         _ => Kind::App,
     }
@@ -212,6 +214,12 @@ mod tests {
         // Without app tracks the system audio is all there is besides the mic.
         let l = levels(&["All audio", "System audio", "Microphone"]);
         assert!(l.lanes.iter().all(|l| l.on) && !l.system_is_extra());
+    }
+
+    #[test]
+    fn games_are_not_voice_chat() {
+        assert_eq!(["Discord", "Teams", "Voice call", "TeamSpeak"].map(kind), [Kind::Voice; 4]);
+        assert_eq!(["Call of Duty", "VRChat", "Party Animals", "VALORANT"].map(kind), [Kind::App; 4]);
     }
 
     #[test]

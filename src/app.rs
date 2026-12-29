@@ -164,7 +164,13 @@ pub fn run(first_run: bool) {
         )
         .unwrap();
 
-        let cfg = Config::load();
+        let mut cfg = Config::load();
+        if crate::audio::app_capture_supported() && cfg.turn_on_detection() {
+            log!("this version finds apps by itself, turning on separate tracks");
+            if let Err(e) = cfg.save() {
+                log!("couldn't save config: {e}");
+            }
+        }
         // The startup entry used to be called Bufferless: the one below replaces it.
         if util::remove_legacy_autostart() {
             log!("removed the old Bufferless startup entry");

@@ -777,6 +777,13 @@ impl Mp4Writer {
         })
     }
 
+    /// For a track whose app wasn't known at the start.
+    pub fn name_audio_track(&mut self, track: usize, name: String) {
+        if let Some(old) = self.audio_names.get_mut(track) {
+            *old = name;
+        }
+    }
+
     pub fn set_format(&mut self, format: VideoFormat) {
         self.format = Some(format);
     }

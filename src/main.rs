@@ -14,6 +14,7 @@ mod capture;
 mod clock;
 mod config;
 mod cursor;
+mod detect;
 mod encoder;
 mod follow;
 mod games;
