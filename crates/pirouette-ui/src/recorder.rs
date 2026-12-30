@@ -42,6 +42,9 @@ pub struct Recorder {
     pub hotkey_name: fn(u32, u32) -> String,
     /// Play a .wav file, or the built-in chime for "".
     pub play_sound: fn(&str),
+    /// Put a picture on the clipboard: width, height, BGRA rows from the top,
+    /// and the PNG file it comes from, if it's one.
+    pub copy_picture: fn(u32, u32, &[u8], Option<&[u8]>) -> Result<(), String>,
 }
 
 impl Default for Recorder {
@@ -54,6 +57,7 @@ impl Default for Recorder {
             running_apps: Vec::new,
             hotkey_name: crate::hotkey::plain_name,
             play_sound: |_| {},
+            copy_picture: |_, _, _, _| Err("Copying pictures only works on Windows".into()),
         }
     }
 }

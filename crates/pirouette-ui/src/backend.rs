@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime};
 use pirouette_core::clips::{ClipInfo, Stamp};
 use pirouette_core::discord::{AIM, Plan};
 use pirouette_core::recycled::{self, Deleted, Known};
+use pirouette_core::shots;
 use pirouette_core::mp4::{Aac, Movie, Probe, Sound, TrimRange, TrimResult};
 use pirouette_core::settings::{AudioTrouble, Config, RecorderStatus};
 use pirouette_core::sound::{Action, Levels};
@@ -51,6 +52,8 @@ pub fn load_config() -> Config {
     if is_demo() {
         return Config {
             save_folder: demo::dir(),
+            shot_folder: demo::dir().join("shots"),
+            screenshots: std::env::var("PIROUETTE_DEMO_SHOTS").as_deref() != Ok("off"),
             microphone: true,
             low_impact: true,
             start_with_windows: true,
@@ -159,13 +162,24 @@ pub fn scan(folder: &Path) -> Vec<ClipInfo> {
     v
 }
 
-/// What was deleted from the clips folder.
+pub fn scan_shots(folder: &Path) -> Vec<ClipInfo> {
+    shots::scan(folder)
+}
+
+/// Where clips and screenshots are saved.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Folders {
+    pub clips: PathBuf,
+    pub shots: PathBuf,
+}
+
+/// What was deleted from those folders.
 #[derive(Default)]
 pub struct Bin {
-    /// Where that is, and when something last came or went.
-    pub dir: Option<PathBuf>,
-    pub modified: Option<SystemTime>,
-    /// The newest deletion first.
+    /// Where that is, and when something last came or went. Every drive has a
+    /// place of its own.
+    pub places: Vec<(PathBuf, Option<SystemTime>)>,
+    /// Screenshots too. The newest deletion first.
     pub clips: Vec<Deleted>,
 }
 
@@ -173,20 +187,26 @@ pub fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-pub fn deleted(folder: &Path) -> Bin {
-    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
-    let Some(dir) = (if is_demo() { Some(demo::bin(folder)) } else { platform::recycle_bin(folder) }) else {
-        return Bin::default();
-    };
-    // Before looking: what changes from here on is found the next time.
-    let modified = modified(&dir);
+pub fn deleted(folders: &Folders) -> Bin {
+    type Scan = fn(&Path, &Path, &mut Known) -> Vec<Deleted>;
+    static KNOWN: Mutex<[Option<Known>; 2]> = Mutex::new([None, None]);
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    let mut clips = recycled::scan(&dir, folder, known.get_or_insert_default());
-    clips.retain(|d| !d.clip.file_name.contains(TEMP_MARK));
-    if is_demo() {
-        clips.iter_mut().for_each(|d| d.clip.duration_secs = demo::duration(&d.original));
+    let kinds: [(&Path, Scan); 2] = [(&folders.clips, recycled::scan), (&folders.shots, recycled::scan_shots)];
+    let mut bin = Bin::default();
+    for ((folder, scan), known) in kinds.into_iter().zip(known.iter_mut()) {
+        let Some(dir) = (if is_demo() { Some(demo::bin(folder)) } else { platform::recycle_bin(folder) }) else { continue };
+        if !bin.places.iter().any(|(there, _)| *there == dir) {
+            // Before looking: what changes from here on is found the next time.
+            bin.places.push((dir.clone(), modified(&dir)));
+        }
+        bin.clips.extend(scan(&dir, folder, known.get_or_insert_default()));
     }
-    Bin { dir: Some(dir), modified, clips }
+    recycled::sort(&mut bin.clips);
+    bin.clips.retain(|d| !d.clip.file_name.contains(TEMP_MARK));
+    if is_demo() {
+        bin.clips.iter_mut().filter(|d| !d.is_shot()).for_each(|d| d.clip.duration_secs = demo::duration(&d.original));
+    }
+    bin
 }
 
 /// Ok(true) = moved to the Recycle Bin, Ok(false) = deleted for good.
@@ -287,7 +307,37 @@ pub fn peaks(path: &Path, track: usize, duration: f64, n: usize, progress: &mut 
 /// `name`: what the clip is called, or was before it was deleted. The demo goes
 /// by that.
 pub fn thumbnail(path: &Path, name: &Path, max_width: u32) -> pirouette_media::Result<Rgba> {
+    if shots::is_picture(name) {
+        return small_picture(path, max_width);
+    }
     if is_demo() { demo::thumbnail(name, max_width) } else { pirouette_media::thumbnail(path, max_width) }
+}
+
+/// Whatever its extension says it is.
+fn open_picture(path: &Path) -> Result<image::DynamicImage, String> {
+    let reader = image::ImageReader::open(path).and_then(|r| r.with_guessed_format()).map_err(|e| e.to_string())?;
+    reader.decode().map_err(|e| e.to_string())
+}
+
+/// A picture to go in a 16:9 frame this wide, in its own shape.
+fn small_picture(path: &Path, max_width: u32) -> Result<Rgba, String> {
+    let mut img = open_picture(path)?;
+    let max_height = max_width * 9 / 16;
+    if img.width() > max_width || img.height() > max_height {
+        img = img.thumbnail(max_width, max_height);
+    }
+    let img = img.into_rgba8();
+    Ok(Rgba { width: img.width(), height: img.height(), pixels: img.into_raw() })
+}
+
+/// Put a screenshot on the clipboard as a picture, to paste anywhere.
+pub fn copy_picture(path: &Path) -> Result<(), String> {
+    let img = open_picture(path)?.into_rgba8();
+    let (width, height) = img.dimensions();
+    let mut pixels = img.into_raw();
+    pixels.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+    let file = std::fs::read(path).ok().filter(|b| b.starts_with(b"\x89PNG"));
+    (recorder().copy_picture)(width, height, &pixels, file.as_deref())
 }
 
 pub fn compress(job: &CompressJob, progress: &dyn Fn(f32), cancel: &AtomicBool) -> pirouette_media::Result<Compressed> {
@@ -424,6 +474,7 @@ mod demo {
         let d = dir();
         let _ = std::fs::create_dir_all(&d);
         let _ = std::fs::create_dir_all(d.join("config"));
+        seed_shots(&d.join("shots"));
         let empty = std::fs::read_dir(&d)
             .map(|r| !r.flatten().any(|e| e.path().extension().is_some_and(|x| x == "mp4")))
             .unwrap_or(true);
@@ -437,6 +488,24 @@ mod demo {
             if let Ok(f) = File::create(d.join(format!("{name}.mp4"))) {
                 let _ = f.set_len(size * pirouette_core::discord::MB);
             }
+        }
+    }
+
+    /// Real pictures: whole screens, a window and a part.
+    fn seed_shots(folder: &Path) {
+        if folder.exists() || std::fs::create_dir_all(folder).is_err() {
+            return;
+        }
+        let shots = [
+            ("cs2 2026-12-16 21-15-20", 1920, 1080),
+            ("desktop 2026-12-16 19-02-11 (window)", 900, 700),
+            ("valorant 2026-12-15 20-12-58 (area)", 640, 200),
+            ("apex 2026-12-14 23-01-37", 1920, 1080),
+        ];
+        for (name, w, h) in shots {
+            let g = hash(name);
+            let img = image::RgbaImage::from_fn(w, h, |x, y| image::Rgba(rgb_at(g, x as f32 / w as f32, y as f32 / h as f32, 0.5)));
+            let _ = img.save(folder.join(format!("{name}.png")));
         }
     }
 

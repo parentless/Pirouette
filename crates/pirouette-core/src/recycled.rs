@@ -1,15 +1,16 @@
-//! Clips in Windows' Recycle Bin. Each drive has a folder per user for it,
+//! Clips and screenshots in Windows' Recycle Bin. Each drive has a folder per user for it,
 //! where a deleted file is two: `$RXXXXXX.mp4`, the file itself, and
 //! `$IXXXXXX.mp4`, which says where it was, its size and when it was deleted.
 //! Both are read and moved like any file here, so it all runs on any OS.
-//! Only what came from the clips folder is ever listed or touched.
+//! Only what came from their own folders is ever listed or touched.
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::clips::{ClipInfo, parse_name, read_clip, unused_copy_path};
+use crate::clips::{ClipInfo, is_clip, parse_name, read_clip, unused_copy_path};
+use crate::shots::is_picture;
 
 /// A clip in the Recycle Bin.
 #[derive(Clone, Debug)]
@@ -72,6 +73,19 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 /// The clips in `bin` that were deleted from `folder`, the newest deletion
 /// first.
 pub fn scan(bin: &Path, folder: &Path, known: &mut Known) -> Vec<Deleted> {
+    list(bin, folder, is_clip, known)
+}
+
+/// The same for screenshots. `known` has to be another one.
+pub fn scan_shots(bin: &Path, folder: &Path, known: &mut Known) -> Vec<Deleted> {
+    list(bin, folder, is_picture, known)
+}
+
+pub fn sort(list: &mut [Deleted]) {
+    list.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.clip.file_name.cmp(&a.clip.file_name)));
+}
+
+fn list(bin: &Path, folder: &Path, wanted: fn(&Path) -> bool, known: &mut Known) -> Vec<Deleted> {
     let of = (bin.to_path_buf(), folder.to_path_buf());
     if known.of != of {
         *known = Known { of, files: HashMap::new() };
@@ -84,7 +98,7 @@ pub fn scan(bin: &Path, folder: &Path, known: &mut Known) -> Vec<Deleted> {
     for entry in std::fs::read_dir(bin).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let Some(rest) = name.to_str().and_then(|n| n.strip_prefix("$I")) else { continue };
-        if !rest.to_lowercase().ends_with(".mp4") {
+        if !wanted(Path::new(rest)) {
             continue;
         }
         let found = match known.files.remove(&name) {
@@ -110,11 +124,15 @@ pub fn scan(bin: &Path, folder: &Path, known: &mut Known) -> Vec<Deleted> {
     known.files = files;
     // Restored or deleted by someone else, with the description left behind.
     let mut list: Vec<Deleted> = known.files.values().flatten().filter(|d| d.clip.path.exists()).cloned().collect();
-    list.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.clip.file_name.cmp(&a.clip.file_name)));
+    sort(&mut list);
     list
 }
 
 impl Deleted {
+    pub fn is_shot(&self) -> bool {
+        is_picture(&self.original)
+    }
+
     /// Names in the Recycle Bin are random, so they can come back for another
     /// file. Make sure it's still this one.
     fn check(&self) -> io::Result<()> {
@@ -150,7 +168,8 @@ impl Deleted {
 /// Windows does this itself.
 pub fn put(bin: &Path, path: &Path, at: SystemTime) -> io::Result<()> {
     std::fs::create_dir_all(bin)?;
-    let rest = |n: u32| format!("{n:06X}.mp4");
+    let extension = path.extension().unwrap_or_default().to_string_lossy();
+    let rest = |n: u32| format!("{n:06X}.{extension}");
     let n = (0..).find(|&n| !bin.join(format!("$I{}", rest(n))).exists()).unwrap_or(0);
     let ticks = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64 / 100 + EPOCHS * 10_000_000;
     let name: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
@@ -285,6 +304,27 @@ mod tests {
         // And one that's restored from Windows disappears.
         std::fs::rename(&file, &away).unwrap();
         assert!(place.scan(&mut known).is_empty());
+    }
+
+    #[test]
+    fn screenshots_are_found_on_their_own() {
+        let place = Place::new("shots");
+        let (mut clips, mut shots) = (Known::default(), Known::default());
+        // Clips and screenshots may well be saved to the same folder.
+        place.delete("cs2 2026-10-02 21-14-03.mp4", 1);
+        place.delete("cs2 2026-10-02 21-14-05 (window).png", 2);
+        place.delete("cs2 2026-10-02 21-14-07.jpg", 3);
+        assert_eq!(names(&place.scan(&mut clips)), ["cs2 2026-10-02 21-14-03.mp4"]);
+        for _ in 0..2 {
+            let list = scan_shots(&place.bin(), &place.clips(), &mut shots);
+            assert_eq!(names(&list), ["cs2 2026-10-02 21-14-07.jpg", "cs2 2026-10-02 21-14-05 (window).png"]);
+            assert!(list.iter().all(|d| d.is_shot()) && list[0].clip.game == "cs2");
+        }
+        let list = scan_shots(&place.bin(), &place.clips(), &mut shots);
+        assert_eq!(list[1].restore().unwrap(), place.clips().join("cs2 2026-10-02 21-14-05 (window).png"));
+        list[0].erase().unwrap();
+        assert!(scan_shots(&place.bin(), &place.clips(), &mut shots).is_empty());
+        assert_eq!(place.scan(&mut clips).len(), 1);
     }
 
     #[test]

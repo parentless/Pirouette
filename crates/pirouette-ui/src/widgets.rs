@@ -156,9 +156,9 @@ pub fn toggle(id: &'static str, v: f32) -> Stateful<Div> {
 
 pub const SEGMENT_W: f32 = 62.0;
 
-/// The segmented control's box with its highlight at `slide` (in options).
-/// Add the options as children with [`segment_option`].
-pub fn segmented(slide: f32) -> Div {
+/// The segmented control's box with its highlight at `slide` (in options),
+/// each option `width` wide. Add them as children with [`segment_option`].
+pub fn segmented(slide: f32, width: f32) -> Div {
     div()
         .relative()
         .flex_none()
@@ -170,18 +170,18 @@ pub fn segmented(slide: f32) -> Div {
         .child(
             gfx::fill(Kind::Segment, 6.)
                 .absolute()
-                .left(px(3. + SEGMENT_W * slide))
+                .left(px(3. + width * slide))
                 .top(px(3.))
-                .w(px(SEGMENT_W))
+                .w(px(width))
                 .h(px(26.)),
         )
 }
 
-pub fn segment_option(id: impl Into<ElementId>, label: &'static str, on: bool) -> Stateful<Div> {
+pub fn segment_option(id: impl Into<ElementId>, label: &'static str, on: bool, width: f32) -> Stateful<Div> {
     div()
         .id(id)
         .relative()
-        .w(px(SEGMENT_W))
+        .w(px(width))
         .h(px(26.))
         .flex()
         .items_center()

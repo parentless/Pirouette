@@ -8,6 +8,7 @@ pub mod discord;
 pub mod mp4;
 pub mod recycled;
 pub mod settings;
+pub mod shots;
 pub mod sound;
 
 pub use clips::ClipInfo;

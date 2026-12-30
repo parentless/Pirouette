@@ -17,6 +17,7 @@ use crate::jobs::{self, Tx};
 use crate::msg::Msg;
 use crate::platform;
 use crate::recorder::Hevc;
+use crate::shots::KINDS;
 use crate::view_settings::Part;
 
 /// A setting (or action) that opens a list to pick from.
@@ -54,6 +55,9 @@ pub struct OpenPick {
 pub enum Hotkey {
     Save,
     Record,
+    ShotScreen,
+    ShotWindow,
+    ShotPick,
 }
 
 /// Waiting for a new hotkey.
@@ -102,10 +106,26 @@ impl Pick {
 }
 
 impl Hotkey {
+    pub const ALL: [Hotkey; 5] = [Hotkey::Save, Hotkey::Record, Hotkey::ShotScreen, Hotkey::ShotWindow, Hotkey::ShotPick];
+
+    /// As the settings call it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Hotkey::Save => "Save clip",
+            Hotkey::Record => "Record",
+            Hotkey::ShotScreen => "Full screen",
+            Hotkey::ShotWindow => "Window",
+            Hotkey::ShotPick => "Pick",
+        }
+    }
+
     fn keys(self) -> (&'static str, &'static str) {
         match self {
             Hotkey::Save => ("hotkey_modifiers", "hotkey_key"),
             Hotkey::Record => ("record_hotkey_modifiers", "record_hotkey_key"),
+            Hotkey::ShotScreen => ("shot_screen_modifiers", "shot_screen_key"),
+            Hotkey::ShotWindow => ("shot_window_modifiers", "shot_window_key"),
+            Hotkey::ShotPick => ("shot_pick_modifiers", "shot_pick_key"),
         }
     }
 }
@@ -232,6 +252,9 @@ impl PirouetteApp {
             "gpu_priority" => ["low", "normal", "high"].iter().position(|v| *v == self.config.gpu_priority).unwrap_or(1) as f32,
             "theme" => ["system", "light", "dark"].iter().position(|v| *v == self.config.theme).unwrap_or(0) as f32,
             "video_format" => (self.config.video_format == "hevc") as u8 as f32,
+            "shot_format" => (self.config.shot_format == "jpg") as u8 as f32,
+            // Not a setting: the filter on the page with them.
+            "shot_kind" => KINDS.iter().position(|(kind, _)| *kind == self.shots.kind).unwrap_or(0) as f32,
             _ => self.config.flag(key).is_some_and(|on| *on) as u8 as f32,
         };
         let slide = self.slides.entry(key).or_insert_with(|| Tween::at(to));
@@ -255,12 +278,13 @@ impl PirouetteApp {
         cx.notify();
     }
 
-    /// `gpu_priority`, `theme`, `accent` or `video_format`.
+    /// `gpu_priority`, `theme`, `accent`, `video_format` or `shot_format`.
     pub fn set_word(&mut self, key: &'static str, value: &str, cx: &mut Context<Self>) {
         let field = match key {
             "theme" => &mut self.config.theme,
             "accent" => &mut self.config.accent,
             "video_format" => &mut self.config.video_format,
+            "shot_format" => &mut self.config.shot_format,
             _ => &mut self.config.gpu_priority,
         };
         if field != value {
@@ -527,6 +551,18 @@ impl PirouetteApp {
         });
     }
 
+    pub fn browse_shot_folder(&mut self, cx: &mut Context<Self>) {
+        self.browse(true, cx, |app, path, cx| {
+            if app.config.shot_folder == path {
+                return;
+            }
+            app.config.shot_folder = path.into();
+            app.save(vec![("shot_folder", path.to_string_lossy().into_owned())]);
+            app.scan_again();
+            cx.notify();
+        });
+    }
+
     pub fn browse_sound(&mut self, cx: &mut Context<Self>) {
         self.browse(false, cx, |app, path, cx| {
             if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
@@ -637,9 +673,9 @@ impl PirouetteApp {
             self.say("Add Ctrl or Alt: on its own, that key would stop working everywhere else", true, cx);
             return;
         }
-        let other = if which == Hotkey::Save { Hotkey::Record } else { Hotkey::Save };
-        if key != 0 && self.hotkey(other) == (modifiers, key) {
-            self.say("The other hotkey already uses that", true, cx);
+        let taken = Hotkey::ALL.into_iter().find(|&other| other != which && self.hotkey(other) == (modifiers, key));
+        if let Some(other) = taken.filter(|_| key != 0) {
+            self.say(format!("“{}” already uses that", other.name()), true, cx);
             return;
         }
         let names = which.keys();

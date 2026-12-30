@@ -136,6 +136,13 @@ pub const MENU: [MenuItem; 7] = [
     MenuItem { act: Act::Delete, label: "Delete", icon: Icon::Trash, kbd: "Del", sep_before: true },
 ];
 
+pub const SHOT_MENU: [MenuItem; 4] = [
+    item(Act::Open, "Open", Icon::Full, "↵"),
+    item(Act::CopyPicture, "Copy picture", Icon::Copy, "Ctrl C"),
+    item(Act::Show, "Show in folder", Icon::Folder, ""),
+    MenuItem { act: Act::Delete, label: "Delete", icon: Icon::Trash, kbd: "Del", sep_before: true },
+];
+
 const MENU_W: f32 = 236.0;
 const ITEM_H: f32 = 32.0;
 /// The item with a line of explanation under its name.
@@ -157,9 +164,9 @@ fn item_height(it: &MenuItem) -> f32 {
     if it.sep_before { h + SEP_H } else { h }
 }
 
-/// The menu's real height, so it can be kept inside the window.
-fn menu_height() -> f32 {
-    MENU.iter().map(item_height).sum::<f32>() + 2.0 * MENU_PAD
+/// A menu's real height, so it can be kept inside the window.
+fn menu_height(items: &[MenuItem]) -> f32 {
+    items.iter().map(item_height).sum::<f32>() + 2.0 * MENU_PAD
 }
 
 /// Where the sizes go when the menu is at `x`, `y`: to the right of "Compress
@@ -189,7 +196,7 @@ fn step_menu(items: std::ops::Range<usize>, from: Option<usize>, dir: i32, enabl
     None
 }
 
-/// The items, or the sizes.
+/// The clips' items, or the sizes.
 fn menu_items(sizes: bool) -> std::ops::Range<usize> {
     if sizes { MENU.len()..MENU.len() + COMPRESS_SIZES.len() } else { 0..MENU.len() }
 }
@@ -263,6 +270,9 @@ impl Render for PirouetteApp {
         } else if settings {
             // Nothing scrolls into its top strip.
             (self.render_settings(window, cx).into_any_element(), true)
+        } else if self.tab == Tab::Shots {
+            let at_top = self.shots_at_top();
+            (self.render_shots(window, cx).into_any_element(), at_top)
         } else if self.tab == Tab::Deleted {
             let at_top = self.deleted_at_top();
             (self.render_deleted(cx).into_any_element(), at_top)
@@ -395,6 +405,9 @@ impl PirouetteApp {
         if k == "z" && m.secondary() {
             return self.undo_delete(cx);
         }
+        if self.tab == Tab::Shots {
+            return self.shots_key(ev, cx);
+        }
         if self.tab == Tab::Deleted {
             return self.deleted_key(ev, cx);
         }
@@ -436,12 +449,21 @@ impl PirouetteApp {
         }
     }
 
-    fn menu_from_keyboard(&mut self, cx: &mut Context<Self>) {
-        if self.focused_pos().is_none() {
-            self.selected = None;
-            self.move_focus(0, 0, cx);
-        }
-        if let Some(p) = self.selected.clone() {
+    pub fn menu_from_keyboard(&mut self, cx: &mut Context<Self>) {
+        let path = if self.tab == Tab::Shots {
+            if self.shots.focused_pos().is_none() {
+                self.shots.selected = None;
+                self.move_in_shots(0, 0, cx);
+            }
+            self.shots.selected.clone()
+        } else {
+            if self.focused_pos().is_none() {
+                self.selected = None;
+                self.move_focus(0, 0, cx);
+            }
+            self.selected.clone()
+        };
+        if let Some(p) = path {
             let b = self.sel_bounds.get();
             let pos = point(b.origin.x + px(28.), b.origin.y + px(28.));
             self.open_menu(p, pos, false, cx);
@@ -450,7 +472,8 @@ impl PirouetteApp {
 
     /// Whether something in the menu (as in `Menu::sel`) can be used on `path`.
     fn menu_enabled(&self, path: &std::path::Path, i: usize) -> bool {
-        let act = MENU.get(i).map_or(Act::CompressTo, |it| it.act);
+        let items = self.menu.as_ref().map_or(&MENU[..], |m| m.items);
+        let act = items.get(i).map_or(Act::CompressTo, |it| it.act);
         if !two_lines(act) {
             return true;
         }
@@ -464,7 +487,7 @@ impl PirouetteApp {
 
     fn menu_key(&mut self, k: &str, cx: &mut Context<Self>) {
         let Some(m) = self.menu.as_ref() else { return };
-        let (sel, path) = (m.sel, m.path.clone());
+        let (sel, path, items) = (m.sel, m.path.clone(), m.items);
         let size = sel.and_then(|s| s.checked_sub(MENU.len()));
         let choose = |this: &mut Self, sel: Option<usize>, cx: &mut Context<Self>| {
             if let Some(m) = this.menu.as_mut() {
@@ -476,7 +499,8 @@ impl PirouetteApp {
             "escape" => self.close_menu(true, cx),
             "down" | "up" => {
                 let dir = if k == "down" { 1 } else { -1 };
-                let next = step_menu(menu_items(size.is_some()), sel, dir, |i| self.menu_enabled(&path, i));
+                let range = if size.is_some() { menu_items(true) } else { 0..items.len() };
+                let next = step_menu(range, sel, dir, |i| self.menu_enabled(&path, i));
                 if size.is_none() {
                     self.show_sizes(false, cx);
                 }
@@ -488,7 +512,7 @@ impl PirouetteApp {
             }
             "enter" | "right" => {
                 let Some(s) = sel.filter(|&s| self.menu_enabled(&path, s)) else { return };
-                match (MENU.get(s).map(|it| it.act), size) {
+                match (items.get(s).map(|it| it.act), size) {
                     (Some(Act::CompressTo), _) => {
                         self.show_sizes(true, cx);
                         let first = step_menu(menu_items(true), None, 1, |i| self.menu_enabled(&path, i));
@@ -559,14 +583,14 @@ impl PirouetteApp {
         if !m.sizes.done(now) {
             window.request_animation_frame();
         }
-        let (path, ver, closing, animate, sel) = (m.path.clone(), m.ver, m.closing, m.animate, m.sel);
+        let (path, items, ver, closing, animate, sel) = (m.path.clone(), m.items, m.ver, m.closing, m.animate, m.sel);
         let vp = window.viewport_size();
         let x = f32::from(m.pos.x).min(f32::from(vp.width) - MENU_W - 8.0).max(4.0);
-        let y = f32::from(m.pos.y).min(f32::from(vp.height) - menu_height() - 8.0).max(4.0);
+        let y = f32::from(m.pos.y).min(f32::from(vp.height) - menu_height(items) - 8.0).max(4.0);
         let size = self.clip(&path).map_or(0, |c| c.size);
 
         let mut panel = menu_box("menu", x, y, MENU_W);
-        for (i, it) in MENU.iter().enumerate() {
+        for (i, it) in items.iter().enumerate() {
             if it.sep_before {
                 panel = panel.child(div().flex_none().h(px(1.)).mx(px(4.)).my(px(5.)).bg(c(0x34262a)));
             }
@@ -762,7 +786,8 @@ mod tests {
         assert_eq!(step_menu(0..7, Some(2), 1, not_compress), Some(4));
         assert_eq!(step_menu(0..7, Some(4), -1, not_compress), Some(2));
         assert_eq!(step_menu(0..7, Some(6), 1, not_compress), Some(0));
-        assert_eq!(menu_height(), 5.0 * 32.0 + 2.0 * 45.0 + 11.0 + 10.0);
+        assert_eq!(menu_height(&MENU), 5.0 * 32.0 + 2.0 * 45.0 + 11.0 + 10.0);
+        assert_eq!(menu_height(&SHOT_MENU), 4.0 * 32.0 + 11.0 + 10.0);
     }
 
     #[test]
@@ -963,8 +988,8 @@ mod window_tests {
         assert_eq!(now(cx), ((1, 0x79), false));
         cx.simulate_click(button, Default::default());
         assert_eq!(now(cx), ((1, 0x79), true));
-        // Not without a modifier, and not what Record uses.
-        cx.simulate_keystrokes("g ctrl-alt-f9");
+        // Not without a modifier, and not what Record or a screenshot uses.
+        cx.simulate_keystrokes("g ctrl-alt-f9 alt-f12");
         assert_eq!(now(cx), ((1, 0x79), true));
         cx.simulate_keystrokes("ctrl-shift-s");
         assert_eq!(now(cx), ((6, 0x53), false));
@@ -1203,8 +1228,8 @@ mod window_tests {
             cx.run_until_parked();
             cx.update(|_, cx| app.read(cx).help.is_some())
         };
-        // Right above Deleted and Settings, at the end of the line.
-        let sign = cx.update(|window, _| point(px(SIDE_W - 28.), window.viewport_size().height - px(104.)));
+        // Right above Screenshots, Deleted and Settings, at the end of the line.
+        let sign = cx.update(|window, _| point(px(SIDE_W - 28.), window.viewport_size().height - px(142.)));
         set(status(vec![]), cx);
         cx.simulate_click(sign, Default::default());
         assert!(!open(cx), "nothing is wrong");
@@ -1326,6 +1351,54 @@ mod window_tests {
         assert!(rest(&[true], 100));
         assert!(rest(&[false, true], 500), "on its way to the sizes");
         assert!(rest(&[false], 100) && !rest(&[], 200));
+    }
+
+    #[gpui::test]
+    fn screenshot_settings_work_unless_they_are_off(cx: &mut TestAppContext) {
+        use crate::settings::Hotkey;
+        use crate::view_settings::Part;
+        crate::backend::use_demo();
+        let (app, cx) = cx.add_window_view(|window, cx| PirouetteApp::new(window, cx));
+        app.update(cx, |app, cx| {
+            app.show_settings(cx);
+            app.show_part(Part::Shots, cx);
+        });
+        cx.run_until_parked();
+        // The rows of the first card, at the right: the switch for all of it,
+        // then the hotkey for the full screen.
+        let right = cx.update(|window, _| window.viewport_size().width);
+        let (switch, hotkey) = (point(right - px(64.), px(TOP_H + 184.)), point(right - px(90.), px(TOP_H + 184. + 59.)));
+        let state = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                let app = app.read(cx);
+                (app.config.screenshots, app.hotkey(Hotkey::ShotScreen), app.recording.is_some())
+            })
+        };
+        assert_eq!(state(cx), (true, (1, 0x7a), false));
+        cx.simulate_click(hotkey, Default::default());
+        assert_eq!(state(cx), (true, (1, 0x7a), true));
+        // Taken by the window screenshot, by "Save clip", and then a free one.
+        cx.simulate_keystrokes("alt-f12 alt-f10");
+        assert_eq!(state(cx), (true, (1, 0x7a), true));
+        cx.simulate_keystrokes("ctrl-f12");
+        assert_eq!(state(cx), (true, (2, 0x7b), false));
+        // Off: its hotkeys can't be changed, and on again they're the same.
+        cx.simulate_click(switch, Default::default());
+        cx.run_until_parked();
+        cx.simulate_click(hotkey, Default::default());
+        assert_eq!(state(cx), (false, (2, 0x7b), false));
+        cx.simulate_click(switch, Default::default());
+        cx.run_until_parked();
+        assert_eq!(state(cx), (true, (2, 0x7b), false));
+        app.update(cx, |app, cx| {
+            app.set_word("shot_format", "jpg", cx);
+            assert_eq!(app.config.shot_format, "jpg");
+            for key in ["shot_resize", "shot_cursor", "shot_copy", "shot_notifications"] {
+                let before = app.config.flag(key).copied().unwrap();
+                app.toggle_setting(key, cx);
+                assert_eq!(app.config.flag(key).copied(), Some(!before), "{key}");
+            }
+        });
     }
 
     #[gpui::test]

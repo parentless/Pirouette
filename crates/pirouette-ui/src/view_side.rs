@@ -106,13 +106,15 @@ impl PirouetteApp {
         if self.nav_pill.target() != row as f32 {
             self.nav_pill = Tween::at(row as f32);
         }
-        for (tab, fade) in [(Tab::Settings, &mut self.settings_fade), (Tab::Deleted, &mut self.deleted_fade)] {
+        let fades =
+            [(Tab::Shots, &mut self.shots_fade), (Tab::Deleted, &mut self.deleted_fade), (Tab::Settings, &mut self.settings_fade)];
+        for (tab, fade) in fades {
             let shade = if on_page && self.tab == tab { 1.0 } else { 0.0 };
             if fade.target() != shade {
                 fade.retarget(now, shade, Duration::from_millis(150));
             }
         }
-        if ![self.nav_pill, self.pill_spread, self.settings_fade, self.deleted_fade].iter().all(|t| t.done(now)) {
+        if ![self.nav_pill, self.pill_spread, self.shots_fade, self.deleted_fade, self.settings_fade].iter().all(|t| t.done(now)) {
             window.request_animation_frame();
         }
 
@@ -175,6 +177,14 @@ impl PirouetteApp {
                 )
                 .child(row)
         };
+        // Gone for those who don't want screenshots and have none.
+        let (on, count) = (on_page && self.tab == Tab::Shots, self.shots.found.len());
+        let shots = (on || count > 0 || self.config.screenshots).then(|| {
+            nav_row("shots-row", Icon::Camera, "Screenshots".into(), on, narrow)
+                .when(!narrow && count > 0, |d| d.child(nav_count(count, on)))
+                .on_click(cx.listener(|this, _, _, cx| this.show_shots(cx)))
+        });
+        let shots = shots.map(|row| page(&self.shots_fade, row).mb(px(2.)));
         let (on, count) = (on_page && self.tab == Tab::Deleted, self.bin.clips().len());
         let deleted = nav_row("bin-row", Icon::Trash, "Deleted".into(), on, narrow)
             .when(!narrow && count > 0, |d| d.child(nav_count(count, on)))
@@ -196,6 +206,7 @@ impl PirouetteApp {
             .child(div().flex_none().mt(px(4.)).mb(px(14.)).child(self.search.clone()))
             .child(div().id("nav-scroll").flex_1().min_h_0().overflow_y_scroll().child(nav))
             .child(self.render_status(cx))
+            .children(shots)
             .child(deleted.mb(px(2.)))
             .child(settings)
     }
@@ -254,7 +265,7 @@ impl PirouetteApp {
     }
 }
 
-/// How many clips a row stands for.
+/// How many files a row stands for.
 fn nav_count(n: usize, on: bool) -> gpui::Div {
     div().ml_auto().flex_none().text_size(px(11.5)).text_color(c(if on { 0xd8a9ab } else { DIM })).tnum().child(n.to_string())
 }

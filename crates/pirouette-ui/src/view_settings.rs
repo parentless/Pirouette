@@ -15,7 +15,7 @@ use crate::update;
 use crate::view::TOP_H;
 use crate::view_color::wheel;
 use crate::view_side::Tip;
-use crate::widgets::{DROPDOWN_EXTRA, Look, Tnum, action, dropdown, segment_option, segmented, shorten, toggle};
+use crate::widgets::{DROPDOWN_EXTRA, Look, SEGMENT_W, Tnum, action, dropdown, segment_option, segmented, shorten, toggle};
 
 /// A label with its explanation, and a control on the right.
 fn option(title: impl Into<SharedString>, note: impl Into<SharedString>, narrow: bool) -> Div {
@@ -49,6 +49,12 @@ fn group(name: &'static str, note: &'static str, rows: impl IntoIterator<Item = 
     div().flex_none().mt(px(22.)).child(title).child(card)
 }
 
+/// An option that only matters while another one is on.
+fn only_if(on: bool, row: Div) -> Div {
+    let cover = || div().absolute().top_0().left_0().size_full().block_mouse_except_scroll();
+    row.when(!on, |d| d.relative().opacity(0.4).child(cover()))
+}
+
 /// One tab of the page.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Part {
@@ -56,15 +62,17 @@ pub enum Part {
     Video,
     Audio,
     Clips,
+    Shots,
     Performance,
     App,
 }
 
-const PARTS: [(Part, Icon, &str); 6] = [
+const PARTS: [(Part, Icon, &str); 7] = [
     (Part::Saving, Icon::Play, "Saving"),
     (Part::Video, Icon::Screen, "Video"),
     (Part::Audio, Icon::Loud, "Audio"),
     (Part::Clips, Icon::Folder, "Clips"),
+    (Part::Shots, Icon::Camera, "Screenshots"),
     (Part::Performance, Icon::Gauge, "Performance"),
     (Part::App, Icon::Window, "App"),
 ];
@@ -149,6 +157,7 @@ impl PirouetteApp {
             Part::Video => page.child(self.video_options(now, cx)),
             Part::Audio => page.child(self.audio_options(now, cx)),
             Part::Clips => page.child(self.clip_options(now, cx)),
+            Part::Shots => page.child(self.shot_options(now, cx)).child(self.shot_saving_options(now, cx)),
             Part::Performance => page.child(self.performance_options(now, cx)).child(self.memory_options(now, cx)),
             Part::App => page
                 .child(self.look_options(now, cx))
@@ -301,6 +310,62 @@ impl PirouetteApp {
         ])
     }
 
+    fn shot_options(&mut self, now: Instant, cx: &mut Context<Self>) -> Div {
+        let on = self.config.screenshots;
+        group("Taking them", "", [
+            self.switch_row(
+                "screenshots",
+                "Take screenshots",
+                "When this is off, the hotkeys below are free for other apps.",
+                now,
+                cx,
+            ),
+            only_if(on, self.hotkey_row(Hotkey::ShotScreen, "Full screen", "The whole display, at its real size.", cx)),
+            only_if(on, self.hotkey_row(Hotkey::ShotWindow, "Window", "Only the window you're in, at the size it is.", cx)),
+            only_if(
+                on,
+                self.hotkey_row(Hotkey::ShotPick, "Pick", "Freezes the screen, so you can click a window or drag over a part of it.", cx),
+            ),
+            only_if(
+                on,
+                self.switch_row(
+                    "shot_resize",
+                    "Resize before saving",
+                    "The box stays so you can move and resize it. When this is off, it saves as soon as you let go.",
+                    now,
+                    cx,
+                ),
+            ),
+            only_if(on, self.switch_row("shot_cursor", "Mouse cursor", "Shows it in screenshots.", now, cx)),
+        ])
+    }
+
+    fn shot_saving_options(&mut self, now: Instant, cx: &mut Context<Self>) -> Div {
+        let on = self.config.screenshots;
+        let folder = self.config.shot_folder.to_string_lossy().into_owned();
+        let change = action("shot-folder", "Change…", None, Look::Mid, true, false)
+            .on_click(cx.listener(|this, _, _, cx| this.browse_shot_folder(cx)));
+        group("Saving them", "", [
+            only_if(on, self.switch_row("shot_copy", "Copy to the clipboard", "Ready to paste into Discord right away.", now, cx)),
+            only_if(
+                on,
+                option("Format", "PNG keeps every pixel exactly. JPG makes much smaller files.", self.narrow)
+                    .child(self.segments("shot_format", &[("png", "PNG"), ("jpg", "JPG")], now, cx)),
+            ),
+            only_if(on, option("Save screenshots to", folder, self.narrow).child(change)),
+            only_if(
+                on,
+                self.switch_row(
+                    "shot_notifications",
+                    "Show a notification when one is saved",
+                    "You'll still hear about it if something goes wrong.",
+                    now,
+                    cx,
+                ),
+            ),
+        ])
+    }
+
     fn performance_options(&mut self, now: Instant, cx: &mut Context<Self>) -> Div {
         let gpu_note = if self.config.low_impact {
             "Low-impact mode is on, so the recorder is using Low whatever you pick here."
@@ -436,15 +501,16 @@ impl PirouetteApp {
         now: Instant,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut seg = segmented(self.slide(key, now));
+        let mut seg = segmented(self.slide(key, now), SEGMENT_W);
         let current = match key {
             "theme" => &self.config.theme,
             "video_format" => &self.config.video_format,
+            "shot_format" => &self.config.shot_format,
             _ => &self.config.gpu_priority,
         };
         for (i, (value, label)) in options.iter().copied().enumerate() {
             seg = seg.child(
-                segment_option((key, i), label, current == value)
+                segment_option((key, i), label, current == value, SEGMENT_W)
                     .on_click(cx.listener(move |this, _, _, cx| match key {
                         "video_format" => this.set_format(value, cx),
                         _ => this.set_word(key, value, cx),
@@ -742,8 +808,8 @@ mod tests {
 
     #[test]
     fn tabs_have_the_same_room_around_their_names() {
-        let widths = [93., 87., 87., 82., 129., 76.];
-        let all: f32 = widths.iter().sum::<f32>() + 5. * TAB_GAP;
+        let widths = [93., 87., 87., 82., 127., 129., 76.];
+        let all: f32 = widths.iter().sum::<f32>() + 6. * TAB_GAP;
         let row = row_of_tabs(all + 2. * SIDES, widths);
         assert!(row.named);
         assert_eq!(row.places.map(|p| p.1), widths);

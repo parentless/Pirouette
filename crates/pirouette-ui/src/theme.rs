@@ -330,6 +330,14 @@ mod tests {
         assert_eq!(Accent::from_key("plaid"), Accent::Red);
     }
 
+    /// The recorder draws the box around a screenshot in this colour, and can't
+    /// ask here: `accent_color` in its src/shot.rs has these too.
+    #[test]
+    fn the_recorder_knows_the_ready_made_ones() {
+        let all = Accent::ALL.map(|a| shade(RED, a));
+        assert_eq!(all, [0xf14d58, 0xf0a300, 0x4fc470, 0x4b99fe, 0xa773fe, 0xf164af, 0xc1c1c1], "{all:06x?}");
+    }
+
     #[test]
     fn an_own_colour_is_the_one_that_was_picked() {
         for rgb in [0xff8800, 0x00ff7f, 0x12b5cb, 0xffffff, 0xff00ff, 0x808080] {

@@ -29,6 +29,7 @@ features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
     "Win32_Media",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
@@ -39,6 +40,7 @@ features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Environment",
     "Win32_System_IO",
@@ -64,6 +66,7 @@ features = [
 # Tests read the recorder's MP4 files back with the window's reader.
 [dev-dependencies]
 pirouette-core = { path = "crates/pirouette-core" }
+png = "0.18.1"
 
 [profile.release]
 opt-level = 3

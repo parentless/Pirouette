@@ -36,6 +36,7 @@ use crate::log;
 use crate::mux::Codec;
 use crate::pacing::{HoldPolicy, Keyframes, Pacer, Reattach, Stats, Step};
 use crate::ring::{Packet, Ring, VideoFormat};
+use crate::still::{Copy, Tap};
 
 #[derive(Clone)]
 pub struct VideoConfig {
@@ -71,14 +72,14 @@ pub struct MonitorInfo {
     pub height: u32,
 }
 
-struct Monitor {
-    adapter: IDXGIAdapter1,
-    output: IDXGIOutput1,
+pub struct Monitor {
+    pub adapter: IDXGIAdapter1,
+    pub output: IDXGIOutput1,
 }
 
 /// The screens, and the factory that listed them: it knows when that list is
 /// out of date.
-fn monitors() -> Result<(IDXGIFactory1, Vec<Monitor>)> {
+pub fn monitors() -> Result<(IDXGIFactory1, Vec<Monitor>)> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
         let mut out = Vec::new();
@@ -333,6 +334,27 @@ fn texture(
     Ok(t.unwrap())
 }
 
+pub fn create_device(
+    adapter: &IDXGIAdapter1,
+    flags: D3D11_CREATE_DEVICE_FLAG,
+) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let (mut device, mut context) = (None, None);
+    unsafe {
+        D3D11CreateDevice(
+            adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE::default(),
+            flags,
+            Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )?;
+    }
+    Ok((device.unwrap(), context.unwrap()))
+}
+
 fn duplicate(output: &IDXGIOutput1, device: &ID3D11Device) -> Result<IDXGIOutputDuplication> {
     unsafe {
         // DuplicateOutput1 is the modern path (needs per-monitor DPI awareness);
@@ -348,14 +370,28 @@ fn duplicate(output: &IDXGIOutput1, device: &ID3D11Device) -> Result<IDXGIOutput
 
 /// The desktop duplication, and whether we hold one of its frames. Dropping it
 /// releases the frame, so every way out of a session does.
-struct Duplication {
-    api: IDXGIOutputDuplication,
-    held: bool,
+pub struct Duplication {
+    pub api: IDXGIOutputDuplication,
+    pub held: bool,
 }
 
 impl Duplication {
+    pub fn new(output: &IDXGIOutput1, device: &ID3D11Device) -> Result<Self> {
+        Ok(Self { api: duplicate(output, device)?, held: false })
+    }
+
+    /// How many quarters the display is turned clockwise. Its pictures aren't.
+    pub fn quarters(&self) -> u32 {
+        match unsafe { self.api.GetDesc() }.Rotation {
+            DXGI_MODE_ROTATION_ROTATE90 => 1,
+            DXGI_MODE_ROTATION_ROTATE180 => 2,
+            DXGI_MODE_ROTATION_ROTATE270 => 3,
+            _ => 0,
+        }
+    }
+
     /// Release the frame if we hold one.
-    fn release(&mut self) -> Result<()> {
+    pub fn release(&mut self) -> Result<()> {
         if !core::mem::take(&mut self.held) {
             return Ok(());
         }
@@ -462,7 +498,7 @@ fn references(object: &impl Interface) -> u32 {
 }
 
 /// Thread entry point. Restarts the session on errors until `stop` is set.
-pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, stop: Arc<AtomicBool>, status: Arc<Mutex<String>>) {
+pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, tap: Tap, stop: Arc<AtomicBool>, status: Arc<Mutex<String>>) {
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         let _ = windows::Win32::System::Threading::SetThreadPriority(
@@ -477,7 +513,7 @@ pub fn run(cfg: VideoConfig, ring: Arc<Mutex<Ring>>, stop: Arc<AtomicBool>, stat
     let mut last_error = None;
     while !stop.load(Ordering::Relaxed) {
         let began = clock::now();
-        match session(&cfg, &ring, &stop, &status) {
+        match session(&cfg, &ring, &tap, &stop, &status) {
             Ok(Session::Stopped) => break,
             // A game switched resolution: start over right away, so the
             // buffer barely misses a beat.
@@ -510,7 +546,13 @@ enum Session {
     ModeChanged,
 }
 
-fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mutex<String>) -> Result<Session> {
+fn session(
+    cfg: &VideoConfig,
+    ring: &Mutex<Ring>,
+    tap: &Tap,
+    stop: &AtomicBool,
+    status: &Mutex<String>,
+) -> Result<Session> {
     let (factory, mut list) = monitors()?;
     if list.is_empty() {
         return Err(windows::core::Error::new(E_ACCESSDENIED, "no monitors found"));
@@ -518,23 +560,8 @@ fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mu
     let Monitor { adapter, output } = list.swap_remove(cfg.monitor.min(list.len() - 1));
     let adapter_luid: LUID = unsafe { adapter.GetDesc1()?.AdapterLuid };
 
-    let mut device = None;
-    let mut context = None;
-    unsafe {
-        D3D11CreateDevice(
-            &adapter,
-            D3D_DRIVER_TYPE_UNKNOWN,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-            Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            Some(&mut context),
-        )?;
-    }
-    let device = device.unwrap();
-    let context = context.unwrap();
+    let (device, context) =
+        create_device(&adapter, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)?;
     unsafe {
         // The encoder MFT uses this device from its own threads.
         let _ = device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
@@ -543,7 +570,9 @@ fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mu
         let _ = device.cast::<IDXGIDevice>()?.SetGPUThreadPriority(cfg.gpu_priority);
     }
 
-    let mut dupl = Some(Duplication { api: duplicate(&output, &device)?, held: false });
+    let mut dupl = Some(Duplication::new(&output, &device)?);
+    let quarters = dupl.as_ref().unwrap().quarters();
+    let display = unsafe { output.GetDesc()? }.DeviceName;
     let ddesc = unsafe { dupl.as_ref().unwrap().api.GetDesc() };
     let (src_w, src_h) = (ddesc.ModeDesc.Width, ddesc.ModeDesc.Height);
     let stretched = if cfg.keep_stretched { stretched_size(&output, (src_w, src_h)) } else { None };
@@ -729,6 +758,13 @@ fn session(cfg: &VideoConfig, ring: &Mutex<Ring>, stop: &AtomicBool, status: &Mu
                 }
             }
         }
+
+        // Someone taking a screenshot can have a copy. While the duplication is
+        // gone, the last picture may be an old one.
+        tap.answer(&display, || {
+            let current = have_frame && dupl.is_some();
+            current.then(|| Copy::start(&device, &context, &frame, quarters).ok()).flatten()
+        });
 
         // 2. Feed the encoder.
         let mut encode = |encoder: &mut Encoder, pacer: &mut Pacer, pts: i64| -> Result<()> {

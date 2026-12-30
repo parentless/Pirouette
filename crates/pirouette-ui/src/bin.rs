@@ -1,14 +1,15 @@
-//! The deleted clips: what's in the Recycle Bin from the clips folder, and
-//! putting it back or deleting it for good. `view_deleted` draws the page.
+//! What was deleted: clips and screenshots in the Recycle Bin, and putting
+//! them back or deleting it for good. `view_deleted` draws the page.
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use gpui::{Context, ListAlignment, ListState, px};
 use pirouette_core::recycled::Deleted;
+use pirouette_core::shots::is_picture;
 
 use crate::app::{PirouetteApp, Tab};
-use crate::backend::{self, Bin};
+use crate::backend::{self, Bin, Folders};
 use crate::fmt;
 use crate::jobs;
 use crate::library;
@@ -73,7 +74,7 @@ impl Page {
 
     /// Something was put there or taken away since the last look.
     pub fn is_stale(&self) -> bool {
-        self.found.dir.as_deref().is_some_and(|dir| backend::modified(dir) != self.found.modified)
+        self.found.places.iter().any(|(dir, modified)| backend::modified(dir) != *modified)
     }
 
     pub fn focused_pos(&self) -> Option<usize> {
@@ -90,16 +91,22 @@ impl Page {
 }
 
 /// Look into the Recycle Bin, on a background thread.
-pub fn look(tx: &jobs::Tx, ver: u64, folder: &Path) -> Vec<Deleted> {
-    let bin = backend::deleted(folder);
+pub fn look(tx: &jobs::Tx, ver: u64, folders: &Folders) -> Vec<Deleted> {
+    let bin = backend::deleted(folders);
     let clips = bin.clips.clone();
     let _ = tx.send(Msg::Bin { ver, bin });
     clips
 }
 
-/// What to say about clips that are gone for good.
-fn erased_text(n: usize, freed: u64, errors: &[io::Error]) -> (String, bool) {
-    let what = if n == 1 { "Deleted for good".to_string() } else { format!("Deleted {} for good", fmt::clips(n)) };
+/// "12 clips and 3 screenshots".
+pub fn count<'a>(list: impl Iterator<Item = &'a Deleted>) -> String {
+    let (shots, all) = list.fold((0, 0), |(shots, all), d| (shots + d.is_shot() as usize, all + 1));
+    fmt::both(all - shots, shots)
+}
+
+/// What to say about files that are gone for good; `what` counts them.
+fn erased_text(n: usize, what: &str, freed: u64, errors: &[io::Error]) -> (String, bool) {
+    let what = if n == 1 { "Deleted for good".to_string() } else { format!("Deleted {what} for good") };
     match errors.first() {
         Some(e) if n == 1 => (format!("Couldn't delete it: {e}"), true),
         Some(e) => (format!("Couldn't delete {} of {n}: {e}", errors.len()), true),
@@ -130,18 +137,22 @@ impl PirouetteApp {
         cx.notify();
     }
 
+    pub fn folders(&self) -> Folders {
+        Folders { clips: self.config.save_folder.clone(), shots: self.config.shot_folder.clone() }
+    }
+
     pub fn look_in_bin(&mut self) {
         if self.bin.looking {
             return;
         }
         self.bin.looking = true;
-        let (ver, folder) = (self.bin.ver, self.config.save_folder.clone());
+        let (ver, folders) = (self.bin.ver, self.folders());
         jobs::spawn(&self.tx, "bin", move |tx| {
-            look(tx, ver, &folder);
+            look(tx, ver, &folders);
         });
     }
 
-    /// The clips folder is another one now.
+    /// One of the folders is another one now.
     pub fn look_in_bin_again(&mut self) {
         self.bin.change();
         self.bin.looking = false;
@@ -211,10 +222,10 @@ impl PirouetteApp {
 
     fn restore(&mut self, d: Deleted, cx: &mut Context<Self>) {
         let (_, ver) = self.take_from_bin(|other| other.clip.path == d.clip.path);
-        let folder = self.config.save_folder.clone();
+        let folders = self.folders();
         jobs::spawn(&self.tx, "restore", move |tx| {
             let _ = tx.send(Msg::Restored(backend::restore(&d).map_err(|e| e.to_string())));
-            look(tx, ver, &folder);
+            look(tx, ver, &folders);
         });
         cx.notify();
     }
@@ -224,12 +235,18 @@ impl PirouetteApp {
             Ok(path) => {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let renamed = name.contains("(restored");
-                self.pending_select = Some(path);
-                self.scan_clips_again();
+                let shot = is_picture(&path);
+                if shot {
+                    self.shots.pending = Some(path);
+                    self.scan_shots_again();
+                } else {
+                    self.pending_select = Some(path);
+                    self.scan_clips_again();
+                }
                 if renamed {
                     self.say(format!("Restored as “{name}”"), false, cx);
                 } else {
-                    self.say("Back in your clips", false, cx);
+                    self.say(if shot { "Back in your screenshots" } else { "Back in your clips" }, false, cx);
                 }
             }
             Err(e) => self.say(format!("Couldn't restore: {e}"), true, cx),
@@ -250,17 +267,17 @@ impl PirouetteApp {
             Some(Ask::All) => self.bin.shown().map(|d| d.clip.path.clone()).collect(),
         };
         let (gone, ver) = self.take_from_bin(|d| which.contains(&d.clip.path));
-        let folder = self.config.save_folder.clone();
+        let folders = self.folders();
         jobs::spawn(&self.tx, "erase", move |tx| {
             let (freed, errors) = backend::erase(&gone);
-            let (text, error) = erased_text(gone.len(), freed, &errors);
+            let (text, error) = erased_text(gone.len(), &count(gone.iter()), freed, &errors);
             jobs::toast(tx, text, error);
-            look(tx, ver, &folder);
+            look(tx, ver, &folders);
         });
         cx.notify();
     }
 
-    /// Bring back the clip that was just deleted, while its message is up.
+    /// Bring back what was just deleted, while its message is up.
     pub fn undo_delete(&mut self, cx: &mut Context<Self>) {
         let Some(d) = self.toast.as_mut().and_then(|t| t.undo.take()) else { return };
         self.toast = None;
@@ -285,9 +302,9 @@ mod tests {
     #[test]
     fn says_what_was_deleted() {
         let error = || io::Error::other("it's open");
-        assert_eq!(erased_text(1, 118 * MB, &[]), ("Deleted for good · 118 MB freed".into(), false));
-        assert_eq!(erased_text(12, 2048 * MB, &[]), ("Deleted 12 clips for good · 2.0 GB freed".into(), false));
-        assert_eq!(erased_text(1, 0, &[error()]), ("Couldn't delete it: it's open".into(), true));
-        assert_eq!(erased_text(12, MB, &[error(), error()]), ("Couldn't delete 2 of 12: it's open".into(), true));
+        assert_eq!(erased_text(1, "1 clip", 118 * MB, &[]), ("Deleted for good · 118 MB freed".into(), false));
+        assert_eq!(erased_text(12, "12 clips", 2048 * MB, &[]), ("Deleted 12 clips for good · 2.0 GB freed".into(), false));
+        assert_eq!(erased_text(1, "1 clip", 0, &[error()]), ("Couldn't delete it: it's open".into(), true));
+        assert_eq!(erased_text(12, "12 clips", MB, &[error(), error()]), ("Couldn't delete 2 of 12: it's open".into(), true));
     }
 }

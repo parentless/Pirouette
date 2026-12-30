@@ -120,6 +120,26 @@ pub struct Config {
     /// The editor plays every frame as sharp as the window shows it, on the
     /// graphics card, instead of a lighter preview.
     pub full_quality_playback: bool,
+    /// Screenshots can be taken. Without this their hotkeys are left alone.
+    pub screenshots: bool,
+    /// The whole display. Key 0 = none, for these three too.
+    pub shot_screen_modifiers: u32,
+    pub shot_screen_key: u32,
+    /// The window in front.
+    pub shot_window_modifiers: u32,
+    pub shot_window_key: u32,
+    /// Freeze the screen and pick a part of it.
+    pub shot_pick_modifiers: u32,
+    pub shot_pick_key: u32,
+    /// The picked box can still be moved and resized before it's saved.
+    pub shot_resize: bool,
+    pub shot_cursor: bool,
+    /// Also put screenshots on the clipboard.
+    pub shot_copy: bool,
+    /// "png" | "jpg"
+    pub shot_format: String,
+    pub shot_folder: PathBuf,
+    pub shot_notifications: bool,
 }
 
 impl Default for Config {
@@ -148,6 +168,11 @@ impl Config {
             "less_video_memory" => &mut self.less_video_memory,
             "log_memory" => &mut self.log_memory,
             "full_quality_playback" => &mut self.full_quality_playback,
+            "screenshots" => &mut self.screenshots,
+            "shot_resize" => &mut self.shot_resize,
+            "shot_cursor" => &mut self.shot_cursor,
+            "shot_copy" => &mut self.shot_copy,
+            "shot_notifications" => &mut self.shot_notifications,
             _ => return None,
         })
     }
@@ -160,6 +185,12 @@ impl Config {
             "hotkey_key" => (&mut self.hotkey_key, ANY),
             "record_hotkey_modifiers" => (&mut self.record_hotkey_modifiers, ANY),
             "record_hotkey_key" => (&mut self.record_hotkey_key, ANY),
+            "shot_screen_modifiers" => (&mut self.shot_screen_modifiers, ANY),
+            "shot_screen_key" => (&mut self.shot_screen_key, ANY),
+            "shot_window_modifiers" => (&mut self.shot_window_modifiers, ANY),
+            "shot_window_key" => (&mut self.shot_window_key, ANY),
+            "shot_pick_modifiers" => (&mut self.shot_pick_modifiers, ANY),
+            "shot_pick_key" => (&mut self.shot_pick_key, ANY),
             "replay_seconds" => (&mut self.replay_seconds, 5..=30 * 60),
             "monitor" => (&mut self.monitor, ANY),
             "resolution" => (&mut self.resolution, ANY),
@@ -236,6 +267,20 @@ fn default_config(home: Option<String>) -> Config {
         less_video_memory: false,
         log_memory: false,
         full_quality_playback: false,
+        // Alt+F11, Alt+F12 and Ctrl+Alt+F11.
+        screenshots: true,
+        shot_screen_modifiers: 1,
+        shot_screen_key: 0x7a,
+        shot_window_modifiers: 1,
+        shot_window_key: 0x7b,
+        shot_pick_modifiers: 3,
+        shot_pick_key: 0x7a,
+        shot_resize: true,
+        shot_cursor: false,
+        shot_copy: true,
+        shot_format: "png".into(),
+        shot_folder: base.join("Pictures").join("Pirouette"),
+        shot_notifications: true,
     }
 }
 
@@ -279,6 +324,8 @@ fn parse_config(cfg: &mut Config, text: &str) {
         let Some(text) = parse_string(value) else { continue };
         match key {
             "save_folder" if !text.is_empty() => cfg.save_folder = PathBuf::from(text),
+            "shot_folder" if !text.is_empty() => cfg.shot_folder = PathBuf::from(text),
+            "shot_format" if matches!(text.as_str(), "png" | "jpg") => cfg.shot_format = text,
             "theme" if matches!(text.as_str(), "system" | "light" | "dark") => cfg.theme = text,
             "accent" if ACCENTS.contains(&text.as_str()) || parse_color(&text).is_some() => cfg.accent = text,
             "video_format" if matches!(text.as_str(), "h264" | "hevc") => cfg.video_format = text,
@@ -350,8 +397,10 @@ fn take_string(value: &str) -> Option<(String, &str)> {
 }
 
 /// Keys the recorder stores as quoted strings.
-const STRING_KEYS: &[&str] =
-    &["save_folder", "theme", "accent", "gpu_priority", "video_format", "system_audio_device", "microphone_device", "save_sound_file"];
+const STRING_KEYS: &[&str] = &[
+    "save_folder", "theme", "accent", "gpu_priority", "video_format", "system_audio_device", "microphone_device",
+    "save_sound_file", "shot_format", "shot_folder",
+];
 
 fn quote(v: &str) -> String {
     format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""))
@@ -639,6 +688,19 @@ mod tests {
             ("less_video_memory", "true".into()),
             ("log_memory", "true".into()),
             ("full_quality_playback", "true".into()),
+            ("screenshots", "false".into()),
+            ("shot_screen_modifiers", "0".into()),
+            ("shot_screen_key", "44".into()),
+            ("shot_window_modifiers", "4".into()),
+            ("shot_window_key", "45".into()),
+            ("shot_pick_modifiers", "8".into()),
+            ("shot_pick_key", "46".into()),
+            ("shot_resize", "false".into()),
+            ("shot_cursor", "true".into()),
+            ("shot_copy", "false".into()),
+            ("shot_format", "jpg".into()),
+            ("shot_folder", r"D:\Shots".into()),
+            ("shot_notifications", "false".into()),
         ];
         save_keys(&d, &updates).unwrap();
         let wanted = Config {
@@ -679,6 +741,19 @@ mod tests {
             less_video_memory: true,
             log_memory: true,
             full_quality_playback: true,
+            screenshots: false,
+            shot_screen_modifiers: 0,
+            shot_screen_key: 44,
+            shot_window_modifiers: 4,
+            shot_window_key: 45,
+            shot_pick_modifiers: 8,
+            shot_pick_key: 46,
+            shot_resize: false,
+            shot_cursor: true,
+            shot_copy: false,
+            shot_format: "jpg".into(),
+            shot_folder: r"D:\Shots".into(),
+            shot_notifications: false,
         };
         assert_eq!(load_config(&d), wanted);
         // Out of range is pulled back in; nonsense changes nothing.

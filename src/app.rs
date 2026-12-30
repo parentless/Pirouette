@@ -1,5 +1,5 @@
-//! The tray app: hidden window, tray icon, global hotkeys, clip saving and
-//! recordings.
+//! The tray app: hidden window, tray icon, global hotkeys, clip saving,
+//! recordings and screenshots.
 
 use crate::prelude::*;
 
@@ -22,15 +22,18 @@ use crate::pipeline::Pipeline;
 use crate::record::{self, Recording};
 use crate::ring::Ring;
 use crate::rt::{self, UiCell, fs, path};
+use crate::shot::{self, Shot, What};
 use crate::spill::{self, Spill};
 use crate::status::{StatusFile, WAITING};
 use crate::trouble::{self, Trouble};
 use crate::util::{copy_wide, hotkey_name, wide};
-use crate::{clock, icon, log, mux, settings, theme, util};
+use crate::{clock, icon, log, mux, pick, settings, theme, util};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_CLIP_SAVED: u32 = WM_APP + 2;
 const WM_RECORDING_SAVED: u32 = WM_APP + 4;
+// WM_APP + 5 is WM_HEARD.
+const WM_SHOT_SAVED: u32 = WM_APP + 6;
 /// The hidden top-level window; the Pirouette window finds it by this class.
 pub const WINDOW_CLASS: PCWSTR = w!("Pirouette.Recorder");
 
@@ -62,6 +65,10 @@ const CMD_SETTINGS: usize = 102;
 const CMD_QUIT: usize = 103;
 const CMD_RECORD: usize = 104;
 const CMD_OPEN_PIROUETTE: usize = 105;
+const CMD_SHOT: usize = 106;
+
+/// How long the tray menu takes to fade away, in ms.
+const MENU_FADES: u32 = 300;
 
 type TrayState = (usize, String, Vec<Trouble>, Option<bool>);
 
@@ -123,7 +130,8 @@ struct App {
     msg_pause_hotkeys: u32,
     status_file: StatusFile,
     hotkeys: Hotkeys,
-    last_clip: Option<String>,
+    /// The clip, recording or screenshot saved last.
+    last_saved: Option<String>,
 }
 
 static APP: UiCell<RefCell<Option<App>>> = UiCell::new(RefCell::new(None));
@@ -206,7 +214,7 @@ pub fn run(first_run: bool) {
             msg_pause_hotkeys: pause_hotkeys_message(),
             status_file: StatusFile::default(),
             hotkeys: Hotkeys::default(),
-            last_clip: None,
+            last_saved: None,
             cfg,
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
@@ -433,9 +441,15 @@ impl App {
     /// Notifications for things going as planned, which can be turned off.
     /// Problems are always shown.
     fn notify_success(&self, title: &str, text: &str) {
+        if self.cfg.notifications {
+            self.notify_unless_playing(title, text);
+        }
+    }
+
+    fn notify_unless_playing(&self, title: &str, text: &str) {
         // A pop-up over a borderless game can cost it smoothness for a few
         // seconds, so leave it out when the sound already says it worked.
-        if !self.cfg.notifications || (self.cfg.save_sound && fullscreen_app_running()) {
+        if self.cfg.save_sound && fullscreen_app_running() {
             return;
         }
         self.toast(title, text, NIIF_NONE | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME);
@@ -487,9 +501,42 @@ impl App {
         if !self.hotkeys.is_new(id, unsafe { GetMessageTime() } as u32) {
             return;
         }
-        let save = id == hotkeys::SAVE;
-        log!("{} hotkey pressed, heard through {way}", if save { "save" } else { "record" });
-        if save { self.save_clip() } else { self.toggle_recording() }
+        log!("{} hotkey pressed, heard through {way}", hotkeys::name(id));
+        match id {
+            hotkeys::SAVE => self.save_clip(),
+            hotkeys::RECORD => self.toggle_recording(),
+            hotkeys::SHOT_SCREEN => self.take_shot(What::Screen, 0),
+            hotkeys::SHOT_WINDOW => self.take_shot(What::Window, 0),
+            // Pressed again, it closes: a way out when the keyboard stayed
+            // with the game.
+            _ if pick::cancel() => {}
+            _ => self.take_shot(What::Pick, 0),
+        }
+    }
+
+    /// `delay`: see `Shot::start`.
+    fn take_shot(&self, what: What, delay: u32) {
+        let hwnd = self.hwnd.0 as usize;
+        let tap = self.pipeline.as_ref().map(|p| p.tap.clone());
+        Shot::new(what, &self.cfg).start(tap, delay, move |result| post_result(hwnd, WM_SHOT_SAVED, result));
+    }
+
+    fn on_shot_saved(&mut self, result: Result<shot::Saved, String>) {
+        match result {
+            Ok(saved) => {
+                self.play_saved_sound();
+                if self.cfg.shot_notifications {
+                    let copied = if saved.copied { ", copied too" } else { "" };
+                    let text = format!("{} ({} \u{d7} {}{copied})", path::file_name(&saved.path), saved.width, saved.height);
+                    self.notify_unless_playing("Screenshot saved", &text);
+                }
+                self.last_saved = Some(saved.path);
+            }
+            Err(e) => {
+                util::play_error_sound();
+                self.notify("Couldn't take the screenshot", &e);
+            }
+        }
     }
 
     fn save_clip(&mut self) {
@@ -548,7 +595,7 @@ impl App {
             Ok((path, size)) => {
                 self.play_saved_sound();
                 self.notify_success("Clip saved", &format!("{} ({})", path::file_name(&path), megabytes(size)));
-                self.last_clip = Some(path);
+                self.last_saved = Some(path);
             }
             Err(e) => {
                 util::play_error_sound();
@@ -607,7 +654,7 @@ impl App {
                 } else {
                     self.notify_success("Recording saved", &summary);
                 }
-                self.last_clip = Some(saved.path);
+                self.last_saved = Some(saved.path);
             }
             Err(e) => {
                 util::play_error_sound();
@@ -677,8 +724,7 @@ impl App {
             }
         }
         self.start_or_stop_capture();
-        let hotkeys = |c: &Config| (c.hotkey_modifiers, c.hotkey_key, c.record_hotkey_modifiers, c.record_hotkey_key);
-        if hotkeys(&old) != hotkeys(&self.cfg) {
+        if hotkeys::chosen(&old) != hotkeys::chosen(&self.cfg) {
             self.register_hotkeys(true);
         }
         if old.start_with_windows != self.cfg.start_with_windows && !util::set_autostart(self.cfg.start_with_windows) {
@@ -757,6 +803,9 @@ fn handle_command(cmd: usize) {
         CMD_RECORD => {
             with_app(|a| a.toggle_recording());
         }
+        CMD_SHOT => {
+            with_app(|a| a.take_shot(What::Pick, MENU_FADES));
+        }
         CMD_OPEN_FOLDER => {
             if let Some(folder) = with_app(|a| a.cfg.save_folder.clone()) {
                 open_folder(&folder, None);
@@ -797,7 +846,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 NIN_BALLOONUSERCLICK => {
                     if with_app(|a| a.audio_toast.get()).unwrap_or(false) {
                         open_pirouette();
-                    } else if let Some((folder, clip)) = with_app(|a| (a.cfg.save_folder.clone(), a.last_clip.clone())) {
+                    } else if let Some((folder, clip)) = with_app(|a| (a.cfg.save_folder.clone(), a.last_saved.clone())) {
                         open_folder(&folder, clip.as_ref());
                     }
                 }
@@ -813,6 +862,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_RECORDING_SAVED => {
             let outcome = unsafe { Box::from_raw(lparam.0 as *mut record::Outcome) };
             with_app(|a| a.on_recording_saved(*outcome));
+            LRESULT(0)
+        }
+        WM_SHOT_SAVED => {
+            let result = unsafe { Box::from_raw(lparam.0 as *mut Result<shot::Saved, String>) };
+            with_app(|a| a.on_shot_saved(*result));
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_STATUS => {
@@ -876,16 +930,21 @@ fn show_menu(hwnd: HWND, cfg: &Config, recording: Option<bool>) -> usize {
             Some(false) => (with_key("Stop recording", cfg.record_hotkey_modifiers, cfg.record_hotkey_key), MF_STRING),
             Some(true) => ("Saving recording...".to_string(), MF_STRING | MF_GRAYED),
         };
+        let shot_label = with_key("Take a screenshot", cfg.shot_pick_modifiers, cfg.shot_pick_key);
         let items = [
             (CMD_OPEN_PIROUETTE, "Open Pirouette", MF_STRING),
             (CMD_SAVE, save_label.as_str(), MF_STRING),
             (CMD_RECORD, record_label.as_str(), record_flags),
+            (CMD_SHOT, shot_label.as_str(), MF_STRING),
             (CMD_OPEN_FOLDER, "Open clips folder", MF_STRING),
             (CMD_SETTINGS, "Settings...", MF_STRING),
             (0, "", MF_SEPARATOR),
             (CMD_QUIT, "Quit", MF_STRING),
         ];
         for (id, label, flags) in items {
+            if id == CMD_SHOT && !cfg.screenshots {
+                continue;
+            }
             if id == 0 {
                 let _ = AppendMenuW(menu, flags, 0, None);
             } else {

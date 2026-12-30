@@ -245,8 +245,12 @@ pub fn processes() -> Vec<Process> {
 
 /// Name of the app in the foreground (usually the game), for clip file names.
 pub fn foreground_app_name() -> String {
+    app_name(unsafe { GetForegroundWindow() })
+}
+
+/// Name of the app a window belongs to.
+pub fn app_name(hwnd: HWND) -> String {
     unsafe {
-        let hwnd = GetForegroundWindow();
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let name = process_path(pid).map(|p| crate::rt::path::file_stem(&p).to_string());

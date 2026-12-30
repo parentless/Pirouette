@@ -2,8 +2,10 @@ use crate::mux::Codec;
 use crate::prelude::*;
 use crate::rt::{self, fs, path};
 
-use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, VK_F9, VK_F10};
-use windows::Win32::UI::Shell::{FOLDERID_RoamingAppData, FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, VK_F9, VK_F10, VK_F11, VK_F12};
+use windows::Win32::UI::Shell::{
+    FOLDERID_Pictures, FOLDERID_RoamingAppData, FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Theme {
@@ -49,6 +51,27 @@ impl GpuPriority {
             GpuPriority::Low => -3,
             GpuPriority::Normal => 0,
             GpuPriority::High => 7,
+        }
+    }
+}
+
+/// What screenshots are saved as.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ShotFormat {
+    /// Every pixel as it was.
+    Png,
+    /// Much smaller.
+    Jpg,
+}
+
+impl ShotFormat {
+    pub const ALL: [ShotFormat; 2] = [ShotFormat::Png, ShotFormat::Jpg];
+
+    /// Also the file extension.
+    pub fn name(self) -> &'static str {
+        match self {
+            ShotFormat::Png => "png",
+            ShotFormat::Jpg => "jpg",
         }
     }
 }
@@ -129,6 +152,26 @@ pub struct Config {
     pub log_memory: bool,
     /// For the window: play clips in the editor as good as they are.
     pub full_quality_playback: bool,
+    /// Without this, none of the screenshot hotkeys is taken.
+    pub screenshots: bool,
+    /// The whole display. Key 0 = none, for these three too.
+    pub shot_screen_modifiers: u32,
+    pub shot_screen_key: u32,
+    /// The window in front.
+    pub shot_window_modifiers: u32,
+    pub shot_window_key: u32,
+    /// Freeze the screen and pick a part of it.
+    pub shot_pick_modifiers: u32,
+    pub shot_pick_key: u32,
+    /// The picked box can still be moved and resized before it's saved.
+    pub shot_resize: bool,
+    pub shot_cursor: bool,
+    /// Also put screenshots on the clipboard.
+    pub shot_copy: bool,
+    pub shot_format: ShotFormat,
+    pub shot_folder: String,
+    /// Show a notification when a screenshot is saved.
+    pub shot_notifications: bool,
 }
 
 fn known_folder(id: &windows::core::GUID) -> Option<String> {
@@ -143,6 +186,7 @@ fn known_folder(id: &windows::core::GUID) -> Option<String> {
 impl Default for Config {
     fn default() -> Self {
         let videos = known_folder(&FOLDERID_Videos).unwrap_or_else(|| ".".into());
+        let pictures = known_folder(&FOLDERID_Pictures).unwrap_or_else(|| ".".into());
         Self {
             hotkey_modifiers: MOD_ALT.0,
             hotkey_key: VK_F10.0 as u32,
@@ -185,6 +229,20 @@ impl Default for Config {
             less_video_memory: false,
             log_memory: false,
             full_quality_playback: false,
+            screenshots: true,
+            shot_screen_modifiers: MOD_ALT.0,
+            shot_screen_key: VK_F11.0 as u32,
+            shot_window_modifiers: MOD_ALT.0,
+            shot_window_key: VK_F12.0 as u32,
+            // Not with Shift, which is ignored when it's held in a game.
+            shot_pick_modifiers: MOD_CONTROL.0 | MOD_ALT.0,
+            shot_pick_key: VK_F11.0 as u32,
+            shot_resize: true,
+            shot_cursor: false,
+            shot_copy: true,
+            shot_format: ShotFormat::Png,
+            shot_folder: path::join(&pictures, "Pirouette"),
+            shot_notifications: true,
         }
     }
 }
@@ -313,6 +371,21 @@ impl Config {
                 "less_video_memory" => set(&mut self.less_video_memory, flag()),
                 "log_memory" => set(&mut self.log_memory, flag()),
                 "full_quality_playback" => set(&mut self.full_quality_playback, flag()),
+                "screenshots" => set(&mut self.screenshots, flag()),
+                "shot_screen_modifiers" => set(&mut self.shot_screen_modifiers, num()),
+                "shot_screen_key" => set(&mut self.shot_screen_key, num()),
+                "shot_window_modifiers" => set(&mut self.shot_window_modifiers, num()),
+                "shot_window_key" => set(&mut self.shot_window_key, num()),
+                "shot_pick_modifiers" => set(&mut self.shot_pick_modifiers, num()),
+                "shot_pick_key" => set(&mut self.shot_pick_key, num()),
+                "shot_resize" => set(&mut self.shot_resize, flag()),
+                "shot_cursor" => set(&mut self.shot_cursor, flag()),
+                "shot_copy" => set(&mut self.shot_copy, flag()),
+                "shot_format" => {
+                    set(&mut self.shot_format, text().and_then(|t| ShotFormat::ALL.into_iter().find(|v| v.name() == t)))
+                }
+                "shot_folder" => set(&mut self.shot_folder, text().filter(|t| !t.is_empty())),
+                "shot_notifications" => set(&mut self.shot_notifications, flag()),
                 _ => {}
             }
         }
@@ -368,6 +441,19 @@ impl Config {
         line("less_video_memory", self.less_video_memory.to_string());
         line("log_memory", self.log_memory.to_string());
         line("full_quality_playback", self.full_quality_playback.to_string());
+        line("screenshots", self.screenshots.to_string());
+        line("shot_screen_modifiers", self.shot_screen_modifiers.to_string());
+        line("shot_screen_key", self.shot_screen_key.to_string());
+        line("shot_window_modifiers", self.shot_window_modifiers.to_string());
+        line("shot_window_key", self.shot_window_key.to_string());
+        line("shot_pick_modifiers", self.shot_pick_modifiers.to_string());
+        line("shot_pick_key", self.shot_pick_key.to_string());
+        line("shot_resize", self.shot_resize.to_string());
+        line("shot_cursor", self.shot_cursor.to_string());
+        line("shot_copy", self.shot_copy.to_string());
+        line("shot_format", s(self.shot_format.name()));
+        line("shot_folder", s(&self.shot_folder));
+        line("shot_notifications", self.shot_notifications.to_string());
         out
     }
 
@@ -523,6 +609,8 @@ mod tests {
         (cfg.video_format, cfg.steady_bitrate, cfg.replay_memory_mb) = (Codec::Hevc, true, 900);
         (cfg.only_in_games, cfg.tight_buffer, cfg.less_video_memory, cfg.log_memory) = (true, true, true, true);
         cfg.full_quality_playback = true;
+        (cfg.shot_pick_modifiers, cfg.shot_window_key, cfg.shot_copy) = (4, 0x2c, false);
+        (cfg.shot_format, cfg.shot_folder) = (ShotFormat::Jpg, r"D:\My shots".into());
         (cfg.separate_audio_tracks, cfg.detect_apps) = (false, false);
         cfg.app_tracks = vec!["Discord: discord.exe".into(), r#"Odd "name": a.exe, b.exe"#.into()];
         let mut back = Config::default();
@@ -627,6 +715,7 @@ fps = nope
         }
         let mut c = base.clone();
         c.theme = Theme::Dark;
+        (c.shot_cursor, c.screenshots) = (true, false);
         assert!(!base.capture_settings_differ(&c));
     }
 
@@ -709,7 +798,11 @@ fps = nope
             pirouette_core::settings::load_config(&dir)
         };
         let mut cfg = Config::default();
-        let defaults = pirouette_core::settings::Config { save_folder: (&cfg.save_folder).into(), ..Default::default() };
+        let defaults = pirouette_core::settings::Config {
+            save_folder: (&cfg.save_folder).into(),
+            shot_folder: (&cfg.shot_folder).into(),
+            ..Default::default()
+        };
         assert_eq!(in_window(&cfg), defaults);
         assert_eq!(crate::status::WAITING, pirouette_core::settings::RecorderStatus::WAITING);
 
@@ -719,7 +812,9 @@ fps = nope
         cfg.bitrate_mbps = 35;
         cfg.replay_seconds = 120;
         (cfg.only_in_games, cfg.less_video_memory, cfg.log_memory, cfg.full_quality_playback) = (true, true, true, true);
+        (cfg.shot_format, cfg.shot_cursor, cfg.shot_pick_key) = (ShotFormat::Jpg, true, 0x2c);
         let window = in_window(&cfg);
+        assert_eq!((window.shot_format.as_str(), window.shot_cursor, window.shot_pick_key), ("jpg", true, 0x2c));
         assert!(window.only_in_games && window.less_video_memory && window.log_memory && window.full_quality_playback && !window.tight_buffer);
         assert_eq!(window.app_tracks, cfg.app_tracks);
         assert_eq!(window.buffer_mb(crate::audio::app_capture_supported()), cfg.buffer_mb());
@@ -740,12 +835,13 @@ fps = nope
 
         // And back: what the window saves is what the recorder reads.
         let list = pirouette_core::settings::format_list(&["A: a.exe".into(), r#"B "b": b.exe"#.into()]);
-        let updates = [("app_tracks", list), ("compress_mb", "20".into()), ("accent", "blue".into()), ("video_format", "h264".into()), ("save_sound_file", r"C:\a b.wav".into())];
+        let updates = [("app_tracks", list), ("compress_mb", "20".into()), ("accent", "blue".into()), ("video_format", "h264".into()), ("save_sound_file", r"C:\a b.wav".into()), ("shot_folder", r"D:\a b".into()), ("shot_format", "png".into())];
         pirouette_core::settings::save_keys(&dir, &updates).unwrap();
         cfg.parse(&std::fs::read_to_string(dir.join("config.toml")).unwrap());
         assert_eq!(cfg.app_tracks, ["A: a.exe", r#"B "b": b.exe"#]);
         assert_eq!((cfg.compress_mb, cfg.save_sound_file.as_str()), (20, r"C:\a b.wav"));
         assert_eq!((cfg.video_format, cfg.accent.as_str()), (Codec::H264, "blue"));
+        assert_eq!((cfg.shot_format, cfg.shot_folder.as_str()), (ShotFormat::Png, r"D:\a b"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

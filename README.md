@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Press a key, keep the last minute.</b><br>
-  An always-on replay recorder for Windows, with a clip library, instant trimming and Discord-sized exports.
+  An always-on replay recorder for Windows, with a clip library, instant trimming, Discord-sized exports and screenshots.
 </p>
 
 <p align="center">
@@ -33,6 +33,9 @@ You need Windows 10 or 11 and a graphics card with a hardware H.264 encoder (NVI
 | --- | --- |
 | **Alt+F10** | Save the last minute |
 | **Ctrl+Alt+F9** | Start or stop a full recording |
+| **Alt+F11** | Take a screenshot of the full screen |
+| **Alt+F12** | Take a screenshot of the window you're in |
+| **Ctrl+Alt+F11** | Pick what to take a screenshot of |
 | **Double-click the tray icon** | Open the window |
 
 The shortcuts and the replay length (15 seconds to 20 minutes) can be changed in the settings.
@@ -64,13 +67,27 @@ The picture is never re-encoded, so saving is quick and looks exactly like the o
 
 **Copy file** puts the clip on the clipboard, ready to paste into a chat. **Delete** moves it to the Recycle Bin, and **Undo** in the message that follows brings it straight back.
 
+## Screenshots, too
+
+<p align="center">
+  <img src="docs/pick.webp" alt="Picking a part of a game: the screen is frozen and dark, except for a box with handles, its size in pixels, and the buttons Save and Cancel" width="860">
+</p>
+
+The full screen and the window you're in are saved the moment you press their keys. **Pick** freezes the screen instead: click a window, or drag a box over any part. The box stays, so you can move it, pull its handles, or nudge it with the arrow keys (<kbd>Shift</kbd> resizes it) until it's just right. <kbd>Enter</kbd> or a double-click saves it, <kbd>Esc</kbd> cancels. The picture is taken before anything shows up on the screen, so this works over full-screen games as well. An online game goes on behind it, though.
+
+<p align="center">
+  <img src="docs/screenshots.webp" alt="The Screenshots page: pictures of games, a window and parts of the screen, each in its own shape, with a right-click menu: Open, Copy picture, Show in folder, Delete" width="860">
+</p>
+
+Every screenshot is also on the clipboard, ready to paste. The files go to `Pictures\Pirouette`, and to the **Screenshots** page of the window, which can show just the full screens, windows or areas. Under **Settings > Screenshots** you can change the keys and the folder, switch from PNG to smaller JPG files, include the mouse cursor, or turn it all off, which frees the keys for other apps.
+
 ## Deleted isn't gone yet
 
 <p align="center">
-  <img src="docs/deleted.webp" alt="The Deleted clips page: faded clips with their size and when they were deleted, a Restore button on one of them, and Delete all for good at the top" width="860">
+  <img src="docs/deleted.webp" alt="The Deleted page: faded clips and a screenshot with their size and when they were deleted, a Restore button on one of them, and Delete all for good at the top" width="860">
 </p>
 
-**Deleted** in the sidebar shows your clips that are in the Windows Recycle Bin, the newest deletion first, and how much space they take. Hover one to restore it or to delete it for good, or clear them all at once. Deleting for good asks first, because it can't be undone. Only clips that came from your clips folder are listed or deleted here. Everything else in the Recycle Bin is left alone.
+**Deleted** in the sidebar shows your clips and screenshots that are in the Windows Recycle Bin, the newest deletion first, and how much space they take. Hover one to restore it or to delete it for good, or clear them all at once. Deleting for good asks first, because it can't be undone. Only what came from your clips and screenshots folders is listed or deleted here. Everything else in the Recycle Bin is left alone.
 
 <details>
 <summary><b>Keyboard shortcuts in the window</b></summary>
@@ -86,7 +103,7 @@ The picture is never re-encoded, so saving is quick and looks exactly like the o
 | <kbd>Delete</kbd> | Move to the Recycle Bin | | |
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Undo a delete, while its message is up | | |
 
-On the **Deleted** page, <kbd>Enter</kbd> restores the clip you picked, and <kbd>Delete</kbd> twice deletes it for good.
+On the **Screenshots** page, <kbd>Enter</kbd> opens the one you picked, and <kbd>Ctrl</kbd>+<kbd>C</kbd> copies the picture itself. On the **Deleted** page, <kbd>Enter</kbd> restores what you picked, and <kbd>Delete</kbd> twice deletes it for good.
 
 </details>
 
@@ -98,7 +115,7 @@ On the **Deleted** page, <kbd>Enter</kbd> restores the clip you picked, and <kbd
 
 - **The window is optional.** It's the same exe, started a second time as its own process. Close it and it's gone from memory, while the recorder carries on. Double-click the tray icon, or start Pirouette again, to get it back.
 - **Starts with your PC, if you like.** **Start with Windows** puts Pirouette in the tray when you sign in. The window stays closed, unless you turn on **Open this window at sign-in**.
-- **Nothing in your game.** No overlay and nothing injected. The screen is captured with Windows Desktop Duplication and encoded on the graphics card.
+- **Nothing in your game.** No overlay and nothing injected. Only picking a screenshot covers the screen, until you save or cancel. The screen is captured with Windows Desktop Duplication and encoded on the graphics card.
 - **A lid on memory.** A long replay holds about 500 MB of video in memory. The older part waits on disk.
 - **As little memory as you like.** Four switches under **Settings > Performance**, all off at first: record only while a game is open, keep less spare footage, use less graphics memory, and write the real memory use to the log.
 - **You decide who goes first.** **GPU priority** and **Low-impact mode** set how much the recorder gives way to your game.
@@ -153,8 +170,8 @@ cargo build --release      # target\release\pirouette.exe
 
 | Crate | What it does |
 | --- | --- |
-| `pirouette` (`src/`) | The recorder: capture, encoding, audio, replay buffer, MP4 writer, tray and settings dialog |
-| `pirouette-core` | Plain Rust: MP4 reading and lossless trim, clip list, Discord bitrate planning, config |
+| `pirouette` (`src/`) | The recorder: capture, encoding, audio, replay buffer, MP4 writer, screenshots, tray and settings dialog |
+| `pirouette-core` | Plain Rust: MP4 reading and lossless trim, clip and screenshot lists, Discord bitrate planning, config |
 | `pirouette-media` | Media Foundation: thumbnails, preview, compression |
 | `pirouette-ui` | The window, built with [GPUI](https://crates.io/crates/gpui) |
 

@@ -105,7 +105,9 @@ pub(crate) fn read_clip(path: PathBuf) -> Option<ClipInfo> {
         audio_tracks: 0,
         path,
     };
-    if let Ok(p) = crate::mp4::probe(&clip.path) {
+    if crate::shots::is_picture(&clip.path) {
+        (clip.width, clip.height) = crate::shots::size(&clip.path).unwrap_or_default();
+    } else if let Ok(p) = crate::mp4::probe(&clip.path) {
         clip.duration_secs = p.duration_secs;
         clip.width = p.width;
         clip.height = p.height;
@@ -129,13 +131,18 @@ fn sort_key(c: &ClipInfo) -> i64 {
 /// Ordering note: names carry local time, modified times are UTC; a clip
 /// without a stamp is placed as if its UTC modified time were local time.
 pub fn scan(folder: &Path) -> Vec<ClipInfo> {
+    list(folder, is_clip)
+}
+
+pub(crate) fn is_clip(path: &Path) -> bool {
+    path.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4"))
+}
+
+/// The files of one kind in `folder`, newest first.
+pub(crate) fn list(folder: &Path, wanted: fn(&Path) -> bool) -> Vec<ClipInfo> {
     let Ok(rd) = std::fs::read_dir(folder) else { return Vec::new() };
-    let mut clips: Vec<ClipInfo> = rd
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")))
-        .filter_map(read_clip)
-        .collect();
+    let paths = rd.filter_map(|e| e.ok()).map(|e| e.path());
+    let mut clips: Vec<ClipInfo> = paths.filter(|p| wanted(p)).filter_map(read_clip).collect();
     clips.sort_by(|a, b| sort_key(b).cmp(&sort_key(a)).then_with(|| b.file_name.cmp(&a.file_name)));
     clips
 }

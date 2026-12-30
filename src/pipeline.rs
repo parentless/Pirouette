@@ -13,6 +13,7 @@ use crate::audio;
 use crate::capture::{self, VideoConfig};
 use crate::config::Config;
 use crate::ring::Ring;
+use crate::still::Tap;
 use crate::trouble::Trouble;
 
 pub struct Pipeline {
@@ -22,6 +23,8 @@ pub struct Pipeline {
     /// What's wrong with audio right now, or empty. Kept apart from `status`
     /// because video and audio fail independently.
     audio_problem: Arc<Mutex<Vec<Trouble>>>,
+    /// For screenshots of the display that's captured.
+    pub tap: Tap,
 }
 
 impl Pipeline {
@@ -38,6 +41,7 @@ impl Pipeline {
         let status = Arc::new(Mutex::new("Starting...".to_string()));
         let audio_problem = Arc::new(Mutex::new(Vec::new()));
         let mut threads = Vec::new();
+        let tap = Tap::new();
 
         let video = VideoConfig {
             monitor: cfg.monitor as usize,
@@ -55,8 +59,8 @@ impl Pipeline {
             few_surfaces: cfg.less_video_memory,
         };
         {
-            let (ring, stop, status) = (ring.clone(), stop.clone(), status.clone());
-            threads.push(thread::spawn("video", move || capture::run(video, ring, stop, status)));
+            let (ring, tap, stop, status) = (ring.clone(), tap.clone(), stop.clone(), status.clone());
+            threads.push(thread::spawn("video", move || capture::run(video, ring, tap, stop, status)));
         }
 
         if !audio_tracks.is_empty() {
@@ -64,7 +68,7 @@ impl Pipeline {
             threads.push(thread::spawn("audio", move || audio::run(audio, ring, stop, problem)));
         }
 
-        Self { stop, threads, status, audio_problem }
+        Self { stop, threads, status, audio_problem, tap }
     }
 
     pub fn status(&self) -> String {

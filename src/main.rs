@@ -15,6 +15,7 @@ mod clock;
 mod config;
 mod cursor;
 mod detect;
+mod dib;
 mod encoder;
 mod follow;
 mod games;
@@ -24,16 +25,22 @@ mod line;
 mod logging;
 mod memory;
 mod mux;
+mod overlay;
 mod pacing;
+mod pick;
+mod picture;
 mod pipeline;
 mod prelude;
 mod record;
 mod ring;
 mod rt;
+mod select;
 mod settings;
+mod shot;
 mod sides;
 mod spill;
 mod status;
+mod still;
 mod theme;
 mod trouble;
 mod util;
@@ -103,6 +110,7 @@ fn run_window() {
         running_apps: || util::processes().into_iter().map(|p| p.exe).collect(),
         hotkey_name: util::hotkey_name,
         play_sound: util::play_saved_sound,
+        copy_picture: shot::copy,
     });
 }
 

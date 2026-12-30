@@ -40,15 +40,16 @@ pub enum Icon {
     Full,
     Unfull,
     Undo,
+    Camera,
 }
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Icon; 29] = [
+    pub const ALL: [Icon; 30] = [
         Icon::Search, Icon::Grid, Icon::Cross, Icon::Bomb, Icon::Peak, Icon::Screen, Icon::Gear, Icon::Gauge, Icon::Window, Icon::Play,
         Icon::Pause, Icon::Cut, Icon::Shrink, Icon::Back, Icon::Folder, Icon::Copy, Icon::Trash, Icon::Down, Icon::Right, Icon::Close,
         Icon::Pad, Icon::Voice, Icon::Mic, Icon::Loud, Icon::Mute, Icon::Warn,
-        Icon::Full, Icon::Unfull, Icon::Undo,
+        Icon::Full, Icon::Unfull, Icon::Undo, Icon::Camera,
     ];
 
     /// The sidebar tile's icon for a game.
@@ -113,6 +114,11 @@ impl Icon {
             Icon::Full => "l1,1,5,1 l1,1,1,5 l9,1,13,1 l13,1,13,5 l1,13,5,13 l1,9,1,13 l9,13,13,13 l13,9,13,13",
             Icon::Unfull => "l5,1,5,5 l1,5,5,5 l9,1,9,5 l9,5,13,5 l5,9,5,13 l1,9,5,9 l9,9,9,13 l9,9,13,9",
             Icon::Undo => "l2,5,10,5 l2,5,5,2 l2,5,5,8 l11,6,12,7 l12,7,12,10 l11,11,11,11 l6,12,10,12",
+            Icon::Camera => {
+                "b.............../.............../.....#####...../....#.....#..../.####.....####./#.............#/\
+                 #..#..###.....#/#....#...#....#/#...#.....#...#/#...#.....#...#/#...#.....#...#/#....#...#....#/\
+                 #.....###.....#/.#############./..............."
+            }
         }
     }
 

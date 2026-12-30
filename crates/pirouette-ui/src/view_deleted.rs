@@ -1,4 +1,4 @@
-//! The page with the deleted clips: a heading and a virtualised grid of cards,
+//! The page with what was deleted, clips and screenshots: a heading and a virtualised grid of cards,
 //! each with buttons to restore it and to delete it for good.
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -6,10 +6,11 @@ use std::time::SystemTime;
 use gpui::prelude::*;
 use gpui::{AnyElement, ClickEvent, Context, Div, FontWeight, KeyDownEvent, ListOffset, SharedString, Stateful, div, list, px};
 use pirouette_core::recycled::Deleted;
+use pirouette_core::shots::title;
 
 use crate::anim;
 use crate::app::{PirouetteApp, Tab};
-use crate::bin::Ask;
+use crate::bin::{self, Ask};
 use crate::fmt;
 use crate::gfx;
 use crate::icons::Icon;
@@ -19,7 +20,7 @@ use crate::view_clips::{PAD, recent};
 use crate::view_side::Tip;
 use crate::widgets::{Tnum, length_badge};
 
-/// Where the first row of clips starts, and how far the page can be scrolled
+/// Where the first row of cards starts, and how far the page can be scrolled
 /// before the button in the heading gets under the drag strip.
 const HEAD_H: f32 = 128.0;
 const BUTTON_TOP: f32 = 62.0;
@@ -66,6 +67,11 @@ fn button(id: impl Into<gpui::ElementId>, icon: Option<Icon>, label: impl Into<S
         .active(move |s| s.bg(c(press)))
         .children(icon.map(|i| gfx::icon(i, color)))
         .when(!label.is_empty(), |d| d.child(label))
+}
+
+/// Tells a screenshot from a clip, where a clip has its length.
+fn camera_badge() -> Div {
+    div().absolute().right(px(6.)).bottom(px(6.)).p(px(3.)).rounded(px(4.)).bg(ca(0x0b0607, 0xd9)).child(gfx::icon(Icon::Camera, TEXT))
 }
 
 impl PirouetteApp {
@@ -116,16 +122,16 @@ impl PirouetteApp {
         } else if n == 0 && searching {
             format!("Nothing matches “{}”. Try a clip name or a game.", self.query)
         } else if n == 0 {
-            "Nothing here. Clips you delete go to your Windows Recycle Bin and show up here.".to_string()
+            "Nothing here. Clips and screenshots you delete go to your Windows Recycle Bin and show up here.".to_string()
         } else if searching {
-            format!("{}  ·  {}  ·  Results for “{}”", fmt::clips(n), fmt::total(size), self.query)
+            format!("{}  ·  {}  ·  Results for “{}”", bin::count(self.bin.shown()), fmt::total(size), self.query)
         } else {
-            format!("{}  ·  {}  ·  In your Windows Recycle Bin", fmt::clips(n), fmt::total(size))
+            format!("{}  ·  {}  ·  In your Windows Recycle Bin", bin::count(self.bin.shown()), fmt::total(size))
         };
         let words = div()
             .flex_1()
             .min_w_0()
-            .child(div().text_size(px(27.)).line_height(px(34.)).font_weight(FontWeight::BOLD).truncate().child("Deleted clips"))
+            .child(div().text_size(px(27.)).line_height(px(34.)).font_weight(FontWeight::BOLD).truncate().child("Deleted"))
             .child(
                 div()
                     .mt(px(5.))
@@ -184,7 +190,9 @@ impl PirouetteApp {
         let group: SharedString = format!("deleted-{pos}").into();
 
         // Faded, as they're only half there.
-        let picture = div().absolute().top_0().left_0().size_full().opacity(0.6).child(self.thumb_picture(&path));
+        let shot = d.is_shot();
+        let picture = if shot { self.shot_picture(clip) } else { self.thumb_picture(&path) };
+        let picture = div().absolute().top_0().left_0().size_full().opacity(0.6).child(picture);
         let shade = div()
             .absolute()
             .top_0()
@@ -218,7 +226,8 @@ impl PirouetteApp {
             .bg(c(FIELD))
             .child(picture)
             .child(shade)
-            .child(length_badge(fmt::time_whole(clip.duration_secs)))
+            .when(!shot, |d| d.child(length_badge(fmt::time_whole(clip.duration_secs))))
+            .when(shot, |d| d.child(camera_badge()))
             .child(buttons);
 
         let sub = if asking {
@@ -249,7 +258,7 @@ impl PirouetteApp {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(c(SOFT))
                     .truncate()
-                    .child(fmt::stem(&clip.file_name).to_string()),
+                    .child(if shot { title(&clip.file_name) } else { fmt::stem(&clip.file_name).to_string() }),
             )
             .child(div().text_size(px(12.)).line_height(px(17.)).text_color(c(DIM)).tnum().whitespace_nowrap().overflow_hidden().child(sub));
         if recent(self.entrance.epoch_at, 300) {
@@ -357,6 +366,7 @@ mod tests {
         let (app, cx) = cx.add_window_view(|window, cx| PirouetteApp::new(window, cx));
         let folder = dir.clone();
         app.update(cx, |app, cx| {
+            app.config.shot_folder = folder.join("shots");
             app.config.save_folder = folder;
             app.scan_again();
             app.show_deleted(cx);

@@ -1,4 +1,4 @@
-//! The two global hotkeys. They have to work whatever other apps do with the
+//! The global hotkeys. They have to work whatever other apps do with the
 //! same keys, so there are three ways to hear a press, and the first one counts:
 //!
 //! 1. Windows' own hotkeys. It gives a shortcut to one app only, whoever asked
@@ -44,6 +44,36 @@ use crate::rt::{UiCell, thread};
 
 pub const SAVE: i32 = 1;
 pub const RECORD: i32 = 2;
+pub const SHOT_SCREEN: i32 = 3;
+pub const SHOT_WINDOW: i32 = 4;
+pub const SHOT_PICK: i32 = 5;
+
+const COUNT: usize = 5;
+/// Two set to the same keys: the first one gets them.
+const ALL: [i32; COUNT] = [SAVE, RECORD, SHOT_SCREEN, SHOT_WINDOW, SHOT_PICK];
+
+/// For the log.
+pub fn name(id: i32) -> &'static str {
+    match id {
+        SAVE => "save",
+        RECORD => "record",
+        SHOT_SCREEN => "full screen shot",
+        SHOT_WINDOW => "window shot",
+        _ => "pick",
+    }
+}
+
+/// The keys of each, in the order of `ALL`.
+pub fn chosen(cfg: &Config) -> [Keys; COUNT] {
+    let shot = |modifiers, key| if cfg.screenshots { (modifiers, key) } else { (0, 0) };
+    [
+        (cfg.hotkey_modifiers, cfg.hotkey_key),
+        (cfg.record_hotkey_modifiers, cfg.record_hotkey_key),
+        shot(cfg.shot_screen_modifiers, cfg.shot_screen_key),
+        shot(cfg.shot_window_modifiers, cfg.shot_window_key),
+        shot(cfg.shot_pick_modifiers, cfg.shot_pick_key),
+    ]
+}
 
 /// Posted to the app's window when the listening thread hears a hotkey:
 /// which one (wparam), and whether the hook did (lparam 1) or raw input (0).
@@ -75,18 +105,18 @@ const SAME_PRESS: u32 = 500;
 
 #[derive(Default)]
 pub struct Hotkeys {
-    keys: [Keys; 2],
-    hold: [Hold; 2],
+    keys: [Keys; COUNT],
+    hold: [Hold; COUNT],
     /// When each was last pressed, by its message's time.
-    pressed: [Option<u32>; 2],
+    pressed: [Option<u32>; COUNT],
     listener: Option<Listener>,
 }
 
 impl Hotkeys {
-    /// Ask Windows for both hotkeys, and listen for them as well.
+    /// Ask Windows for the hotkeys, and listen for them as well.
     pub fn take(&mut self, hwnd: HWND, cfg: &Config) {
         self.release(hwnd);
-        self.keys = [(cfg.hotkey_modifiers, cfg.hotkey_key), (cfg.record_hotkey_modifiers, cfg.record_hotkey_key)];
+        self.keys = chosen(cfg);
         if self.keys.iter().all(|k| k.1 == 0) {
             return;
         }
@@ -94,9 +124,10 @@ impl Hotkeys {
         if self.listener.is_none() {
             log!("couldn't listen to the keyboard, so another app can keep a hotkey from working");
         }
-        for (i, id) in [SAVE, RECORD].into_iter().enumerate() {
+        for (i, id) in ALL.into_iter().enumerate() {
             let (modifiers, key) = self.keys[i];
-            self.hold[i] = if key == 0 {
+            let twice = self.keys[..i].contains(&self.keys[i]);
+            self.hold[i] = if key == 0 || twice {
                 Hold::Off
             } else if unsafe { RegisterHotKey(Some(hwnd), id, HOT_KEY_MODIFIERS(modifiers) | MOD_NOREPEAT, key) }.is_ok() {
                 Hold::Ours
@@ -109,7 +140,7 @@ impl Hotkeys {
     }
 
     pub fn release(&mut self, hwnd: HWND) {
-        for id in [SAVE, RECORD] {
+        for id in ALL {
             unsafe {
                 let _ = UnregisterHotKey(Some(hwnd), id);
             }
@@ -126,7 +157,7 @@ impl Hotkeys {
     /// For WM_HOTKEY and WM_HEARD: whether this is a new press, rather than one
     /// that was already heard another way. `time` is the message's, in ms.
     pub fn is_new(&mut self, id: i32, time: u32) -> bool {
-        let Some(i) = [SAVE, RECORD].iter().position(|k| *k == id) else { return false };
+        let Some(i) = ALL.iter().position(|k| *k == id) else { return false };
         // Let go of since, with the message already on its way.
         if self.hold[i] == Hold::Off {
             return false;
@@ -147,7 +178,7 @@ struct Listener {
 }
 
 impl Listener {
-    fn start(app: HWND, keys: [Keys; 2]) -> Option<Self> {
+    fn start(app: HWND, keys: [Keys; COUNT]) -> Option<Self> {
         let listening = Arc::new(AtomicBool::new(false));
         let id = Arc::new(AtomicU32::new(0));
         let ready = unsafe { CreateEventW(None, true, false, None) }.ok()?;
@@ -181,7 +212,7 @@ impl Drop for Listener {
     }
 }
 
-fn listen(app: HWND, keys: [Keys; 2], ready: impl FnOnce(bool)) {
+fn listen(app: HWND, keys: [Keys; COUNT], ready: impl FnOnce(bool)) {
     // Keys wait for the hook, so nothing may keep it from running, a busy game
     // included. It only ever has a few microseconds of work.
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
@@ -241,7 +272,7 @@ struct Key {
 
 struct Ear {
     app: HWND,
-    keys: [Keys; 2],
+    keys: [Keys; COUNT],
     /// The key that last went down, and when that was last heard of.
     down: Option<(u32, i64)>,
 }
@@ -290,7 +321,7 @@ impl Ear {
         // Shift is often held in a game, to run, and shouldn't get in the way.
         let find = |held| self.keys.iter().position(|k| *k == (held, vk));
         let i = find(held).or_else(|| find(held & !MOD_SHIFT.0))?;
-        Some([SAVE, RECORD][i])
+        Some(ALL[i])
     }
 
     /// Raw input calls the number pad's keys Home, Up and so on, whether Num
@@ -315,7 +346,7 @@ impl Ear {
 }
 
 /// Whether everything a hotkey needs held is, so its key may be next.
-fn wants_hook(keys: &[Keys; 2], held: u32) -> bool {
+fn wants_hook(keys: &[Keys], held: u32) -> bool {
     keys.iter().any(|(modifiers, key)| *key != 0 && *modifiers != 0 && held & modifiers == *modifiers)
 }
 
@@ -387,7 +418,10 @@ mod tests {
     /// Raw input goes to one window per process.
     static KEYBOARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn ear(keys: [Keys; 2]) -> Ear {
+    /// The first two hotkeys, without the ones for screenshots.
+    fn ear(two: [Keys; 2]) -> Ear {
+        let mut keys = [(0, 0); COUNT];
+        keys[..2].copy_from_slice(&two);
         Ear { app: HWND::default(), keys, down: None }
     }
 
@@ -436,8 +470,25 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_hotkeys_can_be_off() {
+        let mut cfg = Config::default();
+        let alt = MOD_ALT.0;
+        assert_eq!(chosen(&cfg)[2..], [(alt, 0x7a), (alt, 0x7b), (CTRL | alt, 0x7a)]);
+        let mut e = ear([(0, 0); 2]);
+        e.keys = chosen(&cfg);
+        assert_eq!(e.on_key(down(0x7a), 0, || alt), Some(SHOT_SCREEN));
+        e.on_key(up(0x7a), 0, || alt);
+        assert_eq!(e.on_key(down(0x7a), 0, || CTRL | alt), Some(SHOT_PICK));
+        assert_eq!(e.on_key(down(0x7b), 0, || alt), Some(SHOT_WINDOW));
+        cfg.screenshots = false;
+        assert_eq!(chosen(&cfg)[2..], [(0, 0); 3]);
+        assert_ne!(chosen(&cfg)[0].1, 0);
+    }
+
+    #[test]
     fn the_same_press_counts_once() {
-        let mut h = Hotkeys { hold: [Hold::Ours, Hold::Off], ..Default::default() };
+        let mut h = Hotkeys::default();
+        h.hold[0] = Hold::Ours;
         assert!(h.is_new(SAVE, 1000));
         assert!(!h.is_new(SAVE, 1003));
         assert!(!h.is_new(SAVE, 998));
@@ -474,7 +525,7 @@ mod tests {
     }
 
     fn config(modifiers: u32, key: u32) -> Config {
-        Config { hotkey_modifiers: modifiers, hotkey_key: key, record_hotkey_key: 0, ..Default::default() }
+        Config { hotkey_modifiers: modifiers, hotkey_key: key, record_hotkey_key: 0, screenshots: false, ..Default::default() }
     }
 
     /// Two windows after the same shortcut, as when another app has it.
@@ -488,10 +539,10 @@ mod tests {
         unsafe { RegisterHotKey(Some(other), 1, HOT_KEY_MODIFIERS(modifiers), key).unwrap() };
         let mut h = Hotkeys::default();
         h.take(ours, &config(modifiers, key));
-        assert_eq!(h.hold, [Hold::Shared, Hold::Off]);
+        assert_eq!(h.hold[..2], [Hold::Shared, Hold::Off]);
         unsafe { UnregisterHotKey(Some(other), 1).unwrap() };
         h.take(ours, &config(modifiers, key));
-        assert_eq!(h.hold, [Hold::Ours, Hold::Off]);
+        assert_eq!(h.hold[..2], [Hold::Ours, Hold::Off]);
         assert!(h.listener.is_some());
         h.release(ours);
         assert!(h.listener.is_none());

@@ -33,11 +33,12 @@ pub struct Finished {
 
 pub enum Msg {
     Scanned { folder: PathBuf, clips: Vec<ClipInfo> },
+    Shots { folder: PathBuf, shots: Vec<ClipInfo> },
     /// What's in the Recycle Bin.
     Bin { ver: u64, bin: Bin },
-    /// A clip was deleted. With `undo` it's in the Recycle Bin.
+    /// A clip or screenshot was deleted. With `undo` it's in the Recycle Bin.
     Trashed { undo: Option<Box<Deleted>> },
-    /// A clip is back from the Recycle Bin (or why not).
+    /// A clip or screenshot is back from the Recycle Bin (or why not).
     Restored(Result<PathBuf, String>),
     Status(Option<RecorderStatus>),
     UpdateChecked(Result<Option<String>, String>),

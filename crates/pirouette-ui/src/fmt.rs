@@ -51,6 +51,20 @@ pub fn clips(n: usize) -> String {
     format!("{n} clip{}", if n == 1 { "" } else { "s" })
 }
 
+/// "1 screenshot", "12 screenshots".
+pub fn shots(n: usize) -> String {
+    format!("{n} screenshot{}", if n == 1 { "" } else { "s" })
+}
+
+/// "12 clips", "3 screenshots", "12 clips and 3 screenshots".
+pub fn both(clip_count: usize, shot_count: usize) -> String {
+    match (clip_count, shot_count) {
+        (n, 0) => clips(n),
+        (0, n) => shots(n),
+        (a, b) => format!("{} and {}", clips(a), shots(b)),
+    }
+}
+
 /// "Dec 16, 21:14" from a parsed stamp; empty when unknown.
 pub fn stamp(s: Option<pirouette_core::clips::Stamp>) -> String {
     const M: [&str; 12] = [
@@ -77,9 +91,10 @@ pub fn game(name: &str) -> String {
     }
 }
 
-/// File name without the ".mp4".
+/// File name without the ".mp4", or a picture's ".png" or ".jpg".
 pub fn stem(file_name: &str) -> &str {
-    file_name.strip_suffix(".mp4").unwrap_or(file_name)
+    let known = |x: &str| x == "mp4" || pirouette_core::shots::EXTENSIONS.contains(&x);
+    file_name.rsplit_once('.').filter(|(_, x)| known(x)).map_or(file_name, |(stem, _)| stem)
 }
 
 #[cfg(test)]
@@ -119,6 +134,14 @@ mod tests {
         assert_eq!(total(820 * MB), "820 MB");
         assert_eq!(total(48 * 1024 * MB + 410 * MB), "48.4 GB");
         assert_eq!((clips(1).as_str(), clips(12).as_str()), ("1 clip", "12 clips"));
+        let all = [both(2, 0), both(0, 1), both(1, 3), both(0, 0)];
+        assert_eq!(all, ["2 clips", "1 screenshot", "1 clip and 3 screenshots", "0 clips"]);
+    }
+
+    #[test]
+    fn stems() {
+        let all = ["a 1.mp4", "a 1 (window).png", "b.jpg", "Ace v1.2", "x"].map(stem);
+        assert_eq!(all, ["a 1", "a 1 (window)", "b", "Ace v1.2", "x"]);
     }
 
     #[test]

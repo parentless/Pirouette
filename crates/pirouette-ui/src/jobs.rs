@@ -86,6 +86,13 @@ pub fn refresh(tx: &Tx, folder: PathBuf) {
     });
 }
 
+pub fn refresh_shots(tx: &Tx, folder: PathBuf) {
+    spawn(tx, "shots", move |tx| {
+        let shots = backend::scan_shots(&folder);
+        let _ = tx.send(Msg::Shots { folder, shots });
+    });
+}
+
 pub fn refresh_status(tx: &Tx) {
     spawn(tx, "status", |tx| {
         let _ = tx.send(Msg::Status(backend::read_status()));
