@@ -123,6 +123,9 @@ pub struct Config {
     /// The editor plays every frame as sharp as the window shows it, on the
     /// graphics card, instead of a lighter preview.
     pub full_quality_playback: bool,
+    /// Deleted clips and screenshots stay in the window's lists, greyed out,
+    /// for as long as they're in the Recycle Bin.
+    pub show_deleted: bool,
     /// Screenshots can be taken. Without this their hotkeys are left alone.
     pub screenshots: bool,
     /// The whole display. Key 0 = none, for these three too.
@@ -172,6 +175,7 @@ impl Config {
             "less_video_memory" => &mut self.less_video_memory,
             "log_memory" => &mut self.log_memory,
             "full_quality_playback" => &mut self.full_quality_playback,
+            "show_deleted" => &mut self.show_deleted,
             "screenshots" => &mut self.screenshots,
             "shot_resize" => &mut self.shot_resize,
             "shot_cursor" => &mut self.shot_cursor,
@@ -272,6 +276,7 @@ fn default_config(home: Option<String>) -> Config {
         less_video_memory: false,
         log_memory: false,
         full_quality_playback: false,
+        show_deleted: false,
         // Alt+F11, Alt+F12 and Ctrl+Alt+F11.
         screenshots: true,
         shot_screen_modifiers: 1,
@@ -694,6 +699,7 @@ mod tests {
             ("less_video_memory", "true".into()),
             ("log_memory", "true".into()),
             ("full_quality_playback", "true".into()),
+            ("show_deleted", "true".into()),
             ("screenshots", "false".into()),
             ("shot_screen_modifiers", "0".into()),
             ("shot_screen_key", "44".into()),
@@ -748,6 +754,7 @@ mod tests {
             less_video_memory: true,
             log_memory: true,
             full_quality_playback: true,
+            show_deleted: true,
             screenshots: false,
             shot_screen_modifiers: 0,
             shot_screen_key: 44,

@@ -4,18 +4,18 @@ use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, KeyDownEvent, ListOffset, MouseButton, MouseDownEvent, ObjectFit, SharedString, Window,
-    canvas, div, img, list, px,
+    AnyElement, ClickEvent, Context, FontWeight, KeyDownEvent, ListOffset, MouseButton, MouseDownEvent, ObjectFit, SharedString,
+    StyledImage, Window, canvas, div, img, list, px,
 };
 use pirouette_core::clips::ClipInfo;
 use pirouette_core::shots::title;
 
 use crate::anim;
-use crate::app::{Act, PirouetteApp, Tab, ThumbState};
+use crate::app::{Act, PirouetteApp, ThumbState};
 use crate::backend;
 use crate::fmt;
 use crate::jobs::THUMB_W;
-use crate::library::{self, GAP_X, GAP_Y};
+use crate::library::{self, Cell, GAP_X, GAP_Y};
 use crate::settings::Hotkey;
 use crate::shots::KINDS;
 use crate::theme::*;
@@ -25,6 +25,8 @@ use crate::widgets::{Tnum, segment_option, segmented};
 /// Where the first row of pictures starts, and the filter over them.
 const HEAD_H: f32 = 140.0;
 const FILTER_TOP: f32 = 94.0;
+/// The switch for deleted ones, next to the title.
+const SWITCH_TOP: f32 = 49.0;
 const KIND_W: f32 = 78.0;
 const KIND_NARROW_W: f32 = 70.0;
 
@@ -32,11 +34,11 @@ impl PirouetteApp {
     /// Nothing clickable is under the drag strip.
     pub fn shots_at_top(&self) -> bool {
         let top = self.shots.list.logical_scroll_top();
-        self.shots.visible.is_empty() || (top.item_ix == 0 && top.offset_in_item < px(FILTER_TOP - crate::view::TOP_H))
+        self.shots.cells.is_empty() || (top.item_ix == 0 && top.offset_in_item < px(SWITCH_TOP - crate::view::TOP_H))
     }
 
     fn sync_shots(&mut self) {
-        let rows = self.shots.visible.len().div_ceil(self.cols);
+        let rows = self.shots.cells.len().div_ceil(self.cols);
         let shape = (rows, self.cols, self.main_w.to_bits());
         let list = &self.shots.list;
         match self.shots.shape {
@@ -64,8 +66,9 @@ impl PirouetteApp {
         if !self.slides["shot_kind"].done(now) {
             window.request_animation_frame();
         }
+        let deleted = self.deleted_slide(window);
         list(self.shots.list.clone(), cx.processor(move |this, ix: usize, _, cx| {
-            if ix == 0 { this.render_shots_head(filter, cx) } else { this.render_shots_row(ix - 1, cx) }
+            if ix == 0 { this.render_shots_head(filter, deleted, cx) } else { this.render_shots_row(ix - 1, cx) }
         }))
         .flex_1()
         .min_h_0()
@@ -103,9 +106,9 @@ impl PirouetteApp {
         }
     }
 
-    fn render_shots_head(&mut self, filter: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_shots_head(&mut self, filter: f32, deleted: f32, cx: &mut Context<Self>) -> AnyElement {
         let n = self.shots.visible.len();
-        let line = if n == 0 {
+        let line = if n == 0 && self.shots.cells.is_empty() {
             self.no_shots()
         } else if self.narrow {
             fmt::shots(n)
@@ -124,12 +127,17 @@ impl PirouetteApp {
             }
             row
         });
+        let title: SharedString = match self.shots.game.as_str() {
+            library::ALL => "Screenshots".into(),
+            game => format!("{} screenshots", fmt::game(game)).into(),
+        };
+        let title = div().flex_1().min_w_0().text_size(px(27.)).line_height(px(34.)).font_weight(FontWeight::BOLD).truncate().child(title);
         div()
             .w_full()
             .h(px(HEAD_H))
             .pt(px(46.))
             .px(px(PAD))
-            .child(div().text_size(px(27.)).line_height(px(34.)).font_weight(FontWeight::BOLD).truncate().child("Screenshots"))
+            .child(div().flex().items_center().gap(px(20.)).h(px(34.)).child(title).children(self.deleted_switch(deleted, cx)))
             .child(
                 div()
                     .mt(px(if kinds.is_some() { FILTER_TOP - 80. } else { 5. }))
@@ -155,23 +163,30 @@ impl PirouetteApp {
         let cols = self.cols;
         let cw = library::card_width(self.main_w - 2.0 * PAD, cols).floor();
         let ch = library::card_height(cw);
-        let last = (row + 1) * cols >= self.shots.visible.len();
-        let shots: Vec<ClipInfo> = self.shots.shown().skip(row * cols).take(cols).cloned().collect();
+        let last = (row + 1) * cols >= self.shots.cells.len();
+        let cells: Vec<Cell> = self.shots.cells.iter().skip(row * cols).take(cols).copied().collect();
         let mut line = div().flex().items_start().gap(px(GAP_X)).px(px(PAD)).w_full().h(px(ch + if last { 24. } else { GAP_Y }));
-        for (col, shot) in shots.iter().enumerate() {
-            line = line.child(self.render_shot_card(row * cols + col, shot, cw, ch, cx));
+        for (col, cell) in cells.into_iter().enumerate() {
+            let pos = row * cols + col;
+            line = line.child(match cell {
+                Cell::Live(i) => {
+                    let shot = self.shots.found[i].clone();
+                    self.render_shot_card(pos, &shot, cw, ch, cx)
+                }
+                Cell::Gone(i) => self.render_gone_card(pos, i, cw, ch, cx),
+            });
         }
         line.into_any_element()
     }
 
     /// The whole screenshot, whatever its shape. Fills its parent.
-    pub fn shot_picture(&self, shot: &ClipInfo) -> AnyElement {
+    pub fn shot_picture(&self, shot: &ClipInfo, grey: bool) -> AnyElement {
         match self.thumbs.get(&shot.path).map(|t| &t.state) {
             Some(ThumbState::Ready(i)) => {
                 // One that's smaller than the card isn't blown up.
                 let small = shot.width <= THUMB_W && shot.height <= THUMB_W * 9 / 16;
                 let fit = if small { ObjectFit::ScaleDown } else { ObjectFit::Contain };
-                img(i.clone()).absolute().top_0().left_0().size_full().rounded(px(7.)).object_fit(fit).into_any_element()
+                img(i.clone()).absolute().top_0().left_0().size_full().rounded(px(7.)).object_fit(fit).grayscale(grey).into_any_element()
             }
             Some(ThumbState::Loading) => div().into_any_element(),
             _ => crate::widgets::missing_media(30.).into_any_element(),
@@ -198,7 +213,7 @@ impl PirouetteApp {
             .h(px((cw * 9.0 / 16.0).round()))
             .rounded(px(7.))
             .bg(c(FIELD))
-            .child(self.shot_picture(shot))
+            .child(self.shot_picture(shot, false))
             .child(outline);
 
         // Not every file is a picture that can be read.
@@ -218,7 +233,7 @@ impl PirouetteApp {
             .w(px(cw))
             .h(px(ch))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                this.shots.selected = Some(p_click.clone());
+                this.select(p_click.clone());
                 window.focus(&this.focus);
                 if ev.click_count() >= 2 {
                     this.run_act(Act::Open, p_click.clone(), cx);
@@ -236,6 +251,7 @@ impl PirouetteApp {
             let cell = self.sel_bounds.clone();
             card = card.child(canvas(move |b, _, _| cell.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full());
         }
+        card = self.draggable(card, &path);
         if recent(self.entrance.epoch_at, 300) {
             anim::enter(card, ("shot-fade", self.entrance.epoch as usize * 4096 + pos), 0, 160, 0.0).into_any_element()
         } else if recent(self.fresh.get(&path).copied(), 400) {
@@ -247,6 +263,9 @@ impl PirouetteApp {
 
     pub fn shots_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let m = &ev.keystroke.modifiers;
+        if self.deleted_key(ev, cx) {
+            return;
+        }
         let act = match ev.keystroke.key.as_str() {
             "left" => return self.move_in_shots(-1, 0, cx),
             "right" => return self.move_in_shots(1, 0, cx),
@@ -254,11 +273,6 @@ impl PirouetteApp {
             "down" => return self.move_in_shots(0, 1, cx),
             "menu" => return self.menu_from_keyboard(cx),
             "f10" if m.shift => return self.menu_from_keyboard(cx),
-            "escape" => {
-                self.tab = Tab::Clips;
-                cx.notify();
-                return;
-            }
             // Holding a key down doesn't open or delete one after another.
             _ if ev.is_held => return,
             "enter" => Act::Open,
@@ -277,6 +291,7 @@ impl PirouetteApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::Tab;
     use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, point};
     use pirouette_core::shots::Kind;
     use std::path::PathBuf;
@@ -305,7 +320,7 @@ mod tests {
             app.config.shot_folder = folder.clone();
             app.config.save_folder = folder.join("clips");
             app.scan_again();
-            app.show_shots(cx);
+            app.show_side(Tab::Shots, cx);
         });
         until(&app, cx, |app| app.shots.found.len() == 4);
         (app, cx, dir)
@@ -406,12 +421,67 @@ mod tests {
         // Again with the keys, and back from the page with what was deleted.
         cx.simulate_keystrokes("left delete");
         until(&app, cx, undo);
-        app.update(cx, |app, cx| app.show_deleted(cx));
+        app.update(cx, |app, cx| app.open_tray(cx));
         cx.run_until_parked();
         assert_eq!(cx.update(|_, cx| bin_count(app.read(cx))), "1 screenshot");
         cx.simulate_keystrokes("right enter");
         until(&app, cx, |app| names(app).len() == 4 && app.bin.clips().is_empty());
         assert!(dir.join(NAMES[0]).exists());
+        app.update(cx, |app, cx| app.close_tray(cx));
+
+        // Greyed out where it was, for its own kind only.
+        app.update(cx, |app, cx| app.toggle_setting("show_deleted", cx));
+        cx.simulate_keystrokes("right delete");
+        until(&app, cx, |app| app.gone_in(Tab::Shots).count() == 1);
+        let cells = |app: &PirouetteApp| app.shots.cells.iter().map(|c| matches!(c, Cell::Gone(_))).collect::<Vec<_>>();
+        let gone = |cx: &mut VisualTestContext| cx.update(|_, cx| cells(app.read(cx)));
+        assert_eq!(gone(cx), [false, true, false, false]);
+        app.update(cx, |app, cx| app.set_shot_kind(Some(Kind::Window), cx));
+        assert_eq!(gone(cx), [true]);
+        app.update(cx, |app, cx| app.set_shot_kind(Some(Kind::Area), cx));
+        assert_eq!(gone(cx), [false]);
+        assert_eq!(cx.update(|_, cx| app.read(cx).gone_in(Tab::Clips).count()), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn the_switch_stays_with_the_game(cx: &mut TestAppContext) {
+        let (app, cx, dir) = open("side", cx);
+        let clips = dir.join("clips");
+        std::fs::create_dir_all(&clips).unwrap();
+        for name in ["cs2 2026-12-22 11-00-00.mp4", "valorant 2026-12-21 11-00-00.mp4"] {
+            std::fs::write(clips.join(name), b"x").unwrap();
+        }
+        app.update(cx, |app, _| app.scan_again());
+        until(&app, cx, |app| app.clips.len() == 2);
+        let state = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let app = app.read(cx);
+                (app.tab == Tab::Shots, app.filter.clone(), app.shots.game.clone(), app.grid(app.side).len())
+            })
+        };
+        let is = |shots, clip: &str, shot: &str, n| (shots, clip.to_string(), shot.to_string(), n);
+        // With the mouse: the first game below "All games", then the switch.
+        let click = |cx: &mut VisualTestContext, x: f32, y: f32| {
+            cx.simulate_click(point(px(x), px(y)), Modifiers::default());
+            cx.run_until_parked();
+        };
+        let switch = 46. + 4. + 34. + 10. + 17.;
+        let row = |i: f32| switch + 17. + 10. + 18. + 38. * i;
+        assert_eq!(state(cx), is(true, "All", "All", 4));
+        click(cx, 80., row(1.));
+        assert_eq!(state(cx), is(true, "All", "cs2", 2));
+        click(cx, 40., switch);
+        assert_eq!(state(cx), is(false, "cs2", "cs2", 1));
+        // There's no screenshot of this one.
+        click(cx, 80., row(2.));
+        assert_eq!(state(cx), is(false, "valorant", "cs2", 1));
+        click(cx, 120., switch);
+        assert_eq!(state(cx), is(true, "valorant", "All", 4));
+        // Settings leaves it as it is, and so does the search.
+        app.update(cx, |app, cx| app.show_settings(cx));
+        cx.simulate_keystrokes("escape");
+        assert_eq!(state(cx), is(true, "valorant", "All", 4));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -1,26 +1,31 @@
 //! What was deleted: clips and screenshots in the Recycle Bin, and putting
-//! them back or deleting it for good. `view_deleted` draws the page.
+//! them back or deleting it for good. They're in the tray that the bin next to
+//! Settings opens and, if that's wanted, where they were between the others.
+//! `view_deleted` draws both.
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use gpui::{Context, ListAlignment, ListState, px};
+use gpui::{Context, ScrollHandle};
 use pirouette_core::recycled::Deleted;
 use pirouette_core::shots::is_picture;
 
+use crate::anim::Tween;
 use crate::app::{PirouetteApp, Tab};
 use crate::backend::{self, Bin, Folders};
 use crate::fmt;
 use crate::jobs;
-use crate::library;
+use crate::library::{self, Cell};
 use crate::msg::Msg;
 
 /// Deleting for good can't be undone, so it takes a second click.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Ask {
     One(PathBuf),
-    /// Everything that's listed.
+    /// Everything in the tray.
     All,
+    /// The ones between the clips or screenshots on screen.
+    Here,
 }
 
 pub struct Page {
@@ -30,11 +35,14 @@ pub struct Page {
     pub visible: Vec<usize>,
     pub selected: Option<PathBuf>,
     pub ask: Option<Ask>,
-    pub list: ListState,
-    /// As `list_shape` of the clips.
-    pub shape: Option<(usize, usize, u32)>,
-    /// A row to scroll to.
+    /// The tray, and how far it's up, 0 to 1.
+    pub open: bool,
+    pub slide: Tween,
+    pub scroll: ScrollHandle,
+    /// Which one to scroll to in there.
     pub reveal: Option<usize>,
+    /// When the ones between the others were turned on.
+    pub mixed_at: Option<Instant>,
     /// Goes up with everything done to the clips: an older look at the
     /// Recycle Bin doesn't know about that yet, and isn't used.
     ver: u64,
@@ -48,9 +56,11 @@ impl Default for Page {
             visible: Vec::new(),
             selected: None,
             ask: None,
-            list: ListState::new(0, ListAlignment::Top, px(300.)),
-            shape: None,
+            open: false,
+            slide: Tween::at(0.0),
+            scroll: ScrollHandle::new(),
             reveal: None,
+            mixed_at: None,
             ver: 0,
             looking: false,
         }
@@ -67,7 +77,7 @@ impl Page {
         self.visible.iter().map(|&i| &self.found.clips[i])
     }
 
-    /// Which clip is at `pos` in the list.
+    /// Which clip is at `pos` in the tray.
     pub fn shown_path(&self, pos: usize) -> Option<PathBuf> {
         self.visible.get(pos).map(|&i| self.found.clips[i].clip.path.clone())
     }
@@ -116,25 +126,105 @@ fn erased_text(n: usize, what: &str, freed: u64, errors: &[io::Error]) -> (Strin
 }
 
 impl PirouetteApp {
-    pub fn show_deleted(&mut self, cx: &mut Context<Self>) {
-        if self.editor.as_ref().is_some_and(|e| e.busy.is_some()) {
-            return; // saving
-        }
-        let elsewhere = self.tab != Tab::Deleted || self.editor.is_some();
-        if self.editor.is_some() {
-            self.close_editor(cx);
-        }
+    /// Slide the tray up over whatever is there, which stays as it is.
+    pub fn open_tray(&mut self, cx: &mut Context<Self>) {
         self.close_menu(false, cx);
-        self.go_hover.clear();
-        self.bin.ask = None;
-        if elsewhere {
-            self.tab = Tab::Deleted;
-            self.bin.shape = None;
-            self.entrance.epoch += 1;
-            self.entrance.epoch_at = Some(Instant::now());
+        if let Some(e) = self.editor.as_mut() {
+            e.pause();
         }
+        self.unpick_deleted();
+        self.bin.scroll.set_offset(Default::default());
+        self.bin.open = true;
+        self.bin.slide.retarget(Instant::now(), 1.0, Duration::from_millis(260));
         self.look_in_bin();
         cx.notify();
+    }
+
+    pub fn close_tray(&mut self, cx: &mut Context<Self>) {
+        if self.bin.open {
+            self.unpick_deleted();
+            self.bin.open = false;
+            self.bin.slide.retarget(Instant::now(), 0.0, Duration::from_millis(150));
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_tray(&mut self, cx: &mut Context<Self>) {
+        if self.bin.open { self.close_tray(cx) } else { self.open_tray(cx) }
+    }
+
+    pub fn unpick_deleted(&mut self) {
+        (self.bin.selected, self.bin.ask) = (None, None);
+    }
+
+    /// Put the deleted ones back between the others, or leave them out. After
+    /// every change to one of the lists.
+    pub fn weave(&mut self) {
+        let gone = |shots: bool| {
+            let page = &self.shots;
+            let here = |d: &Deleted| match shots {
+                true => library::is_in(&d.clip, &page.game) && page.is_kind(&d.clip),
+                false => library::is_in(&d.clip, &self.filter),
+            };
+            let shown = self.bin.visible.iter().copied().filter(|_| self.config.show_deleted);
+            shown.filter(|&i| self.bin.found.clips[i].is_shot() == shots && here(&self.bin.found.clips[i])).collect()
+        };
+        let cells = library::weave(&self.clips, &self.visible, self.bin.clips(), gone(false));
+        self.shots.cells = library::weave(&self.shots.found, &self.shots.visible, self.bin.clips(), gone(true));
+        self.cells = cells;
+    }
+
+    /// The grid of the clips, or of the screenshots.
+    pub fn grid(&self, tab: Tab) -> &[Cell] {
+        if tab == Tab::Shots { &self.shots.cells } else { &self.cells }
+    }
+
+    /// The deleted ones in it.
+    pub fn gone_in(&self, tab: Tab) -> impl Iterator<Item = &Deleted> {
+        self.grid(tab).iter().filter_map(|cell| match *cell {
+            Cell::Gone(i) => Some(&self.bin.found.clips[i]),
+            Cell::Live(_) => None,
+        })
+    }
+
+    /// Where the picked one is in it, whether it's there or deleted.
+    pub fn picked_cell(&self, tab: Tab) -> Option<usize> {
+        let (list, live) = match tab {
+            Tab::Shots => (&self.shots.found, self.shots.selected.as_ref()),
+            _ => (&self.clips, self.selected.as_ref()),
+        };
+        let gone = self.bin.selected.as_ref().filter(|_| !self.bin.open);
+        self.grid(tab).iter().position(|cell| match *cell {
+            Cell::Live(i) => live == Some(&list[i].path),
+            Cell::Gone(i) => gone == Some(&self.bin.found.clips[i].clip.path),
+        })
+    }
+
+    /// Pick what's at `pos` in it.
+    pub fn pick_cell(&mut self, tab: Tab, pos: usize) {
+        self.unpick_deleted();
+        let (mut live, mut gone) = (None, None);
+        match self.grid(tab).get(pos).copied() {
+            Some(Cell::Live(i)) if tab == Tab::Shots => live = Some(self.shots.found[i].path.clone()),
+            Some(Cell::Live(i)) => live = Some(self.clips[i].path.clone()),
+            Some(Cell::Gone(i)) => gone = Some(self.bin.found.clips[i].clip.path.clone()),
+            None => {}
+        }
+        self.bin.selected = gone;
+        match tab {
+            Tab::Shots => self.shots.selected = live,
+            _ => self.selected = live,
+        }
+    }
+
+    /// The deleted one that's picked, in the tray or between the others.
+    pub fn picked_deleted(&self) -> Option<PathBuf> {
+        let there = if self.bin.open {
+            self.bin.focused_pos().is_some()
+        } else {
+            self.gone_in(self.tab).any(|d| Some(&d.clip.path) == self.bin.selected.as_ref())
+        };
+        self.bin.selected.clone().filter(|_| there)
     }
 
     pub fn folders(&self) -> Folders {
@@ -182,7 +272,7 @@ impl PirouetteApp {
         // "All" was asked about other clips than these.
         let other = self.bin.ask.as_ref().is_some_and(|a| match a {
             Ask::One(p) => !is_there(p),
-            Ask::All => true,
+            Ask::All | Ask::Here => true,
         });
         if gone {
             self.bin.selected = None;
@@ -195,12 +285,13 @@ impl PirouetteApp {
     pub fn filter_bin(&mut self) {
         let clips = self.bin.clips().iter().enumerate();
         self.bin.visible = clips.filter(|(_, d)| library::matches(&d.clip, &self.query)).map(|(i, _)| i).collect();
+        self.weave();
     }
 
-    /// Take clips off the page right away. Another look follows and has the
+    /// Take clips off the screen right away. Another look follows and has the
     /// last word. Returns them, and the number of that look.
     fn take_from_bin(&mut self, which: impl Fn(&Deleted) -> bool) -> (Vec<Deleted>, u64) {
-        let pos = self.bin.focused_pos();
+        let pos = self.bin.focused_pos().filter(|_| self.bin.open);
         let (gone, kept) = std::mem::take(&mut self.bin.found.clips).into_iter().partition(|d| which(d));
         self.bin.found.clips = kept;
         self.bin_changed();
@@ -265,8 +356,14 @@ impl PirouetteApp {
             None => return,
             Some(Ask::One(path)) => vec![path],
             Some(Ask::All) => self.bin.shown().map(|d| d.clip.path.clone()).collect(),
+            Some(Ask::Here) => self.gone_in(self.tab).map(|d| d.clip.path.clone()).collect(),
         };
+        // Between the others, the next one is picked, whatever it is.
+        let next = self.picked_cell(self.tab).filter(|_| self.picked_deleted().is_some_and(|p| which.contains(&p)));
         let (gone, ver) = self.take_from_bin(|d| which.contains(&d.clip.path));
+        if let (Some(pos), Some(last)) = (next, self.grid(self.tab).len().checked_sub(1)) {
+            self.pick_cell(self.tab, pos.min(last));
+        }
         let folders = self.folders();
         jobs::spawn(&self.tx, "erase", move |tx| {
             let (freed, errors) = backend::erase(&gone);
@@ -284,8 +381,9 @@ impl PirouetteApp {
         self.restore(*d, cx);
     }
 
-    pub fn move_in_bin(&mut self, dx: i32, dy: i32, cx: &mut Context<Self>) {
-        if let Some(pos) = library::move_focus(self.bin.focused_pos(), self.bin.visible.len(), self.cols, dx, dy) {
+    /// To the next one in the tray, or the one before.
+    pub fn move_in_tray(&mut self, dx: i32, cx: &mut Context<Self>) {
+        if let Some(pos) = library::move_focus(self.bin.focused_pos(), self.bin.visible.len(), 1, dx, 0) {
             self.bin.ask = None;
             self.bin.reveal = Some(pos);
             self.bin.selected = self.bin.shown_path(pos);

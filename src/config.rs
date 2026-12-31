@@ -154,6 +154,8 @@ pub struct Config {
     pub log_memory: bool,
     /// For the window: play clips in the editor as good as they are.
     pub full_quality_playback: bool,
+    /// For the window: keep listing what was deleted, greyed out.
+    pub show_deleted: bool,
     /// Without this, none of the screenshot hotkeys is taken.
     pub screenshots: bool,
     /// The whole display. Key 0 = none, for these three too.
@@ -233,6 +235,7 @@ impl Default for Config {
             less_video_memory: false,
             log_memory: false,
             full_quality_playback: false,
+            show_deleted: false,
             screenshots: true,
             shot_screen_modifiers: MOD_ALT.0,
             shot_screen_key: VK_F11.0 as u32,
@@ -376,6 +379,7 @@ impl Config {
                 "less_video_memory" => set(&mut self.less_video_memory, flag()),
                 "log_memory" => set(&mut self.log_memory, flag()),
                 "full_quality_playback" => set(&mut self.full_quality_playback, flag()),
+                "show_deleted" => set(&mut self.show_deleted, flag()),
                 "screenshots" => set(&mut self.screenshots, flag()),
                 "shot_screen_modifiers" => set(&mut self.shot_screen_modifiers, num()),
                 "shot_screen_key" => set(&mut self.shot_screen_key, num()),
@@ -447,6 +451,7 @@ impl Config {
         line("less_video_memory", self.less_video_memory.to_string());
         line("log_memory", self.log_memory.to_string());
         line("full_quality_playback", self.full_quality_playback.to_string());
+        line("show_deleted", self.show_deleted.to_string());
         line("screenshots", self.screenshots.to_string());
         line("shot_screen_modifiers", self.shot_screen_modifiers.to_string());
         line("shot_screen_key", self.shot_screen_key.to_string());
@@ -614,7 +619,7 @@ mod tests {
         cfg.capture_stats = true;
         (cfg.video_format, cfg.steady_bitrate, cfg.replay_memory_mb) = (Codec::Hevc, true, 900);
         (cfg.only_in_games, cfg.tight_buffer, cfg.less_video_memory, cfg.log_memory) = (true, true, true, true);
-        (cfg.full_quality_playback, cfg.admin_games) = (true, true);
+        (cfg.full_quality_playback, cfg.admin_games, cfg.show_deleted) = (true, true, true);
         (cfg.shot_pick_modifiers, cfg.shot_window_key, cfg.shot_copy) = (4, 0x2c, false);
         (cfg.shot_format, cfg.shot_folder) = (ShotFormat::Jpg, r"D:\My shots".into());
         (cfg.separate_audio_tracks, cfg.detect_apps) = (false, false);
@@ -706,8 +711,9 @@ fps = nope
             assert!(base.capture_settings_differ(&c));
         }
         // These don't cost the footage that's there.
-        let light: [fn(&mut Config); 6] = [
+        let light: [fn(&mut Config); 7] = [
             |c| c.full_quality_playback = true,
+            |c| c.show_deleted = true,
             |c| c.only_in_games = true,
             |c| c.tight_buffer = true,
             |c| c.log_memory = true,
@@ -818,9 +824,10 @@ fps = nope
         cfg.bitrate_mbps = 35;
         cfg.replay_seconds = 120;
         (cfg.only_in_games, cfg.less_video_memory, cfg.log_memory, cfg.full_quality_playback) = (true, true, true, true);
+        cfg.show_deleted = true;
         (cfg.shot_format, cfg.shot_cursor, cfg.shot_pick_key, cfg.admin_games) = (ShotFormat::Jpg, true, 0x2c, true);
         let window = in_window(&cfg);
-        assert!(window.admin_games);
+        assert!(window.admin_games && window.show_deleted);
         assert_eq!((window.shot_format.as_str(), window.shot_cursor, window.shot_pick_key), ("jpg", true, 0x2c));
         assert!(window.only_in_games && window.less_video_memory && window.log_memory && window.full_quality_playback && !window.tight_buffer);
         assert_eq!(window.app_tracks, cfg.app_tracks);

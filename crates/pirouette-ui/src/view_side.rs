@@ -1,5 +1,5 @@
-//! The sidebar: brand, search, filters with their sliding highlight, the
-//! recorder's status and the Settings row.
+//! The sidebar: brand, search, the switch between clips and screenshots, games
+//! with their sliding highlight, the recorder's status, Settings and the bin.
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
@@ -25,6 +25,11 @@ pub const SIDE_NARROW_W: f32 = 58.0;
 pub const NARROW_BELOW: f32 = 600.0;
 const ROW_H: f32 = 36.0;
 const ROW_STEP: f32 = ROW_H + 2.0;
+/// The switch between clips and screenshots: its two sides, one with a longer
+/// name, or one above the other with icons only.
+const SWITCH_W: [f32; 2] = [55.0, 99.0];
+const SWITCH_H: f32 = 28.0;
+const SWITCH_NARROW_W: f32 = 34.0;
 
 pub fn double_click_zooms(ev: &MouseDownEvent, window: &mut Window, _: &mut App) {
     if cfg!(target_os = "macos") && ev.click_count == 2 {
@@ -67,7 +72,16 @@ impl Render for Tip {
 impl PirouetteApp {
     /// Where the filter highlight belongs, as a row number.
     fn filter_row(&self) -> usize {
-        self.games.iter().position(|(g, _)| g.eq_ignore_ascii_case(&self.filter)).map_or(0, |i| i + 1)
+        let (games, filter) = self.side_games();
+        games.iter().position(|(g, _)| g.eq_ignore_ascii_case(filter)).map_or(0, |i| i + 1)
+    }
+
+    /// The games of the clips or of the screenshots, and the one that's picked.
+    fn side_games(&self) -> (&[(String, usize)], &str) {
+        match self.side {
+            Tab::Shots => (&self.shots.games, &self.shots.game),
+            _ => (&self.games, &self.filter),
+        }
     }
 
     /// Slide the highlight to the clicked row and spread its dots.
@@ -82,41 +96,93 @@ impl PirouetteApp {
             return; // saving
         }
         self.go_hover.clear();
-        let elsewhere = self.tab != Tab::Clips || self.editor.is_some();
+        let elsewhere = self.tab != self.side || self.editor.is_some();
+        let same = self.side_games().1 == name;
         if self.editor.is_some() {
             self.close_editor(cx);
         }
         self.close_menu(false, cx);
-        self.tab = Tab::Clips;
-        if elsewhere || self.filter != name {
+        self.close_tray(cx);
+        self.tab = self.side;
+        if elsewhere || !same {
             self.slide_pill(row);
         }
         self.set_filter(name, cx);
         cx.notify();
     }
 
+    /// Clips or screenshots. Everything below it is about the one that's on.
+    fn render_side_switch(&mut self, now: Instant, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let (narrow, at) = (self.narrow, self.slide("side", now));
+        if !self.slides["side"].done(now) {
+            window.request_animation_frame();
+        }
+        let highlight = gfx::fill(Kind::Segment, 6.).absolute().h(px(SWITCH_H));
+        let highlight = if narrow {
+            highlight.left(px(3.)).top(px(3. + SWITCH_H * at)).w(px(SWITCH_NARROW_W))
+        } else {
+            highlight.top(px(3.)).left(px(3. + SWITCH_W[0] * at)).w(px(SWITCH_W[0] + (SWITCH_W[1] - SWITCH_W[0]) * at))
+        };
+        let mut switch = div()
+            .relative()
+            .flex_none()
+            .flex()
+            .when(narrow, |d| d.flex_col())
+            .mb(px(10.))
+            .p(px(3.))
+            .rounded(px(8.))
+            .bg(c(FIELD))
+            .child(div().absolute().top_0().left_0().size_full().rounded(px(8.)).border_1().border_color(c(EDGE)))
+            .child(highlight);
+        for (i, (side, icon, name)) in [(Tab::Clips, Icon::Play, "Clips"), (Tab::Shots, Icon::Camera, "Screenshots")].into_iter().enumerate() {
+            let on = self.side == side;
+            let color = if on { TEXT } else { DIM };
+            switch = switch.child(
+                div()
+                    .id(("side", i))
+                    .relative()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(if narrow { SWITCH_NARROW_W } else { SWITCH_W[i] }))
+                    .h(px(SWITCH_H))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(color))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(c(TEXT)))
+                    .map(|d| match narrow {
+                        true => d.child(gfx::icon(icon, color)).tooltip(move |_, cx| cx.new(|_| Tip::note(name)).into()),
+                        false => d.child(name),
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_side(side, cx))),
+            );
+        }
+        switch
+    }
+
     pub fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = self.narrow;
         self.search.update(cx, |s, _| s.narrow = narrow);
         let now = Instant::now();
-        let on_page = self.tab != Tab::Clips && self.editor.is_none();
+        let on_page = self.tab == Tab::Settings && self.editor.is_none();
 
         // Highlight positions. Anything but a click (a game vanishing) jumps.
         let row = self.filter_row();
         if self.nav_pill.target() != row as f32 {
             self.nav_pill = Tween::at(row as f32);
         }
-        let fades =
-            [(Tab::Shots, &mut self.shots_fade), (Tab::Deleted, &mut self.deleted_fade), (Tab::Settings, &mut self.settings_fade)];
-        for (tab, fade) in fades {
-            let shade = if on_page && self.tab == tab { 1.0 } else { 0.0 };
-            if fade.target() != shade {
-                fade.retarget(now, shade, Duration::from_millis(150));
-            }
+        let shade = if on_page { 1.0 } else { 0.0 };
+        if self.settings_fade.target() != shade {
+            self.settings_fade.retarget(now, shade, Duration::from_millis(150));
         }
-        if ![self.nav_pill, self.pill_spread, self.shots_fade, self.deleted_fade, self.settings_fade].iter().all(|t| t.done(now)) {
+        if ![self.nav_pill, self.pill_spread, self.settings_fade].iter().all(|t| t.done(now)) {
             window.request_animation_frame();
         }
+        // Not for those who don't want screenshots and have none.
+        let two = self.config.screenshots || !self.shots.found.is_empty() || self.side == Tab::Shots;
+        let switch = two.then(|| self.render_side_switch(now, window, cx));
 
         let brand = div()
             .id("brand")
@@ -133,9 +199,10 @@ impl PirouetteApp {
             .child(gfx::logo())
             .when(!narrow, |d| d.child("Pirouette"));
 
+        let all = if self.side == Tab::Shots { self.shots.found.len() } else { self.clips.len() };
         let mut entries: Vec<(String, SharedString, Icon, usize)> =
-            vec![(library::ALL.into(), "All clips".into(), Icon::Grid, self.clips.len())];
-        for (g, n) in &self.games {
+            vec![(library::ALL.into(), if two { "All games" } else { "All clips" }.into(), Icon::Grid, all)];
+        for (g, n) in self.side_games().0 {
             let label = if g.eq_ignore_ascii_case("Apex Legends") { "Apex".to_string() } else { fmt::game(g) };
             entries.push((g.clone(), label.into(), Icon::for_game(g), *n));
         }
@@ -161,37 +228,27 @@ impl PirouetteApp {
             );
         }
 
-        // A row for a page of its own, with a highlight that only fades.
-        let page = |fade: &Tween, row: gpui::Stateful<gpui::Div>| {
-            div()
-                .relative()
-                .flex_none()
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .opacity(fade.value(now))
-                        .child(gfx::fill(Kind::Pill(gfx::PILL_STEPS), 7.).size_full()),
-                )
-                .child(row)
-        };
-        // Gone for those who don't want screenshots and have none.
-        let (on, count) = (on_page && self.tab == Tab::Shots, self.shots.found.len());
-        let shots = (on || count > 0 || self.config.screenshots).then(|| {
-            nav_row("shots-row", Icon::Camera, "Screenshots".into(), on, narrow)
-                .when(!narrow && count > 0, |d| d.child(nav_count(count, on)))
-                .on_click(cx.listener(|this, _, _, cx| this.show_shots(cx)))
-        });
-        let shots = shots.map(|row| page(&self.shots_fade, row).mb(px(2.)));
-        let (on, count) = (on_page && self.tab == Tab::Deleted, self.bin.clips().len());
-        let deleted = nav_row("bin-row", Icon::Trash, "Deleted".into(), on, narrow)
-            .when(!narrow && count > 0, |d| d.child(nav_count(count, on)))
-            .on_click(cx.listener(|this, _, _, cx| this.show_deleted(cx)));
-        let settings = nav_row("set-row", Icon::Gear, "Settings".into(), on_page && self.tab == Tab::Settings, narrow)
-            .on_click(cx.listener(|this, _, _, cx| this.show_settings(cx)));
-        let (deleted, settings) = (page(&self.deleted_fade, deleted), page(&self.settings_fade, settings));
+        // Settings has a highlight of its own, which only fades.
+        let settings = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .opacity(self.settings_fade.value(now))
+                    .child(gfx::fill(Kind::Pill(gfx::PILL_STEPS), 7.).size_full()),
+            )
+            .child(
+                nav_row("set-row", Icon::Gear, "Settings".into(), on_page, narrow)
+                    .on_click(cx.listener(|this, _, _, cx| this.show_settings(cx))),
+            );
+        let bin = self.render_bin(narrow, cx);
+        let last = div().flex_none().flex().gap(px(2.));
+        let last = if narrow { last.flex_col().child(bin).child(settings.flex_none()) } else { last.child(settings).child(bin) };
 
         div()
             .flex_none()
@@ -203,12 +260,11 @@ impl PirouetteApp {
             .px(px(if narrow { 9. } else { 11. }))
             .pb(px(11.))
             .child(brand)
-            .child(div().flex_none().mt(px(4.)).mb(px(14.)).child(self.search.clone()))
+            .child(div().flex_none().mt(px(4.)).mb(px(if two { 10. } else { 14. })).child(self.search.clone()))
+            .children(switch)
             .child(div().id("nav-scroll").flex_1().min_h_0().overflow_y_scroll().child(nav))
             .child(self.render_status(cx))
-            .children(shots)
-            .child(deleted.mb(px(2.)))
-            .child(settings)
+            .child(last)
     }
 
     /// (recording, text, sound that isn't recorded)

@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/library.webp" alt="The Pirouette window: a sidebar of games, the latest clip large at the top and recent clips below" width="860">
+  <img src="docs/library.webp" alt="The Pirouette window: a sidebar with a switch for clips or screenshots and your games, the latest clip large at the top and recent clips below" width="860">
 </p>
 
 Pirouette sits in the tray and keeps the last minute of your screen in memory, already encoded by your graphics card. Press **Alt+F10** and that minute is an MP4 on your disk, with no re-encoding. Open the window when you want to browse, trim or share.
@@ -76,18 +76,26 @@ The picture is never re-encoded, so saving is quick and looks exactly like the o
 The full screen and the window you're in are saved the moment you press their keys. **Pick** freezes the screen instead: click a window, or drag a box over any part. The box stays, so you can move it, pull its handles, or nudge it with the arrow keys (<kbd>Shift</kbd> resizes it) until it's just right. <kbd>Enter</kbd> or a double-click saves it, <kbd>Ctrl</kbd>+<kbd>C</kbd> only copies it, without making a file, and <kbd>Esc</kbd> cancels. The picture is taken before anything shows up on the screen, so this works over full-screen games as well. An online game goes on behind it, though.
 
 <p align="center">
-  <img src="docs/screenshots.webp" alt="The Screenshots page: pictures of games, a window and parts of the screen, each in its own shape, with a right-click menu: Open, Copy picture, Show in folder, Delete" width="860">
+  <img src="docs/screenshots.webp" alt="The switch set to Screenshots: pictures of games, a window and parts of the screen, each in its own shape, with a right-click menu: Open, Copy picture, Show in folder, Delete" width="860">
 </p>
 
-**Auto-copy** puts every screenshot on the clipboard, ready to paste. With **Pick** that happens as soon as you let go of the box, and again when you change it, so you don't have to save anything. It's on at first. The files go to `Pictures\Pirouette`, and to the **Screenshots** page of the window, which can show just the full screens, windows or areas. Under **Settings > Screenshots** you can change the keys and the folder, switch from PNG to smaller JPG files, turn off Auto-copy, include the mouse cursor, or turn it all off, which frees the keys for other apps.
+**Auto-copy** puts every screenshot on the clipboard, ready to paste. With **Pick** that happens as soon as you let go of the box, and again when you change it, so you don't have to save anything. It's on at first. The files go to `Pictures\Pirouette`, and into the window: the **Clips | Screenshots** switch at the top left goes from one to the other and stays with the game you picked. You can show just the full screens, windows or areas. Under **Settings > Screenshots** you can change the keys and the folder, switch from PNG to smaller JPG files, turn off Auto-copy, include the mouse cursor, or turn it all off, which frees the keys for other apps.
 
 ## Deleted isn't gone yet
 
 <p align="center">
-  <img src="docs/deleted.webp" alt="The Deleted page: faded clips and a screenshot with their size and when they were deleted, a Restore button on one of them, and Delete all for good at the top" width="860">
+  <img src="docs/deleted.webp" alt="The tray with deleted clips and a screenshot, open over the clips: their size and when they were deleted, a Restore button on one of them, and Delete all for good at the top" width="860">
 </p>
 
-**Deleted** in the sidebar shows your clips and screenshots that are in the Windows Recycle Bin, the newest deletion first, and how much space they take. Hover one to restore it or to delete it for good, or clear them all at once. Deleting for good asks first, because it can't be undone. Only what came from your clips and screenshots folders is listed or deleted here. Everything else in the Recycle Bin is left alone.
+The **bin** next to **Settings** opens a tray with your clips and screenshots that are in the Windows Recycle Bin, the newest deletion first, and how much space they take. The page you're on stays right behind it. Hover one to restore it or to delete it for good, or clear them all at once. You can also drag a clip or screenshot onto the bin to delete it.
+
+<p align="center">
+  <img src="docs/show-deleted.webp" alt="Show deleted is on: three deleted clips are still between the others, grey and with a dashed edge" width="860">
+</p>
+
+Turn on **Show deleted** and they stay where they were as well, greyed out between the others, with the same two buttons. The switch is next to the heading as soon as something is deleted, and under **Settings > Clips**. It's off at first.
+
+Deleting for good always asks first, because it can't be undone. Only what came from your clips and screenshots folders is listed or deleted here. Everything else in the Recycle Bin is left alone.
 
 <details>
 <summary><b>Keyboard shortcuts in the window</b></summary>
@@ -103,7 +111,7 @@ The full screen and the window you're in are saved the moment you press their ke
 | <kbd>Delete</kbd> | Move to the Recycle Bin | | |
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Undo a delete, while its message is up | | |
 
-On the **Screenshots** page, <kbd>Enter</kbd> opens the one you picked, and <kbd>Ctrl</kbd>+<kbd>C</kbd> copies the picture itself. On the **Deleted** page, <kbd>Enter</kbd> restores what you picked, and <kbd>Delete</kbd> twice deletes it for good.
+With **Screenshots**, <kbd>Enter</kbd> opens the one you picked, and <kbd>Ctrl</kbd>+<kbd>C</kbd> copies the picture itself. With a deleted one picked, <kbd>Enter</kbd> restores it, and <kbd>Delete</kbd> twice deletes it for good. <kbd>Esc</kbd> closes the tray.
 
 </details>
 

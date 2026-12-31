@@ -138,12 +138,17 @@ pub(crate) fn is_clip(path: &Path) -> bool {
     path.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4"))
 }
 
+/// The order they're listed in, newest first.
+pub fn newest_first(a: &ClipInfo, b: &ClipInfo) -> std::cmp::Ordering {
+    sort_key(b).cmp(&sort_key(a)).then_with(|| b.file_name.cmp(&a.file_name))
+}
+
 /// The files of one kind in `folder`, newest first.
 pub(crate) fn list(folder: &Path, wanted: fn(&Path) -> bool) -> Vec<ClipInfo> {
     let Ok(rd) = std::fs::read_dir(folder) else { return Vec::new() };
     let paths = rd.filter_map(|e| e.ok()).map(|e| e.path());
     let mut clips: Vec<ClipInfo> = paths.filter(|p| wanted(p)).filter_map(read_clip).collect();
-    clips.sort_by(|a, b| sort_key(b).cmp(&sort_key(a)).then_with(|| b.file_name.cmp(&a.file_name)));
+    clips.sort_by(newest_first);
     clips
 }
 

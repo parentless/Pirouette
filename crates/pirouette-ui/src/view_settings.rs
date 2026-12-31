@@ -314,6 +314,13 @@ impl PirouetteApp {
             ),
             self.sound_row(now, cx),
             self.switch_row("notifications", "Show a notification when a clip is saved", "You'll still hear about it if something goes wrong.", now, cx),
+            self.switch_row(
+                "show_deleted",
+                "Show deleted",
+                "Deleted clips and screenshots stay where they were, greyed out, for as long as they're in the Recycle Bin.",
+                now,
+                cx,
+            ),
         ])
     }
 

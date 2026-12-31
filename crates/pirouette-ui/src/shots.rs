@@ -10,7 +10,7 @@ use pirouette_core::shots::{Kind, kind};
 use crate::app::{PirouetteApp, Tab};
 use crate::backend;
 use crate::jobs;
-use crate::library;
+use crate::library::{self, Cell};
 use crate::msg::Msg;
 use crate::platform;
 
@@ -23,6 +23,11 @@ pub struct Page {
     pub found: Vec<ClipInfo>,
     /// Those the filter and the search leave.
     pub visible: Vec<usize>,
+    /// Those, and deleted ones that are still shown.
+    pub cells: Vec<Cell>,
+    /// What they're of, for the sidebar, and which one is picked there.
+    pub games: Vec<(String, usize)>,
+    pub game: String,
     /// `None` is all of them.
     pub kind: Option<Kind>,
     pub selected: Option<PathBuf>,
@@ -44,6 +49,9 @@ impl Default for Page {
         Self {
             found: Vec::new(),
             visible: Vec::new(),
+            cells: Vec::new(),
+            games: Vec::new(),
+            game: library::ALL.into(),
             kind: None,
             selected: None,
             list: ListState::new(0, ListAlignment::Top, px(300.)),
@@ -62,6 +70,11 @@ impl Page {
         self.visible.iter().map(|&i| &self.found[i])
     }
 
+    /// Whether the filter leaves a screenshot of this kind.
+    pub fn is_kind(&self, shot: &ClipInfo) -> bool {
+        self.kind.is_none_or(|k| k == kind(&shot.file_name))
+    }
+
     pub fn focused_pos(&self) -> Option<usize> {
         let sel = self.selected.as_ref()?;
         self.shown().position(|s| &s.path == sel)
@@ -73,23 +86,40 @@ impl Page {
 }
 
 impl PirouetteApp {
-    pub fn show_shots(&mut self, cx: &mut Context<Self>) {
+    /// The switch at the top of the sidebar: the clips (`Tab::Clips`) or the
+    /// screenshots (`Tab::Shots`). It stays with the game that's picked, if
+    /// there's any of it on the other side.
+    pub fn show_side(&mut self, side: Tab, cx: &mut Context<Self>) {
         if self.editor.as_ref().is_some_and(|e| e.busy.is_some()) {
             return; // saving
         }
-        let elsewhere = self.tab != Tab::Shots || self.editor.is_some();
+        let elsewhere = self.tab != side || self.editor.is_some();
         if self.editor.is_some() {
             self.close_editor(cx);
         }
         self.close_menu(false, cx);
+        self.close_tray(cx);
         self.go_hover.clear();
+        if self.side != side {
+            let (games, from, to) = match side {
+                Tab::Shots => (&self.shots.games, &self.filter, &mut self.shots.game),
+                _ => (&self.games, &self.shots.game, &mut self.filter),
+            };
+            let same = games.iter().find(|(g, _)| g.eq_ignore_ascii_case(from));
+            *to = same.map_or(library::ALL.into(), |(g, _)| g.clone());
+            self.side = side;
+            self.refilter();
+        }
         if elsewhere {
-            self.tab = Tab::Shots;
-            self.shots.shape = None;
+            self.tab = side;
+            self.unpick_deleted();
+            (self.shots.shape, self.list_shape) = (None, None);
             self.entrance.epoch += 1;
             self.entrance.epoch_at = Some(Instant::now());
         }
-        self.scan_shots();
+        if side == Tab::Shots {
+            self.scan_shots();
+        }
         cx.notify();
     }
 
@@ -127,6 +157,10 @@ impl PirouetteApp {
                 self.fresh.extend(new.map(|s| (s.path.clone(), Instant::now())));
             }
             page.found = found;
+            page.games = backend::games(&page.found);
+            if !page.games.iter().any(|(g, _)| g.eq_ignore_ascii_case(&page.game)) {
+                page.game = library::ALL.into();
+            }
             if page.selected.as_ref().is_some_and(|p| !page.found.iter().any(|s| &s.path == p)) {
                 page.selected = None;
             }
@@ -137,7 +171,10 @@ impl PirouetteApp {
         self.shots.loaded = true;
         if let Some(path) = self.shots.pending.take_if(|p| self.shots.found.iter().any(|s| &s.path == p)) {
             self.shots.selected = Some(path);
-            self.shots.reveal = self.shots.focused_pos();
+            if !self.bin.open {
+                self.unpick_deleted();
+            }
+            self.shots.reveal = self.picked_cell(Tab::Shots);
             changed = true;
         }
         changed
@@ -145,8 +182,9 @@ impl PirouetteApp {
 
     pub fn filter_shots(&mut self) {
         let (page, query) = (&mut self.shots, &self.query);
-        let fits = |s: &ClipInfo| page.kind.is_none_or(|k| k == kind(&s.file_name)) && library::matches(s, query);
-        page.visible = page.found.iter().enumerate().filter(|(_, s)| fits(s)).map(|(i, _)| i).collect();
+        let found = library::visible(&page.found, &page.game, query);
+        page.visible = found.into_iter().filter(|&i| page.is_kind(&page.found[i])).collect();
+        self.weave();
     }
 
     pub fn set_shot_kind(&mut self, kind: Option<Kind>, cx: &mut Context<Self>) {
@@ -155,6 +193,7 @@ impl PirouetteApp {
         }
         self.shots.kind = kind;
         self.shots.shape = None;
+        self.unpick_deleted();
         self.filter_shots();
         self.entrance.epoch += 1;
         self.entrance.epoch_at = Some(Instant::now());
@@ -162,9 +201,10 @@ impl PirouetteApp {
     }
 
     pub fn move_in_shots(&mut self, dx: i32, dy: i32, cx: &mut Context<Self>) {
-        if let Some(pos) = library::move_focus(self.shots.focused_pos(), self.shots.visible.len(), self.cols, dx, dy) {
+        let cells = self.shots.cells.len();
+        if let Some(pos) = library::move_focus(self.picked_cell(Tab::Shots), cells, self.cols, dx, dy) {
             self.shots.reveal = Some(pos);
-            self.shots.selected = self.shots.shown_path(pos);
+            self.pick_cell(Tab::Shots, pos);
             cx.notify();
         }
     }
@@ -192,6 +232,7 @@ impl PirouetteApp {
         });
         // The card goes away now; the scan confirms.
         self.shots.found.retain(|s| s.path != path);
+        self.shots.games = backend::games(&self.shots.found);
         self.drop_thumb(path, cx);
         self.filter_shots();
         let last = self.shots.visible.len().saturating_sub(1);

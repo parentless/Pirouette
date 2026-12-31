@@ -2,7 +2,8 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pirouette_core::clips::ClipInfo;
+use pirouette_core::clips::{ClipInfo, newest_first};
+use pirouette_core::recycled::Deleted;
 
 pub const ALL: &str = "All";
 pub const CARD_MIN_W: f32 = 190.0;
@@ -16,13 +17,40 @@ pub fn matches(clip: &ClipInfo, query: &str) -> bool {
     query.is_empty() || format!("{} {}", crate::fmt::stem(&clip.file_name), clip.game).to_lowercase().contains(&query.to_lowercase())
 }
 
+/// Whether a clip is one of `filter`: "All" or a game, case-insensitive.
+pub fn is_in(clip: &ClipInfo, filter: &str) -> bool {
+    filter == ALL || clip.game.eq_ignore_ascii_case(filter)
+}
+
+/// A place in a grid: one that's there, or a deleted one that's still shown.
+/// The numbers are places in the list of clips and of what was deleted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cell {
+    Live(usize),
+    Gone(usize),
+}
+
+/// The `gone` ones back where they were between the `visible` ones.
+pub fn weave(clips: &[ClipInfo], visible: &[usize], bin: &[Deleted], gone: Vec<usize>) -> Vec<Cell> {
+    let mut cells: Vec<Cell> = visible.iter().map(|&i| Cell::Live(i)).collect();
+    if !gone.is_empty() {
+        cells.extend(gone.into_iter().map(Cell::Gone));
+        let clip = |cell: &Cell| match *cell {
+            Cell::Live(i) => &clips[i],
+            Cell::Gone(i) => &bin[i].clip,
+        };
+        cells.sort_by(|a, b| newest_first(clip(a), clip(b)));
+    }
+    cells
+}
+
 /// Indices of the clips shown for `filter` ("All" or a game, case-insensitive)
 /// whose file name or game contains `query`.
 pub fn visible(clips: &[ClipInfo], filter: &str, query: &str) -> Vec<usize> {
     clips
         .iter()
         .enumerate()
-        .filter(|(_, c)| filter == ALL || c.game.eq_ignore_ascii_case(filter))
+        .filter(|(_, c)| is_in(c, filter))
         .filter(|(_, c)| matches(c, query))
         .map(|(i, _)| i)
         .collect()

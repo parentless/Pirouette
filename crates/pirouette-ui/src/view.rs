@@ -273,13 +273,11 @@ impl Render for PirouetteApp {
         } else if self.tab == Tab::Shots {
             let at_top = self.shots_at_top();
             (self.render_shots(window, cx).into_any_element(), at_top)
-        } else if self.tab == Tab::Deleted {
-            let at_top = self.deleted_at_top();
-            (self.render_deleted(cx).into_any_element(), at_top)
         } else {
             let at_top = self.clips_at_top();
             (self.render_clips(window, cx).into_any_element(), at_top)
         };
+        let tray = self.render_tray(window, cx);
         let footer = self.editor.is_some().then(|| self.render_editor_footer(window, cx).into_any_element());
 
         let main = div()
@@ -306,6 +304,7 @@ impl Render for PirouetteApp {
             })
             .child(div().relative().flex_1().min_h_0().flex().flex_col().child(body))
             .children(footer)
+            .children(tray)
             .child(window_controls(window));
 
         root.child(self.render_sidebar(window, cx))
@@ -395,6 +394,12 @@ impl PirouetteApp {
             }
             return;
         }
+        if self.bin.open {
+            if k == "z" && m.secondary() {
+                return self.undo_delete(cx);
+            }
+            return self.tray_key(ev, cx);
+        }
         if self.editor.is_some() {
             if (k == "f" && !m.secondary()) || (k == "escape" && self.full.is_some()) {
                 return self.toggle_full(window, cx);
@@ -408,14 +413,14 @@ impl PirouetteApp {
         if self.tab == Tab::Shots {
             return self.shots_key(ev, cx);
         }
-        if self.tab == Tab::Deleted {
-            return self.deleted_key(ev, cx);
-        }
         if self.tab != Tab::Clips {
             if k == "escape" {
-                self.tab = Tab::Clips;
+                self.tab = self.side;
                 cx.notify();
             }
+            return;
+        }
+        if self.deleted_key(ev, cx) {
             return;
         }
         // Everything but Delete acts on the clip the hero shows.
@@ -695,7 +700,9 @@ impl PirouetteApp {
 
     fn render_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = self.toast.as_ref()?;
-        let bottom = if self.editor.is_some() { FOOT_H + 12.0 } else { 14.0 };
+        let foot = if self.editor.is_some() { FOOT_H + 12.0 } else { 14.0 };
+        // Not over the cards in the tray.
+        let bottom = foot.max(self.tray_space() + 12.0);
         let pill = div()
             .min_w_0()
             .flex()
@@ -1228,8 +1235,8 @@ mod window_tests {
             cx.run_until_parked();
             cx.update(|_, cx| app.read(cx).help.is_some())
         };
-        // Right above Screenshots, Deleted and Settings, at the end of the line.
-        let sign = cx.update(|window, _| point(px(SIDE_W - 28.), window.viewport_size().height - px(142.)));
+        // Right above Settings, at the end of the line.
+        let sign = cx.update(|window, _| point(px(SIDE_W - 28.), window.viewport_size().height - px(66.)));
         set(status(vec![]), cx);
         cx.simulate_click(sign, Default::default());
         assert!(!open(cx), "nothing is wrong");

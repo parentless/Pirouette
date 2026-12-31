@@ -206,6 +206,7 @@ impl PirouetteApp {
             self.close_editor(cx);
         }
         self.close_menu(false, cx);
+        self.close_tray(cx);
         self.go_hover.clear();
         self.tab = Tab::Settings;
         self.ask_devices();
@@ -242,6 +243,8 @@ impl PirouetteApp {
         if new != self.config {
             self.config = new;
             self.slides.clear();
+            self.unpick_deleted();
+            self.weave();
         }
     }
 
@@ -253,7 +256,9 @@ impl PirouetteApp {
             "theme" => ["system", "light", "dark"].iter().position(|v| *v == self.config.theme).unwrap_or(0) as f32,
             "video_format" => (self.config.video_format == "hevc") as u8 as f32,
             "shot_format" => (self.config.shot_format == "jpg") as u8 as f32,
-            // Not a setting: the filter on the page with them.
+            // Not settings: the switch in the sidebar, and the filter on the
+            // page with the screenshots.
+            "side" => (self.side == Tab::Shots) as u8 as f32,
             "shot_kind" => KINDS.iter().position(|(kind, _)| *kind == self.shots.kind).unwrap_or(0) as f32,
             _ => self.config.flag(key).is_some_and(|on| *on) as u8 as f32,
         };
@@ -277,6 +282,11 @@ impl PirouetteApp {
             *v = on;
         }
         self.save(vec![(key, on.to_string())]);
+        if key == "show_deleted" {
+            self.unpick_deleted();
+            self.bin.mixed_at = Some(Instant::now());
+            self.weave();
+        }
         self.ask_running();
         cx.notify();
     }

@@ -42,7 +42,6 @@ use crate::view_settings::Part;
 pub enum Tab {
     Clips,
     Shots,
-    Deleted,
     Settings,
 }
 
@@ -121,6 +120,8 @@ pub struct PirouetteApp {
     pub rx: Option<Receiver<Msg>>,
     pub focus: FocusHandle,
     pub tab: Tab,
+    /// Which one the sidebar is about, also under Settings: clips or shots.
+    pub side: Tab,
     pub config: Config,
     pub status: Option<RecorderStatus>,
     pub update: update::State,
@@ -131,6 +132,8 @@ pub struct PirouetteApp {
     pub filter: String,
     pub games: Vec<(String, usize)>,
     pub visible: Vec<usize>,
+    /// Those, and deleted ones that are still shown.
+    pub cells: Vec<library::Cell>,
     pub thumbs: HashMap<PathBuf, Thumb>,
     pub thumb_order: VecDeque<PathBuf>,
     pub pool: Arc<ThumbPool>,
@@ -153,8 +156,8 @@ pub struct PirouetteApp {
     pub list_shape: Option<(usize, usize, u32)>,
     /// The list is at the very top (read before it renders).
     pub list_still: bool,
-    /// A clip to scroll to once the list is up to date (`true` = jump there).
-    pub reveal: Option<(PathBuf, bool)>,
+    /// Scroll to the picked clip once the list is up to date (`true` = jump there).
+    pub reveal: Option<bool>,
     pub shots: shots::Page,
     /// What was deleted.
     pub bin: bin::Page,
@@ -193,8 +196,6 @@ pub struct PirouetteApp {
     pub nav_pill: Tween,
     pub pill_spread: Tween,
     pub settings_fade: Tween,
-    pub shots_fade: Tween,
-    pub deleted_fade: Tween,
     pub settings_scroll: ScrollHandle,
     /// The settings' tab, and its highlight like the sidebar's.
     pub part: Part,
@@ -262,6 +263,7 @@ impl PirouetteApp {
             rx: Some(rx),
             focus,
             tab: Tab::Clips,
+            side: Tab::Clips,
             config,
             status: None,
             update: update::State::Idle,
@@ -271,6 +273,7 @@ impl PirouetteApp {
             filter: library::ALL.into(),
             games: Vec::new(),
             visible: Vec::new(),
+            cells: Vec::new(),
             thumbs: HashMap::new(),
             thumb_order: VecDeque::new(),
             pool,
@@ -316,8 +319,6 @@ impl PirouetteApp {
             nav_pill: Tween::at(0.0),
             pill_spread: Tween::at(1.0),
             settings_fade: Tween::at(0.0),
-            shots_fade: Tween::at(0.0),
-            deleted_fade: Tween::at(0.0),
             settings_scroll: ScrollHandle::new(),
             part: Part::Saving,
             part_pill: [Tween::at(0.0); 2],
@@ -380,7 +381,7 @@ impl PirouetteApp {
     }
 
     /// Demo only: jump straight to a screen so it can be screenshotted
-    /// (`PIROUETTE_DEMO_STATE=settings|video|performance|app|colour|menu|editor|trim|play|best|compress|search|deleted|shots|shotmenu|shotsettings|hero`).
+    /// (`PIROUETTE_DEMO_STATE=settings|video|performance|app|colour|menu|editor|trim|play|best|compress|search|deleted|mixed|shots|shotmenu|shotsettings|hero`).
     fn demo_state(&mut self, cx: &mut Context<Self>) {
         let Ok(state) = std::env::var("PIROUETTE_DEMO_STATE") else { return };
         cx.spawn(async move |this, cx| {
@@ -423,9 +424,9 @@ impl PirouetteApp {
                         app.config.app_tracks = vec!["Voice chat: Discord.exe".into(), "Game: cs2.exe".into()];
                         app.show_part(Part::Audio, cx);
                     }
-                    ("shots", _) => app.show_shots(cx),
+                    ("shots", _) => app.show_side(Tab::Shots, cx),
                     ("shotmenu", _) => {
-                        app.show_shots(cx);
+                        app.show_side(Tab::Shots, cx);
                         let Some(p) = app.shots.found.get(2).map(|s| s.path.clone()) else { return };
                         app.open_menu(p, gpui::point(gpui::px(740.), gpui::px(210.)), true, cx);
                     }
@@ -481,6 +482,10 @@ impl PirouetteApp {
                     ("compress", Some(p)) => app.compress_clip(&p, cx),
                     ("search", _) => app.search.update(cx, |s, cx| s.set_text("val", cx)),
                     ("deleted", _) => app.demo_deleted(cx),
+                    ("mixed", _) => {
+                        app.toggle_setting("show_deleted", cx);
+                        app.pick_cell(Tab::Clips, 5);
+                    }
                     ("undo", Some(p)) => app.run_act(Act::Delete, p, cx),
                     ("help", _) => app.toggle_help(cx),
                     ("hero", _) => app.selected = app.clips.get(2).map(|c| c.path.clone()),
@@ -502,7 +507,7 @@ impl PirouetteApp {
 
     /// What was deleted, with the second one selected.
     fn demo_deleted(&mut self, cx: &mut Context<Self>) {
-        self.show_deleted(cx);
+        self.open_tray(cx);
         self.bin.selected = self.bin.shown_path(1);
         match std::env::var("PIROUETTE_DEMO_ASK").as_deref() {
             Ok("one") => self.bin.ask = self.bin.selected.clone().map(bin::Ask::One),
@@ -585,7 +590,7 @@ impl PirouetteApp {
         if a_while || self.bin.is_stale() {
             self.look_in_bin();
         }
-        if a_while && self.tab == Tab::Deleted {
+        if a_while && (self.bin.open || self.config.show_deleted) {
             cx.notify(); // "5 min ago" is 6 by now
         }
         self.ask_running();
@@ -780,8 +785,11 @@ impl PirouetteApp {
         }
         if let Some(p) = self.pending_select.take() {
             if self.clips.iter().any(|c| c.path == p) {
-                self.selected = Some(p.clone());
-                self.reveal = Some((p, true));
+                self.selected = Some(p);
+                if !self.bin.open {
+                    self.unpick_deleted();
+                }
+                self.reveal = Some(true);
                 changed = true;
             } else {
                 self.pending_select = Some(p); // not listed yet; try next scan
@@ -808,15 +816,13 @@ impl PirouetteApp {
         self.query = query;
         if self.editor.as_ref().is_none_or(|e| e.busy.is_none()) {
             self.close_editor(cx);
-            // Screenshots and what was deleted can be searched too.
-            if !matches!(self.tab, Tab::Shots | Tab::Deleted) {
-                self.tab = Tab::Clips;
-            }
+            // The clips or the screenshots, and what was deleted of them.
+            self.tab = self.side;
         }
         self.close_menu(false, cx);
         self.refilter();
         self.bin.ask = None;
-        self.bin.shape = None;
+        self.bin.scroll.set_offset(Default::default());
         self.shots.shape = None;
         // No motion for typing, and back to the top.
         self.entrance.epoch_at = None;
@@ -825,12 +831,16 @@ impl PirouetteApp {
         cx.notify();
     }
 
+    /// Show only this game's clips, or screenshots.
     pub fn set_filter(&mut self, game: &str, cx: &mut Context<Self>) {
-        if self.filter == game {
+        let filter = if self.side == Tab::Shots { &mut self.shots.game } else { &mut self.filter };
+        if filter == game {
             return;
         }
+        *filter = game.to_string();
         self.close_menu(false, cx);
-        self.filter = game.to_string();
+        self.unpick_deleted();
+        self.shots.shape = None;
         self.refilter();
         self.entrance.epoch += 1;
         self.entrance.epoch_at = Some(Instant::now());
@@ -844,12 +854,10 @@ impl PirouetteApp {
     }
 
     pub fn move_focus(&mut self, dx: i32, dy: i32, cx: &mut Context<Self>) {
-        let n = self.visible.len();
-        if let Some(j) = library::move_focus(self.focused_pos(), n, self.cols, dx, dy) {
-            let p = self.clips[self.visible[j]].path.clone();
-            self.reveal = Some((p.clone(), false));
+        if let Some(pos) = library::move_focus(self.picked_cell(Tab::Clips), self.cells.len(), self.cols, dx, dy) {
+            self.pick_cell(Tab::Clips, pos);
+            self.reveal = Some(false);
             self.hero.next_dur = Some(Duration::from_millis(120));
-            self.selected = Some(p);
             cx.notify();
         }
     }
@@ -955,7 +963,8 @@ impl PirouetteApp {
     // ---------------------------------------------------------------- menu
 
     /// The clip, or the screenshot on their page.
-    fn select(&mut self, path: PathBuf) {
+    pub fn select(&mut self, path: PathBuf) {
+        self.unpick_deleted();
         match self.tab {
             Tab::Shots => self.shots.selected = Some(path),
             _ => self.selected = Some(path),
@@ -1214,6 +1223,7 @@ impl PirouetteApp {
         }
         let ver = self.next_id();
         self.close_menu(false, cx);
+        self.close_tray(cx);
         self.go_hover.clear();
         self.editor_scroll.set_offset(Default::default());
         self.editor = Some(Editor::open(&self.tx, ver, clip, self.config.full_quality_playback));

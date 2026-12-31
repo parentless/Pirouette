@@ -10,12 +10,12 @@ use gpui::{
 use pirouette_core::clips::ClipInfo;
 
 use crate::anim::{self, Tween};
-use crate::app::{Act, PirouetteApp, ThumbState};
+use crate::app::{Act, PirouetteApp, Tab, ThumbState};
 use crate::fmt;
 use crate::gfx;
 use crate::hero::{ART_H, HERO_H, Source};
 use crate::icons::Icon;
-use crate::library::{self, GAP_X, GAP_Y};
+use crate::library::{self, Cell, GAP_X, GAP_Y};
 use crate::theme::*;
 use crate::view_side::Tip;
 use crate::widgets::{Look, Tnum, action, bar, length_badge};
@@ -39,7 +39,9 @@ impl PirouetteApp {
     /// Near enough the top that nothing clickable is under the drag strip.
     pub fn clips_at_top(&self) -> bool {
         let top = self.list.logical_scroll_top();
-        self.visible.is_empty() || (top.item_ix == 0 && top.offset_in_item < px(170.))
+        // Without a hero, the heading and its switch are right under the strip.
+        let room = if self.visible.is_empty() { 0. } else { 170. };
+        self.cells.is_empty() || (top.item_ix == 0 && top.offset_in_item <= px(room))
     }
 
     /// How far a red button's dots are pushed right now.
@@ -62,7 +64,7 @@ impl PirouetteApp {
 
     /// Keep the list's items in step with the number of rows and their height.
     fn sync_list(&mut self) {
-        let rows = self.visible.len().div_ceil(self.cols);
+        let rows = self.cells.len().div_ceil(self.cols);
         let shape = (rows, self.cols, self.main_w.to_bits());
         match self.list_shape {
             None => self.list.reset(rows + 1),
@@ -74,8 +76,8 @@ impl PirouetteApp {
             _ => {}
         }
         self.list_shape = Some(shape);
-        if let Some((path, jump)) = self.reveal.take() {
-            let Some(pos) = self.visible.iter().position(|&i| self.clips[i].path == path) else { return };
+        if let Some(jump) = self.reveal.take() {
+            let Some(pos) = self.picked_cell(Tab::Clips) else { return };
             let row = pos / self.cols;
             if row == 0 {
                 self.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
@@ -97,12 +99,13 @@ impl PirouetteApp {
             self.sync_hero(src, window, cx);
         }
         let go = self.go_value("hero-play", window);
+        let deleted = self.deleted_slide(window);
         // Cards are built while the list is borrowed, so they can't ask it.
         let top = self.list.logical_scroll_top();
         self.list_still = top.item_ix == 0 && top.offset_in_item == px(0.);
         let state = self.list.clone();
         list(state, cx.processor(move |this, ix: usize, _, cx| {
-            if ix == 0 { this.render_top(go, cx) } else { this.render_row(ix - 1, cx) }
+            if ix == 0 { this.render_top(go, deleted, cx) } else { this.render_row(ix - 1, cx) }
         }))
         .flex_1()
         .min_h_0()
@@ -110,7 +113,7 @@ impl PirouetteApp {
     }
 
     /// Item 0: hero, heading and, when there is nothing to list, why.
-    fn render_top(&mut self, go: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_top(&mut self, go: f32, deleted: f32, cx: &mut Context<Self>) -> AnyElement {
         let heading: SharedString = if !self.query.is_empty() {
             format!("Results for “{}”", self.query).into()
         } else if self.filter == library::ALL {
@@ -129,13 +132,23 @@ impl PirouetteApp {
                 .mt(px(if has_hero { 24. } else { 46. }))
                 .mb(px(11.))
                 .mx(px(PAD))
-                .text_size(px(15.5))
-                .line_height(px(22.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .truncate()
-                .child(heading),
+                .h(px(22.))
+                .flex()
+                .items_center()
+                .gap(px(20.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(15.5))
+                        .line_height(px(22.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .truncate()
+                        .child(heading),
+                )
+                .children(self.deleted_switch(deleted, cx)),
         );
-        if self.visible.is_empty() {
+        if self.cells.is_empty() {
             let msg = if !self.loaded {
                 "Loading clips…"
             } else if self.clips.is_empty() {
@@ -266,22 +279,27 @@ impl PirouetteApp {
         let cols = self.cols;
         let cw = library::card_width(self.main_w - 2.0 * PAD, cols).floor();
         let ch = library::card_height(cw);
-        let last = (row + 1) * cols >= self.visible.len();
+        let last = (row + 1) * cols >= self.cells.len();
         let mut line = div().flex().items_start().gap(px(GAP_X)).px(px(PAD)).w_full().h(px(ch + if last { 24. } else { GAP_Y }));
         for col in 0..cols {
             let pos = row * cols + col;
-            let Some(&i) = self.visible.get(pos) else { break };
-            let clip = self.clips[i].clone();
-            line = line.child(self.render_card(pos, &clip, cw, ch, cx));
+            let Some(&cell) = self.cells.get(pos) else { break };
+            line = line.child(match cell {
+                Cell::Live(i) => {
+                    let clip = self.clips[i].clone();
+                    self.render_card(pos, &clip, cw, ch, cx)
+                }
+                Cell::Gone(i) => self.render_gone_card(pos, i, cw, ch, cx),
+            });
         }
         line.into_any_element()
     }
 
     /// The clip's picture, or a sign that there's none (yet). Fills its parent.
-    pub fn thumb_picture(&self, path: &Path) -> AnyElement {
+    pub fn thumb_picture(&self, path: &Path, grey: bool) -> AnyElement {
         match self.thumbs.get(path).map(|t| &t.state) {
             Some(ThumbState::Ready(i)) => {
-                img(i.clone()).absolute().top_0().left_0().size_full().rounded(px(7.)).object_fit(ObjectFit::Cover).into_any_element()
+                img(i.clone()).absolute().top_0().left_0().size_full().rounded(px(7.)).object_fit(ObjectFit::Cover).grayscale(grey).into_any_element()
             }
             _ => crate::widgets::missing_media(30.).into_any_element(),
         }
@@ -295,7 +313,7 @@ impl PirouetteApp {
         let group: SharedString = format!("card-{pos}").into();
         let th = (cw * 9.0 / 16.0).round();
 
-        let mut thumb = div().relative().flex_none().w_full().h(px(th)).rounded(px(7.)).bg(c(FIELD)).child(self.thumb_picture(&path));
+        let mut thumb = div().relative().flex_none().w_full().h(px(th)).rounded(px(7.)).bg(c(FIELD)).child(self.thumb_picture(&path, false));
         let mut outline = div()
             .absolute()
             .top_0()
@@ -362,7 +380,7 @@ impl PirouetteApp {
             .w(px(cw))
             .h(px(ch))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                this.selected = Some(p_click.clone());
+                this.select(p_click.clone());
                 window.focus(&this.focus);
                 if ev.click_count() >= 2 {
                     this.run_act(Act::Edit, p_click.clone(), cx);
@@ -392,6 +410,8 @@ impl PirouetteApp {
                 canvas(move |b, _, _| cell.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full(),
             );
         }
+
+        card = self.draggable(card, &path);
 
         // Entrance: staggered rise on first show, quick fade on filter change
         // or for a clip that just appeared. Never once scrolled.
