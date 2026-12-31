@@ -272,6 +272,10 @@ impl<'a> Picker<'a> {
     fn run(&mut self) -> Option<(Area, Kind, Then)> {
         let mut msg = MSG::default();
         while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+            #[cfg(test)]
+            if tests::is_real_mouse(&msg) {
+                continue;
+            }
             match self.on_message(&msg) {
                 Step::Go => {}
                 Step::Cancel => return None,
@@ -585,6 +589,16 @@ pub mod tests {
 
     const PLACE: Area = Area::new(0, 0, 800, 600);
 
+    /// Marks the mouse messages that `pick` sends.
+    const OURS: usize = 1 << 16;
+
+    /// Windows reports where the real pointer is whenever it likes, and what it
+    /// says can be older than what a test sent. A real mouse is the only one, so
+    /// its messages are always in order.
+    pub fn is_real_mouse(msg: &MSG) -> bool {
+        (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&msg.message) && msg.wParam.0 & OURS == 0
+    }
+
     /// Open the real window, on a picture twice its size, and send it messages.
     fn pick(adjust: bool, windows: Vec<Area>, messages: &[(u32, usize, (i32, i32))]) -> Option<(Area, Kind)> {
         let picker = std::thread::spawn(move || {
@@ -603,11 +617,8 @@ pub mod tests {
         }
         let hwnd = HWND(OPEN.load(Ordering::Acquire) as _);
         for &(msg, wparam, (x, y)) in messages {
-            if (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&msg) {
-                // Windows reports where the real pointer is every now and then,
-                // so that has to be the same place.
-                let _ = unsafe { SetCursorPos(PLACE.left + x, PLACE.top + y) };
-            }
+            let mouse = (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&msg);
+            let wparam = if mouse { wparam | OURS } else { wparam };
             let at = LPARAM((x & 0xffff | y << 16) as isize);
             if unsafe { PostMessageW(Some(hwnd), msg, WPARAM(wparam), at) }.is_err() {
                 break; // closed already
