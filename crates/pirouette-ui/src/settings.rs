@@ -283,6 +283,11 @@ impl PirouetteApp {
             // Without a setting of its own, screenshots would follow.
             changes.push(("shot_sound", self.config.shot_sound.to_string()));
         }
+        if key == "shot_save" && !on {
+            // Or they'd go nowhere.
+            self.config.shot_copy = true;
+            changes.push(("shot_copy", "true".into()));
+        }
         self.save(changes);
         self.ask_running();
         cx.notify();

@@ -28,11 +28,12 @@ const ABOVE: f32 = 14.0;
 const BELOW: f32 = 16.0;
 const ROW_GAP: f32 = 8.0;
 /// All the tools in one row need this much.
-const ONE_ROW: f32 = 486.0;
+const ONE_ROW: f32 = 518.0;
 /// Small pictures are shown larger, but not more than this.
 const MAX_ZOOM: f32 = 3.0;
 
-const TOOLS: [(Tool, Icon, &str, &str); 4] = [
+const TOOLS: [(Tool, Icon, &str, &str); 5] = [
+    (Tool::Move, Icon::Move, "tool-move", "Move around (V)"),
     (Tool::Pen, Icon::Pen, "tool-pen", "Pen (P)"),
     (Tool::Arrow, Icon::Arrow, "tool-arrow", "Arrow (A)"),
     (Tool::Box, Icon::Square, "tool-box", "Box (B)"),
@@ -126,7 +127,7 @@ impl PirouetteApp {
         let grab = |this: &mut Self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>| {
             // Words that are being typed keep the keyboard.
             window.prevent_default();
-            this.grab_picture(ev.position, cx);
+            this.grab_picture(ev.position, ev.button, cx);
         };
         let picture = div()
             .id("room")
@@ -156,7 +157,7 @@ impl PirouetteApp {
                 .text_size(px(12.))
                 .child(div().text_color(c(SOFT)).tnum().child(format!("{}%", (zoom * 100.0).round())))
                 .child("Fit")
-                .tooltip(|_, cx| cx.new(|_| Tip::note("Show all of it. Drag with the right button to move around")).into())
+                .tooltip(|_, cx| cx.new(|_| Tip::note("Show all of it. Drag to move around, or with the right button while you draw")).into())
                 .on_click(cx.listener(|this, _, _, cx| this.show_whole(cx)));
             div().absolute().top_0().left_0().right_0().h(px(TOP_H)).flex().items_center().justify_center().child(fit)
         });
@@ -202,7 +203,10 @@ impl PirouetteApp {
         let Some(m) = self.markup.as_ref() else { return div().into_any_element() };
         let (w, h) = m.view.size();
         let cursor = match brush.tool {
-            _ if m.view.grab.is_some() => CursorStyle::ClosedHand,
+            // Windows has no open or closed hand.
+            _ if m.view.grab.is_some() => CursorStyle::PointingHand,
+            Tool::Move if m.view.zoom > 1.0 => CursorStyle::PointingHand,
+            Tool::Move => CursorStyle::Arrow,
             Tool::Text => CursorStyle::IBeam,
             _ => CursorStyle::Crosshair,
         };
@@ -531,7 +535,11 @@ mod tests {
         click_foot(cx, 60.);
         assert!(cx.update(|_, cx| app.read(cx).markup.as_ref().unwrap().busy.is_none()));
 
+        // Nor does a drag draw, before there's something to draw with.
+        drag(&app, cx, (0.2, 0.3), (0.8, 0.3));
+        assert_eq!(cx.update(|_, cx| kinds(app.read(cx)).len()), 0);
         let before = std::fs::read(dir.join(PNG)).unwrap();
+        cx.simulate_keystrokes("p");
         drag(&app, cx, (0.2, 0.5), (0.8, 0.5));
         assert_eq!(cx.update(|_, cx| kinds(app.read(cx)).len()), 1);
         click_foot(cx, 140.);
@@ -627,6 +635,7 @@ mod tests {
         cx.simulate_keystrokes("escape");
         assert_eq!(state(cx), (None, true));
         edit(&app, cx, &dir.join(PNG));
+        cx.simulate_keystrokes("p");
         drag(&app, cx, (0.2, 0.2), (0.4, 0.4));
         cx.simulate_keystrokes("escape");
         assert_eq!(state(cx), (Some(true), true));
@@ -672,13 +681,28 @@ mod tests {
         assert!(near(closer.size.width, whole.size.width * 1.25_f32.powi(3)), "{closer:?}");
         let under = on(&app, cx, 0.8, 0.25);
         assert!(near(under.x, at.x) && near(under.y, at.y), "{under:?} for {at:?}");
+        // A drag moves it, from the start and with nothing else picked first.
+        let c = whole.center();
+        cx.simulate_mouse_down(c, MouseButton::Left, Modifiers::default());
+        for by in [point(px(-12.), px(8.)), point(px(-24.), px(16.))] {
+            cx.simulate_mouse_move(c + by, MouseButton::Left, Modifiers::default());
+        }
+        cx.simulate_mouse_up(c + point(px(-24.), px(16.)), MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        let dragged = place(cx);
+        assert!(near(dragged.origin.x, closer.origin.x - px(24.)) && near(dragged.origin.y, closer.origin.y + px(16.)), "{dragged:?}");
+        // Let go of, it stays there.
+        cx.simulate_mouse_move(c, None, Modifiers::default());
+        assert_eq!(place(cx), dragged);
+        assert!(cx.update(|_, cx| kinds(app.read(cx)).is_empty()));
+        let closer = dragged;
         // A box drawn here is where it's seen, also in the file.
         cx.simulate_keystrokes("b");
         drag(&app, cx, (0.7, 0.2), (0.85, 0.4));
         let Kind::Box(a, b) = cx.update(|_, cx| kinds(app.read(cx))[0].clone()) else { panic!() };
         assert!((a.0 - 672.).abs() < 2. && (a.1 - 108.).abs() < 2. && (b.0 - 816.).abs() < 2. && (b.1 - 216.).abs() < 2., "{a:?} {b:?}");
 
-        // The right button moves it, up to its edges, and draws nothing.
+        // The right button moves it with any tool, up to its edges, and draws nothing.
         let pull = |cx: &mut VisualTestContext, by: Point<Pixels>| {
             let from = whole.center();
             cx.simulate_mouse_down(from, MouseButton::Right, Modifiers::default());
@@ -702,11 +726,15 @@ mod tests {
         cx.simulate_click(point(room.center().x, px(TOP_H / 2.0)), Modifiers::default());
         cx.run_until_parked();
         assert_eq!(place(cx), whole);
+        // The next one starts with moving again.
+        assert_eq!(cx.update(|_, cx| app.read(cx).brush.tool), Tool::Box);
         // Back in the page, and saved.
         click_foot(cx, 140.);
         until(&app, cx, |app| app.markup.is_none() && app.shots.found.len() == 3);
         let copy = dir.join("cs2 2026-12-22 10-00-00 (area) (edited).png");
         assert!(red(pixel(&copy, 0.7, 0.3)) && !red(pixel(&copy, 0.78, 0.3)) && red(pixel(&copy, 0.85, 0.3)));
+        edit(&app, cx, &dir.join(PNG));
+        assert_eq!(cx.update(|_, cx| app.read(cx).brush.tool), Tool::Move);
         let _ = std::fs::remove_dir_all(dir);
     }
 

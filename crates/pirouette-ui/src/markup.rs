@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AppContext, Bounds, Context, Entity, Pixels, Point, RenderImage, ScrollDelta, ScrollWheelEvent, Subscription, Window,
+    AppContext, Bounds, Context, Entity, MouseButton, Pixels, Point, RenderImage, ScrollDelta, ScrollWheelEvent, Subscription, Window,
 };
 use pirouette_core::clips::ClipInfo;
 
@@ -20,6 +20,8 @@ use crate::view_markup::Painted;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
+    /// Drags the picture itself, when there's more of it than fits.
+    Move,
     Pen,
     Arrow,
     Box,
@@ -48,7 +50,7 @@ pub struct Brush {
 
 impl Default for Brush {
     fn default() -> Self {
-        Self { tool: Tool::Pen, color: 0, size: 1 }
+        Self { tool: Tool::Move, color: 0, size: 1 }
     }
 }
 
@@ -58,8 +60,9 @@ pub struct View {
     pub zoom: f32,
     /// What's in the middle, as parts of the picture's width and height.
     middle: (f32, f32),
-    /// Where the pointer was, while it moves the picture.
-    pub grab: Option<Point<Pixels>>,
+    /// Where the pointer was, while it moves the picture, and the button that's
+    /// down.
+    pub grab: Option<(Point<Pixels>, MouseButton)>,
     /// The picture's size when all of it is shown, and the place it has.
     pub whole: (f32, f32),
     pub room: Rc<Cell<Bounds<Pixels>>>,
@@ -232,6 +235,9 @@ impl PirouetteApp {
         self.close_menu(false, cx);
         self.close_drawer(cx);
         self.go_hover.clear();
+        // Looking comes first, so a drag doesn't draw before they've picked
+        // something to draw with.
+        self.brush.tool = Tool::Move;
         self.markup = Some(Markup {
             ver,
             shot,
@@ -346,21 +352,26 @@ impl PirouetteApp {
     }
 
     /// Take hold of the picture to move it, if there's more than fits.
-    pub fn grab_picture(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+    pub fn grab_picture(&mut self, at: Point<Pixels>, button: MouseButton, cx: &mut Context<Self>) {
         if let Some(m) = self.markup.as_mut().filter(|m| m.view.zoom > 1.0 && m.live.is_none()) {
-            m.view.grab = Some(at);
+            m.view.grab = Some((at, button));
             cx.notify();
         }
     }
 
-    /// The pointer went here with the picture, or let go of it.
-    pub fn move_picture(&mut self, to: Option<Point<Pixels>>, cx: &mut Context<Self>) {
-        let Some(view) = self.markup.as_mut().map(|m| &mut m.view) else { return };
-        if let (Some(from), Some(to)) = (view.grab, to) {
+    /// The pointer went here with these buttons down. Whether it's moving the
+    /// picture.
+    pub fn move_picture(&mut self, to: Point<Pixels>, held: Option<MouseButton>, cx: &mut Context<Self>) -> bool {
+        let Some(view) = self.markup.as_mut().map(|m| &mut m.view) else { return false };
+        let Some((from, button)) = view.grab else { return false };
+        if held == Some(button) {
             view.move_by(to - from);
+            view.grab = Some((to, button));
+        } else {
+            view.grab = None;
         }
-        view.grab = to;
         cx.notify();
+        true
     }
 
     // ------------------------------------------------------------- drawing
@@ -372,9 +383,14 @@ impl PirouetteApp {
         let typed = self.commit_words(cx);
         let Some(m) = self.markup.as_mut().filter(|m| m.busy.is_none()) else { return };
         m.asking = false;
+        let pointer = at;
         let at = m.spot(at);
         let (color, size) = (COLORS[brush.color], m.thick(brush));
         let kind = match brush.tool {
+            Tool::Move => {
+                self.grab_picture(pointer, MouseButton::Left, cx);
+                return cx.notify();
+            }
             Tool::Text => {
                 if !typed {
                     let old = m.words_at(at);
@@ -537,6 +553,7 @@ impl PirouetteApp {
             "escape" => {
                 self.leave_editor(cx);
             }
+            "v" => self.pick_tool(Tool::Move, cx),
             "p" => self.pick_tool(Tool::Pen, cx),
             "a" => self.pick_tool(Tool::Arrow, cx),
             "b" => self.pick_tool(Tool::Box, cx),

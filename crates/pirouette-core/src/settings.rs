@@ -149,6 +149,8 @@ pub struct Config {
     /// The picked box can still be moved and resized before it's saved.
     pub shot_resize: bool,
     pub shot_cursor: bool,
+    /// Write screenshots to files. Off, they're only copied.
+    pub shot_save: bool,
     /// Also put screenshots on the clipboard.
     pub shot_copy: bool,
     /// "png" | "jpg"
@@ -189,6 +191,7 @@ impl Config {
             "screenshots" => &mut self.screenshots,
             "shot_resize" => &mut self.shot_resize,
             "shot_cursor" => &mut self.shot_cursor,
+            "shot_save" => &mut self.shot_save,
             "shot_copy" => &mut self.shot_copy,
             "shot_sound" => &mut self.shot_sound,
             "shot_notifications" => &mut self.shot_notifications,
@@ -297,6 +300,7 @@ fn default_config(home: Option<String>) -> Config {
         shot_pick_key: 0x7a,
         shot_resize: true,
         shot_cursor: false,
+        shot_save: true,
         shot_copy: true,
         shot_format: "png".into(),
         shot_folder: base.join("Pictures").join("Pirouette"),
@@ -722,6 +726,7 @@ mod tests {
             ("shot_pick_key", "46".into()),
             ("shot_resize", "false".into()),
             ("shot_cursor", "true".into()),
+            ("shot_save", "false".into()),
             ("shot_copy", "false".into()),
             ("shot_format", "jpg".into()),
             ("shot_folder", r"D:\Shots".into()),
@@ -778,6 +783,7 @@ mod tests {
             shot_pick_key: 46,
             shot_resize: false,
             shot_cursor: true,
+            shot_save: false,
             shot_copy: false,
             shot_format: "jpg".into(),
             shot_folder: r"D:\Shots".into(),

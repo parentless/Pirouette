@@ -86,6 +86,9 @@ impl PirouetteApp {
         if !self.config.screenshots {
             return "Nothing here. Taking screenshots is off, under Settings > Screenshots.".into();
         }
+        if !self.config.shot_save {
+            return "Nothing here. Screenshots are only copied, not saved, as set under Settings > Screenshots.".into();
+        }
         let ways = [
             (Hotkey::ShotScreen, "for the full screen"),
             (Hotkey::ShotWindow, "for the window you're in"),

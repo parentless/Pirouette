@@ -337,8 +337,8 @@ impl PirouetteApp {
                 on,
                 self.switch_row(
                     "shot_resize",
-                    "Resize before saving",
-                    "The box stays so you can move and resize it. When this is off, it saves as soon as you let go.",
+                    "Resize before taking it",
+                    "The box stays so you can move and resize it. When this is off, it's taken as soon as you let go.",
                     now,
                     cx,
                 ),
@@ -349,26 +349,41 @@ impl PirouetteApp {
 
     fn shot_saving_options(&mut self, now: Instant, cx: &mut Context<Self>) -> Div {
         let on = self.config.screenshots;
+        let files = on && self.config.shot_save;
         let folder = self.config.shot_folder.to_string_lossy().into_owned();
         let change = action("shot-folder", "Change…", None, Look::Mid, true, false)
             .on_click(cx.listener(|this, _, _, cx| this.browse_shot_folder(cx)));
-        group("Saving them", "", [
+        group("Saving and copying", "", [
             only_if(
                 on,
                 self.switch_row(
-                    "shot_copy",
-                    "Auto-copy",
-                    "Every screenshot is ready to paste right away. With Pick, as soon as you let go of the box.",
+                    "shot_save",
+                    "Save to this PC",
+                    "When this is off, screenshots are only copied, ready to paste. No file is made.",
                     now,
                     cx,
                 ),
             ),
             only_if(
-                on,
+                files,
+                self.switch_row(
+                    "shot_copy",
+                    "Auto-copy",
+                    if self.config.shot_save {
+                        "Every screenshot is ready to paste right away. With Pick, as soon as you let go of the box."
+                    } else {
+                        "Always on while screenshots aren't saved."
+                    },
+                    now,
+                    cx,
+                ),
+            ),
+            only_if(
+                files,
                 option("Format", "PNG keeps every pixel exactly. JPG makes much smaller files.", self.narrow)
                     .child(self.segments("shot_format", &[("png", "PNG"), ("jpg", "JPG")], now, cx)),
             ),
-            only_if(on, option("Save screenshots to", folder, self.narrow).child(change)),
+            only_if(files, option("Save screenshots to", folder, self.narrow).child(change)),
             only_if(
                 on,
                 self.switch_row(
@@ -383,7 +398,7 @@ impl PirouetteApp {
                 on,
                 self.switch_row(
                     "shot_notifications",
-                    "Show a notification when one is saved",
+                    "Show a notification when one is taken",
                     "You'll still hear about it if something goes wrong.",
                     now,
                     cx,

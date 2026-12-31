@@ -389,7 +389,7 @@ impl PirouetteApp {
     }
 
     /// Demo only: jump straight to a screen so it can be screenshotted
-    /// (`PIROUETTE_DEMO_STATE=settings|video|performance|app|colour|menu|editor|trim|play|best|compress|search|deleted|draw|drawzoom|group|shots|shotmenu|shotsettings|hero`).
+    /// (`PIROUETTE_DEMO_STATE=settings|video|performance|app|colour|menu|editor|trim|play|best|compress|search|deleted|draw|drawzoom|group|shots|shotmenu|shotsettings|copyonly|hero`).
     fn demo_state(&mut self, cx: &mut Context<Self>) {
         let Ok(state) = std::env::var("PIROUETTE_DEMO_STATE") else { return };
         cx.spawn(async move |this, cx| {
@@ -445,9 +445,12 @@ impl PirouetteApp {
                         let Some(p) = app.shots.found.get(2).map(|s| s.path.clone()) else { return };
                         app.open_menu(p, gpui::point(gpui::px(740.), gpui::px(210.)), true, cx);
                     }
-                    ("shotsettings", _) => {
+                    ("shotsettings" | "copyonly", _) => {
                         app.show_settings(cx);
                         app.show_part(Part::Shots, cx);
+                        if state == "copyonly" {
+                            app.toggle_setting("shot_save", cx);
+                        }
                     }
                     ("menu", Some(p)) => {
                         app.open_menu(p, gpui::point(gpui::px(260.), gpui::px(330.)), true, cx);

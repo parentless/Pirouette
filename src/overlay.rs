@@ -63,6 +63,8 @@ pub struct Button {
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Overlay {
     dpi: i32,
+    /// Whether the button that stands out saves, or copies.
+    saves: bool,
     frame: Option<Area>,
     handles: bool,
     label: Option<Area>,
@@ -78,18 +80,20 @@ pub fn px(n: i32, dpi: i32) -> i32 {
 
 impl Overlay {
     /// `picture` is how big the screenshot of the whole screen is, `view` how
-    /// big it's shown. `copied`: the box as it is now is on the clipboard.
+    /// big it's shown. `saves`: that's what usually happens to it, or else it's
+    /// only copied. `copied`: the box as it is now is on the clipboard.
     /// `measure` says how wide and high a text gets.
     pub fn new(
         selection: &Selection,
         picture: (i32, i32),
         view: (i32, i32),
         dpi: i32,
+        saves: bool,
         copied: bool,
         measure: &dyn Fn(&str, Tone) -> (i32, i32),
     ) -> Self {
         let px = |n| px(n, dpi);
-        let mut o = Overlay { dpi, ..Default::default() };
+        let mut o = Overlay { dpi, saves, ..Default::default() };
         let (busy, held) = (selection.is_dragging(), selection.is_held());
         if let Some(area) = selection.area() {
             let f = area.scaled(picture, view);
@@ -112,9 +116,14 @@ impl Overlay {
         }
         if held {
             let f = o.frame.unwrap_or_default();
+            let (usual, other) = if saves {
+                (Item::Button("Save", "Enter", Action::Save), Item::Button("Copy", "Ctrl+C", Action::Copy))
+            } else {
+                (Item::Button("Copy", "Enter", Action::Copy), Item::Button("Save", "Ctrl+S", Action::Save))
+            };
             let items = [
-                Item::Button("Save", "Enter", Action::Save),
-                Item::Button("Copy", "Ctrl+C", Action::Copy),
+                usual,
+                other,
                 // Leaving doesn't take back what's on the clipboard.
                 Item::Button(if copied { "Close" } else { "Cancel" }, "Esc", Action::Cancel),
             ];
@@ -255,11 +264,12 @@ impl Overlay {
         c.round(panel.grown(-px(1).max(1)), px(9), MENU, 256);
         for b in &self.buttons {
             let hover = over == Some(b.action);
-            let color = match (b.action, hover) {
-                (Action::Save, false) => darkened(accent, 152),
-                (Action::Save, true) => darkened(accent, 176),
-                (_, false) => BUTTON,
-                (_, true) => BUTTON_HOVER,
+            let usual = b.action == if self.saves { Action::Save } else { Action::Copy };
+            let color = match (usual, hover) {
+                (true, false) => darkened(accent, 152),
+                (true, true) => darkened(accent, 176),
+                (false, false) => BUTTON,
+                (false, true) => BUTTON_HOVER,
             };
             c.round(b.area, px(7), color, 256);
         }
@@ -383,7 +393,7 @@ mod tests {
     }
 
     fn overlay(s: &Selection) -> Overlay {
-        Overlay::new(s, (1600, 900), VIEW, 96, false, &measure)
+        Overlay::new(s, (1600, 900), VIEW, 96, true, false, &measure)
     }
 
     fn gray(v: u32) -> Picture {
@@ -439,14 +449,15 @@ mod tests {
     #[test]
     fn it_says_when_the_box_was_copied() {
         let s = selection(Some(Area::new(1540, 0, 1600, 60)));
-        let texts = |copied| {
-            let o = Overlay::new(&s, (1600, 900), VIEW, 96, copied, &measure);
+        let texts = |saves, copied| {
+            let o = Overlay::new(&s, (1600, 900), VIEW, 96, saves, copied, &measure);
             let screen = Area::new(0, 0, VIEW.0, VIEW.1);
             assert_eq!(o.label.unwrap().and(screen), o.label.unwrap());
             o.texts.into_iter().map(|t| t.text).collect::<Vec<_>>()
         };
-        assert_eq!(texts(false), ["60 × 60", "Save", "Enter", "Copy", "Ctrl+C", "Cancel", "Esc"]);
-        assert_eq!(texts(true), ["60 × 60 · Copied", "Save", "Enter", "Copy", "Ctrl+C", "Close", "Esc"]);
+        assert_eq!(texts(true, false), ["60 × 60", "Save", "Enter", "Copy", "Ctrl+C", "Cancel", "Esc"]);
+        assert_eq!(texts(true, true), ["60 × 60 · Copied", "Save", "Enter", "Copy", "Ctrl+C", "Close", "Esc"]);
+        assert_eq!(texts(false, true), ["60 × 60 · Copied", "Copy", "Enter", "Save", "Ctrl+S", "Close", "Esc"]);
     }
 
     #[test]

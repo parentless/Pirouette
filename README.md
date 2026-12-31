@@ -81,13 +81,13 @@ The full screen and the window you're in are saved the moment you press their ke
   <img src="docs/screenshots.webp" alt="The switch set to Screenshots: pictures of games, a window and parts of the screen, each in its own shape, with a right-click menu: Edit, Open in default app, Copy picture, Show in folder, Delete" width="860">
 </p>
 
-**Auto-copy** puts every screenshot on the clipboard, ready to paste. With **Pick** that happens as soon as you let go of the box, and again when you change it, so you don't have to save anything. It's on at first. The files go to `Pictures\Pirouette`, and into the window: the **Clips | Screenshots** switch at the top left goes from one to the other and stays with the game you picked. You can show just the full screens, windows or areas. Under **Settings > Screenshots** you can change the keys and the folder, switch from PNG to smaller JPG files, turn off Auto-copy or the sound, include the mouse cursor, or turn it all off, which frees the keys for other apps.
+**Auto-copy** puts every screenshot on the clipboard, ready to paste. With **Pick** that happens as soon as you let go of the box, and again when you change it, so you don't have to save anything. It's on at first. **If you only want to paste them,** turn off **Save to this PC** under **Settings > Screenshots**: they're copied and no file is made. For just one, use **Pick** and then <kbd>Ctrl</kbd>+<kbd>C</kbd>, or <kbd>Ctrl</kbd>+<kbd>S</kbd> to save one after all. Otherwise the files go to `Pictures\Pirouette`, and into the window: the **Clips | Screenshots** switch at the top left goes from one to the other and stays with the game you picked. You can show just the full screens, windows or areas. Under **Settings > Screenshots** you can change the keys and the folder, switch from PNG to smaller JPG files, turn off Auto-copy or the sound, include the mouse cursor, or turn it all off, which frees the keys for other apps.
 
 <p align="center">
   <img src="docs/draw.webp" alt="A screenshot open in the editor with a yellow circle, a red arrow, words and a green box drawn on it. Below it are the tools, six colours, three sizes, undo and redo, and the buttons Cancel, Save as copy and Save" width="860">
 </p>
 
-**Double-click a screenshot to draw on it.** There's a pen, an arrow, a box and text, in six colours and three sizes. Turn the mouse wheel to zoom in and out, and drag with the right button to move around. Click words with the text tool to change them. <kbd>Ctrl</kbd>+<kbd>Z</kbd> goes back as far as you like. **Save as copy** keeps both, and **Save** replaces the screenshot, with the old one in the Recycle Bin. If you leave with a drawing that isn't saved, it asks first.
+**Double-click a screenshot to draw on it.** There's a pen, an arrow, a box and text, in six colours and three sizes. Turn the mouse wheel to zoom in and out, and drag to move around, or with the right button while you draw. Click words with the text tool to change them. <kbd>Ctrl</kbd>+<kbd>Z</kbd> goes back as far as you like. **Save as copy** keeps both, and **Save** replaces the screenshot, with the old one in the Recycle Bin. If you leave with a drawing that isn't saved, it asks first.
 
 ## Deleted isn't gone yet
 
@@ -114,7 +114,7 @@ Deleting for good always asks first, because it can't be undone. Only what came 
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Undo a delete, and the ones before it | | |
 | <kbd>Shift</kbd>+arrow keys | Pick several | | |
 
-With **Screenshots**, <kbd>Enter</kbd> or <kbd>E</kbd> opens the one you picked to draw on it, and <kbd>Ctrl</kbd>+<kbd>C</kbd> copies the picture itself. While drawing, <kbd>P</kbd>, <kbd>A</kbd>, <kbd>B</kbd> and <kbd>T</kbd> are the pen, arrow, box and text, <kbd>Ctrl</kbd>+<kbd>Z</kbd> undoes, <kbd>Ctrl</kbd>+<kbd>Y</kbd> redoes, and <kbd>Esc</kbd> goes back.
+With **Screenshots**, <kbd>Enter</kbd> or <kbd>E</kbd> opens the one you picked to draw on it, and <kbd>Ctrl</kbd>+<kbd>C</kbd> copies the picture itself. While drawing, <kbd>V</kbd> is for moving around, <kbd>P</kbd>, <kbd>A</kbd>, <kbd>B</kbd> and <kbd>T</kbd> are the pen, arrow, box and text, <kbd>Ctrl</kbd>+<kbd>Z</kbd> undoes, <kbd>Ctrl</kbd>+<kbd>Y</kbd> redoes, and <kbd>Esc</kbd> goes back.
 
 With the drawer open and a deleted one picked, <kbd>Enter</kbd> restores it, and <kbd>Delete</kbd> twice deletes it for good. <kbd>Esc</kbd> closes the drawer.
 

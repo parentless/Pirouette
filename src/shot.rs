@@ -59,6 +59,8 @@ pub struct Shot {
     pointer: Option<Pointer>,
     began: i64,
     adjust: bool,
+    /// Whether it becomes a file, and whether it goes on the clipboard.
+    then: Then,
     copy: bool,
     format: ShotFormat,
     folder: String,
@@ -92,14 +94,15 @@ impl Shot {
             pointer: if cfg.shot_cursor { Pointer::now() } else { None },
             began: clock::now(),
             adjust: cfg.shot_resize,
-            copy: cfg.shot_copy,
+            then: if cfg.shot_save { Then::Save } else { Then::Copy },
+            copy: cfg.shot_copy || !cfg.shot_save,
             format: cfg.shot_format,
             folder: cfg.shot_folder.clone(),
             accent: accent_color(&cfg.accent),
         }
     }
 
-    /// Take it and save it. `delay` is for a menu that's still closing, in ms.
+    /// Take it, and save or copy it. `delay` is for a menu that's still closing, in ms.
     /// `done` isn't called when nothing was picked.
     pub fn start(self, tap: Option<Tap>, delay: u32, done: impl FnOnce(core::result::Result<Saved, String>) + Send + 'static) {
         thread::spawn("screenshot", move || {
@@ -134,7 +137,7 @@ impl Shot {
         }
         log!("screenshot: got {}x{} after {} ms", picture.width, picture.height, (clock::now() - self.began) / 10_000);
 
-        let mut then = Then::Save;
+        let mut then = self.then;
         let (area, kind) = match self.what {
             What::Screen => (picture.area(), Kind::Screen),
             What::Window => match self.front_area.map(on_picture).map(|a| a.and(picture.area())).filter(|a| !a.is_empty()) {
@@ -146,7 +149,7 @@ impl Shot {
                 let front = HWND(self.front as _);
                 let copy = |area| picture.cut(area).is_some_and(|part| copy_or_log(&part, None));
                 let auto_copy = self.copy.then_some(&copy as pick::CopyPart);
-                let picked = pick::run(&picture, self.place, areas.clone(), self.adjust, self.accent, auto_copy, front);
+                let picked = pick::run(&picture, self.place, areas.clone(), self.adjust, self.accent, self.then, auto_copy, front);
                 let Some((area, kind, what_then)) = picked else { return Ok(None) };
                 then = what_then;
                 // A window that wasn't in front has its own app.

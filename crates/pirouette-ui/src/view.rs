@@ -367,9 +367,8 @@ impl PirouetteApp {
             }
             return;
         }
-        if self.markup.as_ref().is_some_and(|m| m.view.grab.is_some()) {
-            let held = matches!(ev.pressed_button, Some(MouseButton::Right | MouseButton::Middle));
-            return self.move_picture(held.then_some(ev.position), cx);
+        if self.move_picture(ev.position, ev.pressed_button, cx) {
+            return;
         }
         if self.markup.as_ref().is_some_and(|m| m.live.is_some()) {
             match ev.pressed_button {
@@ -397,6 +396,9 @@ impl PirouetteApp {
     pub fn on_up(&mut self, cx: &mut Context<Self>) {
         self.drop_drawer(cx);
         self.drop_mark(cx);
+        if let Some(m) = self.markup.as_mut().filter(|m| m.view.grab.is_some_and(|(_, button)| button == MouseButton::Left)) {
+            m.view.grab = None;
+        }
         if let Some(e) = self.editor.as_mut() {
             if e.drag.is_some() || e.volume_drag.is_some() {
                 e.release();
@@ -1443,6 +1445,12 @@ mod window_tests {
                 app.toggle_setting(key, cx);
                 assert_eq!(app.config.flag(key).copied(), Some(!before), "{key}");
             }
+            // Not saved and not copied either would be no screenshot at all.
+            assert!(app.config.shot_save && !app.config.shot_copy);
+            app.toggle_setting("shot_save", cx);
+            assert!(!app.config.shot_save && app.config.shot_copy);
+            app.toggle_setting("shot_save", cx);
+            assert!(app.config.shot_save && app.config.shot_copy);
         });
     }
 

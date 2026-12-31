@@ -168,6 +168,9 @@ pub struct Config {
     /// The picked box can still be moved and resized before it's saved.
     pub shot_resize: bool,
     pub shot_cursor: bool,
+    /// Write screenshots to files. Off, they're only copied, whatever
+    /// `shot_copy` says.
+    pub shot_save: bool,
     /// Also put screenshots on the clipboard. When picking, that's as soon as the
     /// box is let go of.
     pub shot_copy: bool,
@@ -246,6 +249,7 @@ impl Default for Config {
             shot_pick_key: VK_F11.0 as u32,
             shot_resize: true,
             shot_cursor: false,
+            shot_save: true,
             shot_copy: true,
             shot_sound: true,
             shot_format: ShotFormat::Png,
@@ -389,6 +393,7 @@ impl Config {
                 "shot_pick_key" => set(&mut self.shot_pick_key, num()),
                 "shot_resize" => set(&mut self.shot_resize, flag()),
                 "shot_cursor" => set(&mut self.shot_cursor, flag()),
+                "shot_save" => set(&mut self.shot_save, flag()),
                 "shot_copy" => set(&mut self.shot_copy, flag()),
                 "shot_format" => {
                     set(&mut self.shot_format, text().and_then(|t| ShotFormat::ALL.into_iter().find(|v| v.name() == t)))
@@ -464,6 +469,7 @@ impl Config {
         line("shot_pick_key", self.shot_pick_key.to_string());
         line("shot_resize", self.shot_resize.to_string());
         line("shot_cursor", self.shot_cursor.to_string());
+        line("shot_save", self.shot_save.to_string());
         line("shot_copy", self.shot_copy.to_string());
         line("shot_format", s(self.shot_format.name()));
         line("shot_folder", s(&self.shot_folder));
@@ -625,6 +631,7 @@ mod tests {
         (cfg.only_in_games, cfg.tight_buffer, cfg.less_video_memory, cfg.log_memory) = (true, true, true, true);
         (cfg.full_quality_playback, cfg.admin_games) = (true, true);
         (cfg.shot_pick_modifiers, cfg.shot_window_key, cfg.shot_copy, cfg.shot_sound) = (4, 0x2c, false, false);
+        cfg.shot_save = false;
         (cfg.shot_format, cfg.shot_folder) = (ShotFormat::Jpg, r"D:\My shots".into());
         (cfg.separate_audio_tracks, cfg.detect_apps) = (false, false);
         cfg.app_tracks = vec!["Discord: discord.exe".into(), r#"Odd "name": a.exe, b.exe"#.into()];
@@ -828,9 +835,9 @@ fps = nope
         cfg.replay_seconds = 120;
         (cfg.only_in_games, cfg.less_video_memory, cfg.log_memory, cfg.full_quality_playback) = (true, true, true, true);
         (cfg.shot_format, cfg.shot_cursor, cfg.shot_pick_key, cfg.admin_games) = (ShotFormat::Jpg, true, 0x2c, true);
-        (cfg.save_sound, cfg.shot_sound) = (false, true);
+        (cfg.save_sound, cfg.shot_sound, cfg.shot_save) = (false, true, false);
         let window = in_window(&cfg);
-        assert_eq!((window.save_sound, window.shot_sound), (false, true));
+        assert_eq!((window.save_sound, window.shot_sound, window.shot_save), (false, true, false));
         assert!(window.admin_games);
         assert_eq!((window.shot_format.as_str(), window.shot_cursor, window.shot_pick_key), ("jpg", true, 0x2c));
         assert!(window.only_in_games && window.less_video_memory && window.log_memory && window.full_quality_playback && !window.tight_buffer);
