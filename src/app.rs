@@ -599,11 +599,17 @@ impl App {
             Ok(saved) => {
                 self.play_saved_sound();
                 if self.cfg.shot_notifications {
-                    let copied = if saved.copied { ", copied too" } else { "" };
-                    let text = format!("{} ({} \u{d7} {}{copied})", path::file_name(&saved.path), saved.width, saved.height);
-                    self.notify_unless_playing("Screenshot saved", &text);
+                    let size = format!("{} \u{d7} {}", saved.width, saved.height);
+                    if let Some(path) = &saved.path {
+                        let copied = if saved.copied { ", copied too" } else { "" };
+                        self.notify_unless_playing("Screenshot saved", &format!("{} ({size}{copied})", path::file_name(path)));
+                    } else {
+                        self.notify_unless_playing("Screenshot copied", &format!("{size}, ready to paste"));
+                    }
                 }
-                self.last_saved = Some(saved.path);
+                if saved.path.is_some() {
+                    self.last_saved = saved.path;
+                }
             }
             Err(e) => {
                 util::play_error_sound();

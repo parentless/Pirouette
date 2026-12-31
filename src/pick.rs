@@ -16,7 +16,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_F4, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F4, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
@@ -54,23 +54,37 @@ pub fn cancel() -> bool {
     }
 }
 
+/// What to do with what was picked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Then {
+    Save,
+    /// Onto the clipboard, without a file.
+    Copy,
+}
+
+/// Copies a part of the picture, and says whether that worked.
+pub type CopyPart<'a> = &'a dyn Fn(Area) -> bool;
+
 /// Show `picture`, which was taken of `place` on the desktop, and let the user
 /// pick a part of it or one of the `windows`. None if they'd rather not.
-/// `front` is the window that gets the focus back.
+/// `auto_copy` gets the box each time it's let go of. `front` is the window that
+/// gets the focus back.
 pub fn run(
     picture: &Picture,
     place: Area,
     windows: Vec<Area>,
     adjust: bool,
     accent: u32,
+    auto_copy: Option<CopyPart>,
     front: HWND,
-) -> Option<(Area, Kind)> {
+) -> Option<(Area, Kind, Then)> {
     // Taken until there's a window, so a second press can't start another.
     if OPEN.compare_exchange(0, BUSY, Ordering::AcqRel, Ordering::Acquire).is_err() {
         return None;
     }
     let was_minimized = unsafe { IsIconic(front) }.as_bool();
     let result = Picker::open(picture, place, windows, adjust, accent).map(|mut p| {
+        p.auto_copy = auto_copy;
         OPEN.store(p.hwnd.0 as usize, Ordering::Release);
         let result = p.run();
         OPEN.store(BUSY, Ordering::Release);
@@ -155,7 +169,7 @@ impl Drop for Fonts {
 enum Step {
     Go,
     Cancel,
-    Save,
+    Done(Then),
 }
 
 struct Picker<'a> {
@@ -175,6 +189,9 @@ struct Picker<'a> {
     retaken: u32,
     /// Another window has it now, because the user wanted that.
     lost: bool,
+    auto_copy: Option<CopyPart<'a>>,
+    /// The part that's on the clipboard.
+    copied: Option<Area>,
 }
 
 impl<'a> Picker<'a> {
@@ -226,6 +243,8 @@ impl<'a> Picker<'a> {
             opened: clock::now(),
             retaken: 0,
             lost: false,
+            auto_copy: None,
+            copied: None,
         };
         p.shown = p.layout();
         unsafe {
@@ -246,16 +265,17 @@ impl<'a> Picker<'a> {
 
     fn layout(&self) -> Overlay {
         let measure = |text: &str, tone| self.fonts.measure(text, tone);
-        Overlay::new(&self.selection, self.picture.size(), self.view(), self.dpi, &measure)
+        let copied = self.copied.is_some() && self.copied == self.selection.area() && !self.selection.is_dragging();
+        Overlay::new(&self.selection, self.picture.size(), self.view(), self.dpi, copied, &measure)
     }
 
-    fn run(&mut self) -> Option<(Area, Kind)> {
+    fn run(&mut self) -> Option<(Area, Kind, Then)> {
         let mut msg = MSG::default();
         while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
             match self.on_message(&msg) {
                 Step::Go => {}
                 Step::Cancel => return None,
-                Step::Save => return self.selection.result(),
+                Step::Done(then) => return self.selection.result().map(|(area, kind)| (area, kind, then)),
             }
         }
         None
@@ -270,7 +290,7 @@ impl<'a> Picker<'a> {
             // The second click of two: the first one may have picked a window.
             WM_LBUTTONDBLCLK => {
                 if self.shown.panel_at(at()).is_none() && self.selection.spot(self.on_picture(at()), 0) == Spot::Inside {
-                    return Step::Save;
+                    return Step::Done(Then::Save);
                 }
                 self.on_press(at());
             }
@@ -287,8 +307,10 @@ impl<'a> Picker<'a> {
             }
             WM_NEW_MODE => self.fit(),
             WM_CANCEL => return Step::Cancel,
+            // Not with every step an arrow key takes while it's held.
+            WM_KEYUP => self.copy_by_itself(),
             // Holding Alt from the hotkey would open a menu that isn't there.
-            WM_KEYUP | WM_SYSKEYUP | WM_SYSCHAR | WM_CHAR => {}
+            WM_SYSKEYUP | WM_SYSCHAR | WM_CHAR => {}
             _ => {
                 unsafe { DispatchMessageW(msg) };
             }
@@ -341,30 +363,47 @@ impl<'a> Picker<'a> {
                 return Step::Go;
             }
             return match action {
-                Action::Save => Step::Save,
+                Action::Save => Step::Done(Then::Save),
+                Action::Copy => Step::Done(Then::Copy),
                 Action::Cancel => Step::Cancel,
                 Action::All => {
-                    let done = self.selection.choose_all();
+                    if self.selection.choose_all() {
+                        return Step::Done(Then::Save);
+                    }
                     self.refresh(false);
-                    if done { Step::Save } else { Step::Go }
+                    self.copy_by_itself();
+                    Step::Go
                 }
             };
         }
         if self.selection.release(self.on_picture(p)) {
-            return Step::Save;
+            return Step::Done(Then::Save);
         }
         self.refresh(false);
+        self.copy_by_itself();
         self.on_move(p); // it may be on the panel now
         Step::Go
     }
 
+    /// Have the box on the clipboard, if that's wanted and it isn't yet.
+    fn copy_by_itself(&mut self) {
+        let Some(copy) = self.auto_copy else { return };
+        let area = self.selection.result().map(|r| r.0).filter(|_| self.selection.is_held() && !self.selection.is_dragging());
+        if area.is_some() && area != self.copied {
+            self.copied = area.filter(|a| copy(*a));
+            self.refresh(false);
+        }
+    }
+
     fn on_key(&mut self, key: u16) -> Step {
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+        let ready = self.selection.result().is_some() && !self.selection.is_dragging();
         let (dx, dy) = match key {
             k if k == VK_ESCAPE.0 => return Step::Cancel,
             k if k == VK_F4.0 && unsafe { GetKeyState(0x12) } < 0 => return Step::Cancel,
-            k if k == VK_RETURN.0 => {
-                return if self.selection.result().is_some() && !self.selection.is_dragging() { Step::Save } else { Step::Go };
+            k if k == VK_RETURN.0 && ready => return Step::Done(Then::Save),
+            k if k == b'C' as u16 && ready && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 => {
+                return Step::Done(Then::Copy);
             }
             k if k == VK_LEFT.0 => (-1, 0),
             k if k == VK_RIGHT.0 => (1, 0),
@@ -536,8 +575,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 pub mod tests {
     use super::*;
     use crate::picture::OPAQUE;
+    use std::cell::{Cell, RefCell};
     use std::io::Write;
     use std::time::Duration;
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState;
 
     /// Tests that need the screen, the clipboard or the focus take turns.
     pub static DESKTOP: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -548,7 +589,11 @@ pub mod tests {
     fn pick(adjust: bool, windows: Vec<Area>, messages: &[(u32, usize, (i32, i32))]) -> Option<(Area, Kind)> {
         let picker = std::thread::spawn(move || {
             let picture = Picture { width: 1600, height: 1200, pixels: vec![OPAQUE | 0x406080; 1600 * 1200] };
-            run(&picture, PLACE, windows, adjust, 0xf14d58, HWND::default())
+            let picked = run(&picture, PLACE, windows, adjust, 0xf14d58, None, HWND::default());
+            picked.map(|(area, kind, then)| {
+                assert_eq!(then, Then::Save);
+                (area, kind)
+            })
         });
         for _ in 0..200 {
             if !matches!(OPEN.load(Ordering::Acquire), 0 | BUSY) {
@@ -626,6 +671,71 @@ pub mod tests {
         let twice = [click[0], click[1], click[2], (WM_LBUTTONDBLCLK, 0, (250, 200))];
         assert_eq!(pick(true, vec![window], &twice), Some((window, Kind::Window)));
         assert_eq!(pick(true, vec![window], &[(WM_RBUTTONUP, 0, (0, 0))]), None);
+    }
+
+    #[test]
+    fn a_box_can_be_copied() {
+        let _one = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+        let picture = Picture { width: 800, height: 600, pixels: vec![OPAQUE; 480_000] };
+        let (copies, works) = (RefCell::new(Vec::new()), Cell::new(true));
+        let copy = |area| {
+            copies.borrow_mut().push(area);
+            works.get()
+        };
+        let mut p = Picker::open(&picture, PLACE, vec![], true, 0xf14d58).unwrap();
+        let send = |p: &mut Picker, msg, key: u16, at: (i32, i32)| {
+            let lparam = LPARAM((at.0 | at.1 << 16) as isize);
+            p.on_message(&MSG { message: msg, wParam: WPARAM(key as usize), lParam: lparam, ..Default::default() })
+        };
+        let drag = |p: &mut Picker, from, to| {
+            for (msg, at) in [(DOWN, from), (MOVE, to), (UP, to)] {
+                assert!(matches!(send(p, msg, 0, at), Step::Go));
+            }
+        };
+        let says_copied = |p: &Picker| p.shown.texts[0].text.ends_with("Copied");
+        let hold_ctrl = |on: bool| unsafe {
+            let mut keys = [0u8; 256];
+            keys[VK_CONTROL.0 as usize] = if on { 0x80 } else { 0 };
+            SetKeyboardState(&keys).unwrap();
+        };
+        hold_ctrl(true);
+        assert!(matches!(send(&mut p, WM_KEYDOWN, b'C' as u16, (0, 0)), Step::Go), "there's nothing to copy yet");
+        hold_ctrl(false);
+
+        // Not by itself, unless that's wanted.
+        drag(&mut p, (200, 200), (500, 400));
+        assert!(copies.borrow().is_empty() && !says_copied(&p));
+        p.auto_copy = Some(&copy);
+        drag(&mut p, (300, 300), (310, 320));
+        let mut expected = vec![Area::new(210, 220, 510, 420)];
+        assert_eq!(*copies.borrow(), expected);
+        assert!(says_copied(&p));
+        // An arrow key that's held: once it's let go.
+        for _ in 0..5 {
+            send(&mut p, WM_KEYDOWN, VK_LEFT.0, (0, 0));
+        }
+        assert!(!says_copied(&p));
+        for _ in 0..2 {
+            send(&mut p, WM_KEYUP, VK_LEFT.0, (0, 0));
+        }
+        expected.push(Area::new(205, 220, 505, 420));
+        assert_eq!(*copies.borrow(), expected);
+        assert!(says_copied(&p));
+        // It never says so when it isn't true.
+        works.set(false);
+        drag(&mut p, (300, 300), (300, 310));
+        assert_eq!(copies.borrow().len(), 3);
+        assert!(!says_copied(&p));
+
+        // By hand: the button, and the keys.
+        let button = p.shown.buttons.iter().find(|b| b.action == Action::Copy).unwrap().area;
+        let at = ((button.left + button.right) / 2, (button.top + button.bottom) / 2);
+        assert!(matches!(send(&mut p, DOWN, 0, at), Step::Go));
+        assert!(matches!(send(&mut p, UP, 0, at), Step::Done(Then::Copy)));
+        assert!(matches!(send(&mut p, WM_KEYDOWN, b'C' as u16, (0, 0)), Step::Go));
+        hold_ctrl(true);
+        assert!(matches!(send(&mut p, WM_KEYDOWN, b'C' as u16, (0, 0)), Step::Done(Then::Copy)));
+        hold_ctrl(false);
     }
 
     /// Also writes down what it looks like, for whoever wants to see it.

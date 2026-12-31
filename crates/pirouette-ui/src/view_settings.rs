@@ -353,7 +353,16 @@ impl PirouetteApp {
         let change = action("shot-folder", "Change…", None, Look::Mid, true, false)
             .on_click(cx.listener(|this, _, _, cx| this.browse_shot_folder(cx)));
         group("Saving them", "", [
-            only_if(on, self.switch_row("shot_copy", "Copy to the clipboard", "Ready to paste into Discord right away.", now, cx)),
+            only_if(
+                on,
+                self.switch_row(
+                    "shot_copy",
+                    "Auto-copy",
+                    "Every screenshot is ready to paste right away. With Pick, as soon as you let go of the box.",
+                    now,
+                    cx,
+                ),
+            ),
             only_if(
                 on,
                 option("Format", "PNG keeps every pixel exactly. JPG makes much smaller files.", self.narrow)

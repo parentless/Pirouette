@@ -29,7 +29,7 @@ use crate::clock;
 use crate::config::{Config, ShotFormat};
 use crate::dib::Dib;
 use crate::log;
-use crate::pick;
+use crate::pick::{self, Then};
 use crate::picture::{Area, OPAQUE, Picture};
 use crate::rt::{self, fs, path, thread};
 use crate::select::{Kind, MIN};
@@ -65,8 +65,10 @@ pub struct Shot {
     accent: u32,
 }
 
+/// A screenshot that was taken.
 pub struct Saved {
-    pub path: String,
+    /// None if it was only copied.
+    pub path: Option<String>,
     pub width: u32,
     pub height: u32,
     pub copied: bool,
@@ -132,6 +134,7 @@ impl Shot {
         }
         log!("screenshot: got {}x{} after {} ms", picture.width, picture.height, (clock::now() - self.began) / 10_000);
 
+        let mut then = Then::Save;
         let (area, kind) = match self.what {
             What::Screen => (picture.area(), Kind::Screen),
             What::Window => match self.front_area.map(on_picture).map(|a| a.and(picture.area())).filter(|a| !a.is_empty()) {
@@ -141,9 +144,11 @@ impl Shot {
             What::Pick => {
                 let areas: Vec<Area> = windows.iter().map(|w| on_picture(w.1).and(picture.area())).collect();
                 let front = HWND(self.front as _);
-                let Some((area, kind)) = pick::run(&picture, self.place, areas.clone(), self.adjust, self.accent, front) else {
-                    return Ok(None);
-                };
+                let copy = |area| picture.cut(area).is_some_and(|part| copy_or_log(&part, None));
+                let auto_copy = self.copy.then_some(&copy as pick::CopyPart);
+                let picked = pick::run(&picture, self.place, areas.clone(), self.adjust, self.accent, auto_copy, front);
+                let Some((area, kind, what_then)) = picked else { return Ok(None) };
+                then = what_then;
                 // A window that wasn't in front has its own app.
                 if let Some(i) = areas.iter().position(|a| kind == Kind::Window && *a == area) {
                     self.app = util::app_name(HWND(windows[i].0 as _));
@@ -153,6 +158,11 @@ impl Shot {
         };
         if area != picture.area() {
             picture = picture.cut(area).ok_or_else(|| rt::error("there was nothing to see"))?;
+        }
+        if then == Then::Copy {
+            to_clipboard(&picture, None)?;
+            log!("screenshot: copied {}x{}", picture.width, picture.height);
+            return Ok(Some(Saved { path: None, width: picture.width, height: picture.height, copied: true }));
         }
         thread::lower_priority();
         self.save(&picture, kind).map(Some)
@@ -166,16 +176,9 @@ impl Shot {
         // The window shows whatever is in the folder, so only when it's whole.
         fs::write_atomic(&path, &file)?;
         let png = (self.format == ShotFormat::Png).then_some(file.as_slice());
-        let copied = self.copy
-            && match to_clipboard(picture, png) {
-                Ok(()) => true,
-                Err(e) => {
-                    log!("screenshot: can't copy it: {e}");
-                    false
-                }
-            };
+        let copied = self.copy && copy_or_log(picture, png);
         log!("saved {path} ({} bytes) in {} ms", file.len(), (clock::now() - began) / 10_000);
-        Ok(Saved { path, width: picture.width, height: picture.height, copied })
+        Ok(Saved { path: Some(path), width: picture.width, height: picture.height, copied })
     }
 }
 
@@ -444,6 +447,14 @@ pub fn copy(width: u32, height: u32, pixels: &[u8], png: Option<&[u8]>) -> core:
     to_clipboard(&picture, png).map_err(|e| e.message())
 }
 
+fn copy_or_log(picture: &Picture, png: Option<&[u8]>) -> bool {
+    let copied = to_clipboard(picture, png);
+    if let Err(e) = &copied {
+        log!("screenshot: can't copy it: {e}");
+    }
+    copied.is_ok()
+}
+
 /// Put the picture on the clipboard, in the way every program understands, and
 /// as a PNG if there is one.
 fn to_clipboard(picture: &Picture, png: Option<&[u8]>) -> Result<()> {
@@ -585,7 +596,7 @@ mod tests {
             let line = match result {
                 Err(e) => format!("SKIPPED: no screenshots here: {e}"),
                 Ok(saved) => {
-                    let picture = decode_png(&std::fs::read(&saved.path).unwrap());
+                    let picture = decode_png(&std::fs::read(saved.path.as_ref().unwrap()).unwrap());
                     assert_eq!((picture.width, picture.height), (saved.width, saved.height));
                     if what == What::Screen {
                         assert_eq!(picture.size(), (place.width(), place.height()));
@@ -593,7 +604,7 @@ mod tests {
                     let mut colors = picture.pixels.clone();
                     colors.sort_unstable();
                     colors.dedup();
-                    let name = saved.path.rsplit('\\').next().unwrap();
+                    let name = path::file_name(saved.path.as_ref().unwrap());
                     format!("{name}: {}x{}, {} colours, copied: {}", saved.width, saved.height, colors.len(), saved.copied)
                 }
             };

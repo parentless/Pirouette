@@ -17,6 +17,8 @@ const WHITE: u32 = 0xffffff;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
     Save,
+    /// Onto the clipboard, without a file.
+    Copy,
     Cancel,
     All,
 }
@@ -76,12 +78,14 @@ pub fn px(n: i32, dpi: i32) -> i32 {
 
 impl Overlay {
     /// `picture` is how big the screenshot of the whole screen is, `view` how
-    /// big it's shown. `measure` says how wide and high a text gets.
+    /// big it's shown. `copied`: the box as it is now is on the clipboard.
+    /// `measure` says how wide and high a text gets.
     pub fn new(
         selection: &Selection,
         picture: (i32, i32),
         view: (i32, i32),
         dpi: i32,
+        copied: bool,
         measure: &dyn Fn(&str, Tone) -> (i32, i32),
     ) -> Self {
         let px = |n| px(n, dpi);
@@ -92,7 +96,8 @@ impl Overlay {
             o.frame = Some(f);
             o.handles = held;
 
-            let text = format!("{} \u{d7} {}", area.width(), area.height());
+            let mark = if copied { " \u{b7} Copied" } else { "" };
+            let text = format!("{} \u{d7} {}{mark}", area.width(), area.height());
             let (w, h) = measure(&text, Tone::Bright);
             let (w, h) = (w + 2 * px(8), h + 2 * px(3));
             // Above the box, or inside it when there's no room.
@@ -107,7 +112,12 @@ impl Overlay {
         }
         if held {
             let f = o.frame.unwrap_or_default();
-            let items = [Item::Button("Save", "Enter", Action::Save), Item::Button("Cancel", "Esc", Action::Cancel)];
+            let items = [
+                Item::Button("Save", "Enter", Action::Save),
+                Item::Button("Copy", "Ctrl+C", Action::Copy),
+                // Leaving doesn't take back what's on the clipboard.
+                Item::Button(if copied { "Close" } else { "Cancel" }, "Esc", Action::Cancel),
+            ];
             o.add_panel(&items, measure, |(w, h)| {
                 // Under the box's right corner, or inside it at the bottom of
                 // the screen.
@@ -366,7 +376,7 @@ mod tests {
     }
 
     fn overlay(s: &Selection) -> Overlay {
-        Overlay::new(s, (1600, 900), VIEW, 96, &measure)
+        Overlay::new(s, (1600, 900), VIEW, 96, false, &measure)
     }
 
     fn gray(v: u32) -> Picture {
@@ -389,7 +399,7 @@ mod tests {
             for a in [o.label.unwrap(), o.panel.unwrap()] {
                 assert_eq!(a.and(screen), a, "{b:?}");
             }
-            assert_eq!(o.buttons.len(), 2);
+            assert_eq!(o.buttons.len(), 3);
             for b in &o.buttons {
                 assert_eq!(b.area.and(o.panel.unwrap()), b.area);
             }
@@ -405,7 +415,8 @@ mod tests {
         let o = overlay(&selection(Some(Area::new(400, 300, 1000, 600))));
         let middle = |a: Area| ((a.left + a.right) / 2, (a.top + a.bottom) / 2);
         assert_eq!(o.panel_at(middle(o.buttons[0].area)), Some(Some(Action::Save)));
-        assert_eq!(o.panel_at(middle(o.buttons[1].area)), Some(Some(Action::Cancel)));
+        assert_eq!(o.panel_at(middle(o.buttons[1].area)), Some(Some(Action::Copy)));
+        assert_eq!(o.panel_at(middle(o.buttons[2].area)), Some(Some(Action::Cancel)));
         let p = o.panel.unwrap();
         assert_eq!(o.panel_at((p.left + 1, p.top + 1)), Some(None));
         assert_eq!(o.panel_at((p.left - 1, p.top)), None);
@@ -416,6 +427,19 @@ mod tests {
         s.press((10, 10), 8);
         s.pointer((300, 300), 4);
         assert_eq!(overlay(&s).panel, None);
+    }
+
+    #[test]
+    fn it_says_when_the_box_was_copied() {
+        let s = selection(Some(Area::new(1540, 0, 1600, 60)));
+        let texts = |copied| {
+            let o = Overlay::new(&s, (1600, 900), VIEW, 96, copied, &measure);
+            let screen = Area::new(0, 0, VIEW.0, VIEW.1);
+            assert_eq!(o.label.unwrap().and(screen), o.label.unwrap());
+            o.texts.into_iter().map(|t| t.text).collect::<Vec<_>>()
+        };
+        assert_eq!(texts(false), ["60 × 60", "Save", "Enter", "Copy", "Ctrl+C", "Cancel", "Esc"]);
+        assert_eq!(texts(true), ["60 × 60 · Copied", "Save", "Enter", "Copy", "Ctrl+C", "Close", "Esc"]);
     }
 
     #[test]

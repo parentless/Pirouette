@@ -168,7 +168,8 @@ pub struct Config {
     /// The picked box can still be moved and resized before it's saved.
     pub shot_resize: bool,
     pub shot_cursor: bool,
-    /// Also put screenshots on the clipboard.
+    /// Also put screenshots on the clipboard. When picking, that's as soon as the
+    /// box is let go of.
     pub shot_copy: bool,
     pub shot_format: ShotFormat,
     pub shot_folder: String,

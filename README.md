@@ -70,16 +70,16 @@ The picture is never re-encoded, so saving is quick and looks exactly like the o
 ## Screenshots, too
 
 <p align="center">
-  <img src="docs/pick.webp" alt="Picking a part of a game: the screen is frozen and dark, except for a box with handles, its size in pixels, and the buttons Save and Cancel" width="860">
+  <img src="docs/pick.webp" alt="Picking a part of a game: the screen is frozen and dark, except for a box with handles, its size in pixels, that it was copied, and the buttons Save, Copy and Close" width="860">
 </p>
 
-The full screen and the window you're in are saved the moment you press their keys. **Pick** freezes the screen instead: click a window, or drag a box over any part. The box stays, so you can move it, pull its handles, or nudge it with the arrow keys (<kbd>Shift</kbd> resizes it) until it's just right. <kbd>Enter</kbd> or a double-click saves it, <kbd>Esc</kbd> cancels. The picture is taken before anything shows up on the screen, so this works over full-screen games as well. An online game goes on behind it, though.
+The full screen and the window you're in are saved the moment you press their keys. **Pick** freezes the screen instead: click a window, or drag a box over any part. The box stays, so you can move it, pull its handles, or nudge it with the arrow keys (<kbd>Shift</kbd> resizes it) until it's just right. <kbd>Enter</kbd> or a double-click saves it, <kbd>Ctrl</kbd>+<kbd>C</kbd> only copies it, without making a file, and <kbd>Esc</kbd> cancels. The picture is taken before anything shows up on the screen, so this works over full-screen games as well. An online game goes on behind it, though.
 
 <p align="center">
   <img src="docs/screenshots.webp" alt="The Screenshots page: pictures of games, a window and parts of the screen, each in its own shape, with a right-click menu: Open, Copy picture, Show in folder, Delete" width="860">
 </p>
 
-Every screenshot is also on the clipboard, ready to paste. The files go to `Pictures\Pirouette`, and to the **Screenshots** page of the window, which can show just the full screens, windows or areas. Under **Settings > Screenshots** you can change the keys and the folder, switch from PNG to smaller JPG files, include the mouse cursor, or turn it all off, which frees the keys for other apps.
+**Auto-copy** puts every screenshot on the clipboard, ready to paste. With **Pick** that happens as soon as you let go of the box, and again when you change it, so you don't have to save anything. It's on at first. The files go to `Pictures\Pirouette`, and to the **Screenshots** page of the window, which can show just the full screens, windows or areas. Under **Settings > Screenshots** you can change the keys and the folder, switch from PNG to smaller JPG files, turn off Auto-copy, include the mouse cursor, or turn it all off, which frees the keys for other apps.
 
 ## Deleted isn't gone yet
 
