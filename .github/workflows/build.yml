@@ -21,6 +21,7 @@ concurrency:
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 30 # takes about 7, or 20 without the cache
     permissions:
       contents: write # to publish releases
     steps:

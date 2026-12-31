@@ -605,7 +605,11 @@ mod tests {
                     WM_HOTKEY => "windows",
                     WM_HEARD if msg.lParam.0 == 1 => "hook",
                     WM_HEARD => "raw input",
-                    _ => continue,
+                    _ => {
+                        // WM_PAINT comes back until it's dealt with.
+                        unsafe { DispatchMessageW(&msg) };
+                        continue;
+                    }
                 };
                 ways.push(way);
                 presses += h.is_new(msg.wParam.0 as i32, msg.time) as usize;
