@@ -3880,8 +3880,11 @@ dependencies = [
  "async-channel 2.5.0",
  "gpui",
  "image",
+ "lyon",
  "pirouette-core",
  "pirouette-media",
+ "tiny-skia",
+ "ttf-parser 0.25.1",
  "windows 0.62.2",
 ]
 

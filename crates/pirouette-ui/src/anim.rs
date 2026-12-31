@@ -100,6 +100,12 @@ impl Tween {
         Self { ease: smooth_step, ..Self::at(v) }
     }
 
+    /// At rest on `v`, and moving like a sheet that's pulled from then on: quick
+    /// at first, with a long settle.
+    pub fn sheet(v: f32) -> Self {
+        Self { ease: |t| cubic_bezier(0.32, 0.72, 0.0, 1.0, t), ..Self::at(v) }
+    }
+
     pub fn new(from: f32, to: f32, dur: Duration, now: Instant) -> Self {
         Self { from, to, started: now, dur, ease: ease_out }
     }

@@ -17,6 +17,7 @@ use image::{Frame, RgbaImage};
 
 use crate::backend::{self, Bgra, CompressJob, PreviewHandle, Rgba};
 use crate::editor::Plan;
+use crate::ink::Mark;
 use crate::msg::{Finished, Msg, SaveKind};
 use crate::platform;
 use crate::squeeze;
@@ -379,15 +380,17 @@ pub fn save_trim(tx: &Tx, ver: u64, kind: SaveKind, path: PathBuf, range: TrimRa
                 let saved = backend::trim(&path, &out, range, &levels);
                 saved.map(|_| out).map_err(|e| format!("Couldn't save: {e}"))
             }
-            _ => replace_original(&path, range, &levels),
+            _ => replace_original(&path, |out| backend::trim(&path, out, range, &levels).map(|_| ())),
         };
         let _ = tx.send(Msg::EditorSaved { ver, kind, result });
     });
 }
 
-fn replace_original(path: &Path, range: TrimRange, levels: &Levels) -> Result<PathBuf, String> {
+/// Write a new version of a file next to it, and then put it in its place. The
+/// old one goes to the Recycle Bin.
+fn replace_original(path: &Path, write: impl FnOnce(&Path) -> Result<(), String>) -> Result<PathBuf, String> {
     let tmp = backend::temp_path(path);
-    if let Err(e) = backend::trim(path, &tmp, range, levels) {
+    if let Err(e) = write(&tmp) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("Couldn't save: {e}"));
     }
@@ -395,9 +398,35 @@ fn replace_original(path: &Path, range: TrimRange, levels: &Levels) -> Result<Pa
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("Couldn't remove the original: {e}"));
     }
-    std::fs::rename(&tmp, path)
-        .map_err(|e| format!("The new clip is at {} ({e})", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("The new one is at {} ({e})", tmp.display()))?;
     Ok(path.to_path_buf())
+}
+
+// ----------------------------------------------------- drawing on a picture
+
+pub fn fit_picture(tx: &Tx, ver: u64, path: PathBuf, size: (u32, u32)) {
+    spawn(tx, "picture", move |tx| {
+        let picture = backend::fitted_picture(&path, size);
+        let result = picture.and_then(|p| to_image(p).ok_or_else(|| "it's empty".into()));
+        let _ = tx.send(Msg::Picture { ver, result });
+    });
+}
+
+/// Next to the original ("<stem> (edited).png"), or in its place.
+pub fn save_drawing(tx: &Tx, ver: u64, kind: SaveKind, path: PathBuf, marks: Vec<Arc<Mark>>) {
+    spawn(tx, "save", move |tx| {
+        let write = |out: &Path| backend::save_drawing(&path, out, &marks);
+        let result = if kind == SaveKind::Copy {
+            let out = backend::unused_copy_path(&path, "edited");
+            write(&out).map(|_| out.clone()).map_err(|e| {
+                let _ = std::fs::remove_file(&out);
+                format!("Couldn't save: {e}")
+            })
+        } else {
+            replace_original(&path, write)
+        };
+        let _ = tx.send(Msg::DrawingSaved { ver, kind, result });
+    });
 }
 
 /// Trim to a scratch file, then run the compress flow on it. Progress and

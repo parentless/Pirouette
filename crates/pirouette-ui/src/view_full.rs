@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Bounds, Context, CursorStyle, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    AnyElement, Bounds, Context, CursorStyle, FontWeight, MouseButton, MouseDownEvent, Pixels, Point,
     Window, canvas, div, linear_color_stop, linear_gradient, px, relative,
 };
 
@@ -184,11 +184,8 @@ impl PirouetteApp {
             .left_0()
             .right_0()
             .bottom_0()
-            // Keeps clicks from the picture, and with that from the window's
-            // own handlers.
+            // Keeps clicks from the picture.
             .occlude()
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.on_move(ev, cx)))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| this.on_up(cx)))
             .cursor(CursorStyle::Arrow)
             .flex()
             .items_center()

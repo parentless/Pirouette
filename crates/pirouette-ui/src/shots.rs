@@ -10,7 +10,7 @@ use pirouette_core::shots::{Kind, kind};
 use crate::app::{PirouetteApp, Tab};
 use crate::backend;
 use crate::jobs;
-use crate::library::{self, Cell};
+use crate::library;
 use crate::msg::Msg;
 use crate::platform;
 
@@ -23,8 +23,6 @@ pub struct Page {
     pub found: Vec<ClipInfo>,
     /// Those the filter and the search leave.
     pub visible: Vec<usize>,
-    /// Those, and deleted ones that are still shown.
-    pub cells: Vec<Cell>,
     /// What they're of, for the sidebar, and which one is picked there.
     pub games: Vec<(String, usize)>,
     pub game: String,
@@ -49,7 +47,6 @@ impl Default for Page {
         Self {
             found: Vec::new(),
             visible: Vec::new(),
-            cells: Vec::new(),
             games: Vec::new(),
             game: library::ALL.into(),
             kind: None,
@@ -90,15 +87,12 @@ impl PirouetteApp {
     /// screenshots (`Tab::Shots`). It stays with the game that's picked, if
     /// there's any of it on the other side.
     pub fn show_side(&mut self, side: Tab, cx: &mut Context<Self>) {
-        if self.editor.as_ref().is_some_and(|e| e.busy.is_some()) {
-            return; // saving
-        }
-        let elsewhere = self.tab != side || self.editor.is_some();
-        if self.editor.is_some() {
-            self.close_editor(cx);
+        let elsewhere = self.tab != side || self.editing();
+        if !self.leave_editor(cx) {
+            return;
         }
         self.close_menu(false, cx);
-        self.close_tray(cx);
+        self.close_drawer(cx);
         self.go_hover.clear();
         if self.side != side {
             let (games, from, to) = match side {
@@ -174,7 +168,7 @@ impl PirouetteApp {
             if !self.bin.open {
                 self.unpick_deleted();
             }
-            self.shots.reveal = self.picked_cell(Tab::Shots);
+            self.shots.reveal = self.shots.focused_pos();
             changed = true;
         }
         changed
@@ -184,7 +178,7 @@ impl PirouetteApp {
         let (page, query) = (&mut self.shots, &self.query);
         let found = library::visible(&page.found, &page.game, query);
         page.visible = found.into_iter().filter(|&i| page.is_kind(&page.found[i])).collect();
-        self.weave();
+        self.fill_drawer();
     }
 
     pub fn set_shot_kind(&mut self, kind: Option<Kind>, cx: &mut Context<Self>) {
@@ -201,10 +195,10 @@ impl PirouetteApp {
     }
 
     pub fn move_in_shots(&mut self, dx: i32, dy: i32, cx: &mut Context<Self>) {
-        let cells = self.shots.cells.len();
-        if let Some(pos) = library::move_focus(self.picked_cell(Tab::Shots), cells, self.cols, dx, dy) {
-            self.shots.reveal = Some(pos);
-            self.pick_cell(Tab::Shots, pos);
+        let page = &mut self.shots;
+        if let Some(pos) = library::move_focus(page.focused_pos(), page.visible.len(), self.cols, dx, dy) {
+            page.reveal = Some(pos);
+            page.selected = page.shown_path(pos);
             cx.notify();
         }
     }

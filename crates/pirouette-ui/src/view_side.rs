@@ -1,5 +1,5 @@
 //! The sidebar: brand, search, the switch between clips and screenshots, games
-//! with their sliding highlight, the recorder's status, Settings and the bin.
+//! with their sliding highlight, the recorder's status and Settings.
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
@@ -92,17 +92,14 @@ impl PirouetteApp {
     }
 
     fn pick_filter(&mut self, row: usize, name: &str, cx: &mut Context<Self>) {
-        if self.editor.as_ref().is_some_and(|e| e.busy.is_some()) {
-            return; // saving
+        let elsewhere = self.tab != self.side || self.editing();
+        let same = self.side_games().1 == name;
+        if !self.leave_editor(cx) {
+            return;
         }
         self.go_hover.clear();
-        let elsewhere = self.tab != self.side || self.editor.is_some();
-        let same = self.side_games().1 == name;
-        if self.editor.is_some() {
-            self.close_editor(cx);
-        }
         self.close_menu(false, cx);
-        self.close_tray(cx);
+        self.close_drawer(cx);
         self.tab = self.side;
         if elsewhere || !same {
             self.slide_pill(row);
@@ -166,7 +163,7 @@ impl PirouetteApp {
         let narrow = self.narrow;
         self.search.update(cx, |s, _| s.narrow = narrow);
         let now = Instant::now();
-        let on_page = self.tab == Tab::Settings && self.editor.is_none();
+        let on_page = self.tab == Tab::Settings && !self.editing();
 
         // Highlight positions. Anything but a click (a game vanishing) jumps.
         let row = self.filter_row();
@@ -231,8 +228,7 @@ impl PirouetteApp {
         // Settings has a highlight of its own, which only fades.
         let settings = div()
             .relative()
-            .flex_1()
-            .min_w_0()
+            .flex_none()
             .child(
                 div()
                     .absolute()
@@ -246,9 +242,6 @@ impl PirouetteApp {
                 nav_row("set-row", Icon::Gear, "Settings".into(), on_page, narrow)
                     .on_click(cx.listener(|this, _, _, cx| this.show_settings(cx))),
             );
-        let bin = self.render_bin(narrow, cx);
-        let last = div().flex_none().flex().gap(px(2.));
-        let last = if narrow { last.flex_col().child(bin).child(settings.flex_none()) } else { last.child(settings).child(bin) };
 
         div()
             .flex_none()
@@ -264,7 +257,7 @@ impl PirouetteApp {
             .children(switch)
             .child(div().id("nav-scroll").flex_1().min_h_0().overflow_y_scroll().child(nav))
             .child(self.render_status(cx))
-            .child(last)
+            .child(settings)
     }
 
     /// (recording, text, sound that isn't recorded)

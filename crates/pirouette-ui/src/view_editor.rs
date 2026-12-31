@@ -607,6 +607,13 @@ impl PirouetteApp {
             .into_any_element()
     }
 
+    /// What's open, as much of it as fits next to the footer's buttons.
+    pub fn foot_name(&self, name: String, cx: &gpui::App) -> gpui::Div {
+        const BUTTONS: f32 = 300.0;
+        let room = (self.main_w - BUTTONS).max(40.0);
+        div().flex_1().min_w_0().overflow_hidden().child(widgets::shorten(name, room, cx))
+    }
+
     /// The clip's name and Cancel / Save as copy / Save.
     pub fn render_editor_footer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let go = self.go_value("ed-save", window);
@@ -625,7 +632,7 @@ impl PirouetteApp {
                 .on_click(cx.listener(|this, _, _, cx| this.editor_save(SaveKind::Replace, cx)));
         }
         foot()
-            .child(div().flex_1().min_w_0().truncate().child(name))
+            .child(self.foot_name(name, cx))
             .child(cancel.when(busy.is_none(), |d| d.on_click(cx.listener(|this, _, _, cx| this.close_editor(cx)))))
             .child(copy)
             .child(save)

@@ -139,7 +139,7 @@ pub(crate) fn is_clip(path: &Path) -> bool {
 }
 
 /// The order they're listed in, newest first.
-pub fn newest_first(a: &ClipInfo, b: &ClipInfo) -> std::cmp::Ordering {
+fn newest_first(a: &ClipInfo, b: &ClipInfo) -> std::cmp::Ordering {
     sort_key(b).cmp(&sort_key(a)).then_with(|| b.file_name.cmp(&a.file_name))
 }
 

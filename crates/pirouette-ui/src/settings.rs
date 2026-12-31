@@ -199,14 +199,11 @@ pub fn start_saver(tx: &Tx) -> Sender<Vec<(&'static str, String)>> {
 
 impl PirouetteApp {
     pub fn show_settings(&mut self, cx: &mut Context<Self>) {
-        if self.editor.as_ref().is_some_and(|e| e.busy.is_some()) {
-            return; // saving
-        }
-        if self.editor.is_some() {
-            self.close_editor(cx);
+        if !self.leave_editor(cx) {
+            return;
         }
         self.close_menu(false, cx);
-        self.close_tray(cx);
+        self.close_drawer(cx);
         self.go_hover.clear();
         self.tab = Tab::Settings;
         self.ask_devices();
@@ -244,7 +241,7 @@ impl PirouetteApp {
             self.config = new;
             self.slides.clear();
             self.unpick_deleted();
-            self.weave();
+            self.fill_drawer();
         }
     }
 
@@ -282,11 +279,6 @@ impl PirouetteApp {
             *v = on;
         }
         self.save(vec![(key, on.to_string())]);
-        if key == "show_deleted" {
-            self.unpick_deleted();
-            self.bin.mixed_at = Some(Instant::now());
-            self.weave();
-        }
         self.ask_running();
         cx.notify();
     }
@@ -491,7 +483,7 @@ impl PirouetteApp {
     }
 
     pub fn on_apps(&mut self, apps: Vec<String>, cx: &mut Context<Self>) {
-        if self.tab != Tab::Settings || self.editor.is_some() {
+        if self.tab != Tab::Settings || self.editing() {
             return;
         }
         if apps.is_empty() {
@@ -504,7 +496,7 @@ impl PirouetteApp {
 
     /// The list of app tracks is on screen and has something in it.
     fn shows_tracks(&self) -> bool {
-        let at_audio = self.tab == Tab::Settings && self.editor.is_none() && self.part == Part::Audio;
+        let at_audio = self.tab == Tab::Settings && !self.editing() && self.part == Part::Audio;
         at_audio && self.config.separate_audio_tracks && !self.config.app_tracks.is_empty()
     }
 

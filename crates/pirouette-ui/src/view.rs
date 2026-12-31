@@ -136,8 +136,9 @@ pub const MENU: [MenuItem; 7] = [
     MenuItem { act: Act::Delete, label: "Delete", icon: Icon::Trash, kbd: "Del", sep_before: true },
 ];
 
-pub const SHOT_MENU: [MenuItem; 4] = [
-    item(Act::Open, "Open", Icon::Full, "↵"),
+pub const SHOT_MENU: [MenuItem; 5] = [
+    item(Act::Edit, "Edit", Icon::Pen, "↵"),
+    item(Act::Open, "Open in default app", Icon::Full, ""),
     item(Act::CopyPicture, "Copy picture", Icon::Copy, "Ctrl C"),
     item(Act::Show, "Show in folder", Icon::Folder, ""),
     MenuItem { act: Act::Delete, label: "Delete", icon: Icon::Trash, kbd: "Del", sep_before: true },
@@ -247,8 +248,6 @@ impl Render for PirouetteApp {
                     window.focus(&this.focus);
                 }
             }))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.on_move(ev, cx)))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| this.on_up(cx)))
             .relative()
             .size_full()
             .flex()
@@ -257,16 +256,19 @@ impl Render for PirouetteApp {
             .text_size(px(13.))
             .line_height(px(18.))
             .when(crate::has_inter(), |d| d.font_family("Inter"))
+            .child(self.follow_pointer(cx))
             // Holds the keyboard focus; its keys bubble up to `on_key`.
             .child(div().absolute().size_0().track_focus(&self.focus));
         if let Some(full) = self.render_full(cx) {
             return root.child(full).children(self.render_toast(cx)).into_any_element();
         }
 
-        let settings = self.editor.is_none() && self.tab == Tab::Settings;
+        let settings = !self.editing() && self.tab == Tab::Settings;
         let (body, at_top): (AnyElement, bool) = if self.editor.is_some() {
             let at_top = self.editor_scroll.offset().y >= px(-1.);
             (self.render_editor(window, cx).into_any_element(), at_top)
+        } else if self.markup.is_some() {
+            (self.render_markup(window, cx), true)
         } else if settings {
             // Nothing scrolls into its top strip.
             (self.render_settings(window, cx).into_any_element(), true)
@@ -277,8 +279,13 @@ impl Render for PirouetteApp {
             let at_top = self.clips_at_top();
             (self.render_clips(window, cx).into_any_element(), at_top)
         };
-        let tray = self.render_tray(window, cx);
-        let footer = self.editor.is_some().then(|| self.render_editor_footer(window, cx).into_any_element());
+        let hint = self.hint_space();
+        let deleted = self.render_deleted(window, cx);
+        let footer = if self.markup.is_some() {
+            Some(self.render_markup_footer(window, cx).into_any_element())
+        } else {
+            self.editor.is_some().then(|| self.render_editor_footer(window, cx).into_any_element())
+        };
 
         let main = div()
             .relative()
@@ -302,9 +309,9 @@ impl Render for PirouetteApp {
                         .on_mouse_down(MouseButton::Left, double_click_zooms),
                 )
             })
-            .child(div().relative().flex_1().min_h_0().flex().flex_col().child(body))
+            .child(div().relative().flex_1().min_h_0().flex().flex_col().pb(px(hint)).child(body))
             .children(footer)
-            .children(tray)
+            .children(deleted)
             .child(window_controls(window));
 
         root.child(self.render_sidebar(window, cx))
@@ -321,12 +328,46 @@ impl Render for PirouetteApp {
 }
 
 impl PirouetteApp {
+    /// Hears every move of the pointer and every release, whatever is under it:
+    /// a drag goes on over buttons, menus and the drawer.
+    fn follow_pointer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let app = cx.entity();
+        let listen = move |_, _, window: &mut Window, _: &mut gpui::App| {
+            let on_move = app.clone();
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                if phase.capture() {
+                    on_move.update(cx, |this, cx| this.on_move(ev, cx));
+                }
+            });
+            window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                if phase.capture() && ev.button == MouseButton::Left {
+                    app.update(cx, |this, cx| this.on_up(cx));
+                }
+            });
+        };
+        canvas(|_, _, _| {}, listen).absolute().size_0()
+    }
+
     pub fn on_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
         self.stir(Some(ev.position), cx);
+        if self.bin.pull.is_some() {
+            match ev.pressed_button {
+                Some(MouseButton::Left) => self.pull_drawer(f32::from(ev.position.y), self.drawer_travel(), cx),
+                _ => self.drop_drawer(cx),
+            }
+            return;
+        }
         if self.full.is_some() && ev.pressed_button == Some(MouseButton::Left) {
             if self.editor.as_ref().is_some_and(|e| e.drag.is_some()) {
                 self.full_seek(ev.position.x);
                 cx.notify();
+            }
+            return;
+        }
+        if self.markup.as_ref().is_some_and(|m| m.live.is_some()) {
+            match ev.pressed_button {
+                Some(MouseButton::Left) => self.drag_mark(ev.position, cx),
+                _ => self.drop_mark(cx),
             }
             return;
         }
@@ -347,6 +388,8 @@ impl PirouetteApp {
     }
 
     pub fn on_up(&mut self, cx: &mut Context<Self>) {
+        self.drop_drawer(cx);
+        self.drop_mark(cx);
         if let Some(e) = self.editor.as_mut() {
             if e.drag.is_some() || e.volume_drag.is_some() {
                 e.release();
@@ -386,7 +429,7 @@ impl PirouetteApp {
             return;
         }
         if k == "f" && m.secondary() && self.full.is_none() {
-            if self.editor.as_ref().is_none_or(|e| e.busy.is_none()) {
+            if self.editor.as_ref().is_none_or(|e| e.busy.is_none()) && self.markup.as_ref().is_none_or(|m| m.busy.is_none()) {
                 let focus = self.search.read(cx).focus.clone();
                 window.focus(&focus);
                 self.search.update(cx, |s, cx| s.select_all(cx));
@@ -394,11 +437,14 @@ impl PirouetteApp {
             }
             return;
         }
+        if self.markup.is_some() {
+            return self.markup_key(ev, cx);
+        }
         if self.bin.open {
             if k == "z" && m.secondary() {
                 return self.undo_delete(cx);
             }
-            return self.tray_key(ev, cx);
+            return self.drawer_key(ev, cx);
         }
         if self.editor.is_some() {
             if (k == "f" && !m.secondary()) || (k == "escape" && self.full.is_some()) {
@@ -418,9 +464,6 @@ impl PirouetteApp {
                 self.tab = self.side;
                 cx.notify();
             }
-            return;
-        }
-        if self.deleted_key(ev, cx) {
             return;
         }
         // Everything but Delete acts on the clip the hero shows.
@@ -700,9 +743,8 @@ impl PirouetteApp {
 
     fn render_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = self.toast.as_ref()?;
-        let foot = if self.editor.is_some() { FOOT_H + 12.0 } else { 14.0 };
-        // Not over the cards in the tray.
-        let bottom = foot.max(self.tray_space() + 12.0);
+        // Not over the line about deleted ones either.
+        let bottom = if self.editing() { FOOT_H + 12.0 } else { 14.0 + self.hint_space() };
         let pill = div()
             .min_w_0()
             .flex()
@@ -794,7 +836,7 @@ mod tests {
         assert_eq!(step_menu(0..7, Some(4), -1, not_compress), Some(2));
         assert_eq!(step_menu(0..7, Some(6), 1, not_compress), Some(0));
         assert_eq!(menu_height(&MENU), 5.0 * 32.0 + 2.0 * 45.0 + 11.0 + 10.0);
-        assert_eq!(menu_height(&SHOT_MENU), 4.0 * 32.0 + 11.0 + 10.0);
+        assert_eq!(menu_height(&SHOT_MENU), 5.0 * 32.0 + 11.0 + 10.0);
     }
 
     #[test]

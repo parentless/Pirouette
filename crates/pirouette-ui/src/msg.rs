@@ -72,5 +72,8 @@ pub enum Msg {
     EditorEstimate { ver: u64, plan: Plan, size: u64 },
     /// How loud an audio track is over the whole clip; more may follow.
     EditorPeaks { ver: u64, track: usize, peaks: Arc<Vec<f32>> },
+    /// A screenshot, as large as it's shown while drawing on it.
+    Picture { ver: u64, result: Result<Arc<RenderImage>, String> },
+    DrawingSaved { ver: u64, kind: SaveKind, result: Result<PathBuf, String> },
     EditorSaved { ver: u64, kind: SaveKind, result: Result<PathBuf, String> },
 }

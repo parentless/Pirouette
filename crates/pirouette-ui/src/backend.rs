@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -19,6 +19,7 @@ use pirouette_core::settings::{AudioTrouble, Config, RecorderStatus};
 use pirouette_core::sound::{Action, Levels};
 pub use pirouette_media::{Bgra, CompressJob, Compressed, Playback, Rgba};
 
+use crate::ink::Mark;
 use crate::platform;
 use crate::recorder::{Devices, Hevc, Recorder};
 
@@ -333,6 +334,39 @@ fn small_picture(path: &Path, max_width: u32) -> Result<Rgba, String> {
     }
     let img = img.into_rgba8();
     Ok(Rgba { width: img.width(), height: img.height(), pixels: img.into_raw() })
+}
+
+/// A picture in exactly this size. One that's smaller stays as it is.
+pub fn fitted_picture(path: &Path, (w, h): (u32, u32)) -> Result<Rgba, String> {
+    let mut img = open_picture(path)?;
+    if img.width() > w || img.height() > h {
+        img = img.resize_exact(w, h, image::imageops::FilterType::Triangle);
+    }
+    let img = img.into_rgba8();
+    Ok(Rgba { width: img.width(), height: img.height(), pixels: img.into_raw() })
+}
+
+/// Write the picture with what was drawn on it to `output`, as the kind of file
+/// it was.
+pub fn save_drawing(input: &Path, output: &Path, marks: &[Arc<Mark>]) -> Result<(), String> {
+    let text = |e: image::ImageError| e.to_string();
+    let reader = image::ImageReader::open(input).and_then(|r| r.with_guessed_format()).map_err(|e| e.to_string())?;
+    let jpg = reader.format() == Some(image::ImageFormat::Jpeg);
+    let img = reader.decode().map_err(text)?;
+    let solid = !img.color().has_alpha();
+    let mut img = img.into_rgba8();
+    let (w, h) = img.dimensions();
+    crate::ink::draw(&mut img, w, h, marks);
+    let img = image::DynamicImage::from(img);
+    let img = if solid || jpg { img.into_rgb8().into() } else { img };
+    let mut file = std::io::BufWriter::new(std::fs::File::create(output).map_err(|e| e.to_string())?);
+    if jpg {
+        // As good as the recorder makes them.
+        img.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 93)).map_err(text)?;
+    } else {
+        img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut file)).map_err(text)?;
+    }
+    io::Write::flush(&mut file).map_err(|e| e.to_string())
 }
 
 /// Put a screenshot on the clipboard as a picture, to paste anywhere.

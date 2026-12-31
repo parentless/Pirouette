@@ -8,7 +8,7 @@ use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, ShapedLine, SharedString, Style, TextRun, UTF16Selection,
-    UnderlineStyle, Window, div, fill, point, px, relative, size,
+    UnderlineStyle, Window, canvas, div, fill, point, px, relative, size,
 };
 
 use crate::gfx;
@@ -31,6 +31,8 @@ pub struct TextField {
     line: Option<ShapedLine>,
     bounds: Option<Bounds<Pixels>>,
     scroll: Pixels,
+    /// Only takes the keys. What it says is shown by someone else.
+    bare: bool,
 }
 
 /// Enter was pressed.
@@ -59,7 +61,16 @@ impl TextField {
             line: None,
             bounds: None,
             scroll: px(0.),
+            bare: false,
         }
+    }
+
+    pub fn bare(back: FocusHandle, cx: &mut Context<Self>) -> Self {
+        Self { bare: true, ..Self::new("", None, back, cx) }
+    }
+
+    pub fn selected(&self) -> Range<usize> {
+        self.sel.clone()
     }
 
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -76,7 +87,7 @@ impl TextField {
         cx.notify();
     }
 
-    fn cursor(&self) -> usize {
+    pub fn cursor(&self) -> usize {
         if self.reversed { self.sel.start } else { self.sel.end }
     }
 
@@ -88,7 +99,7 @@ impl TextField {
         self.text[at..].chars().next().map_or(at, |c| at + c.len_utf8())
     }
 
-    fn move_to(&mut self, at: usize, extend: bool, cx: &mut Context<Self>) {
+    pub fn move_to(&mut self, at: usize, extend: bool, cx: &mut Context<Self>) {
         if extend {
             let anchor = if self.reversed { self.sel.end } else { self.sel.start };
             self.reversed = at < anchor;
@@ -255,6 +266,9 @@ impl EntityInputHandler for TextField {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.bare {
+            return Some(bounds);
+        }
         let line = self.line.as_ref()?;
         let r = self.range_utf8(&range);
         Some(Bounds::from_corners(
@@ -406,6 +420,12 @@ impl Element for Line {
 
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.bare {
+            let (field, focus) = (cx.entity(), self.focus.clone());
+            let keys = canvas(|_, _, _| {}, move |b, _, window, cx| window.handle_input(&focus, ElementInputHandler::new(b, field), cx));
+            let bare = div().id("field").size_full().track_focus(&self.focus).on_key_down(cx.listener(Self::on_key));
+            return bare.child(keys.size_full());
+        }
         let focused = self.focus.is_focused(window);
         div()
             .id("field")

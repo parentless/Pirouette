@@ -20,6 +20,7 @@ use crate::anim::Tween;
 use crate::backend;
 use crate::bin;
 use crate::editor::Editor;
+use crate::markup::{Brush, Markup};
 use crate::gfx;
 use crate::hero::HeroState;
 use crate::icons::Icon;
@@ -132,8 +133,6 @@ pub struct PirouetteApp {
     pub filter: String,
     pub games: Vec<(String, usize)>,
     pub visible: Vec<usize>,
-    /// Those, and deleted ones that are still shown.
-    pub cells: Vec<library::Cell>,
     pub thumbs: HashMap<PathBuf, Thumb>,
     pub thumb_order: VecDeque<PathBuf>,
     pub pool: Arc<ThumbPool>,
@@ -143,12 +142,15 @@ pub struct PirouetteApp {
     pub fresh: HashMap<PathBuf, Instant>,
     pub jobs: HashMap<PathBuf, JobUi>,
     /// Editor saves still running.
-    saving: usize,
+    pub saving: usize,
     pub menu: Option<Menu>,
     pub toast: Option<Toast>,
     /// The card about missing sound is open; the number restarts its motion.
     pub help: Option<u64>,
     pub editor: Option<Editor>,
+    /// A screenshot that's being drawn on, and with what.
+    pub markup: Option<Markup>,
+    pub brush: Brush,
     /// The editor's clip fills the screen.
     pub full: Option<Full>,
     pub list: ListState,
@@ -273,7 +275,6 @@ impl PirouetteApp {
             filter: library::ALL.into(),
             games: Vec::new(),
             visible: Vec::new(),
-            cells: Vec::new(),
             thumbs: HashMap::new(),
             thumb_order: VecDeque::new(),
             pool,
@@ -287,6 +288,8 @@ impl PirouetteApp {
             toast: None,
             help: None,
             editor: None,
+            markup: None,
+            brush: Brush::default(),
             full: None,
             list: ListState::new(0, ListAlignment::Top, px(300.)),
             list_shape: None,
@@ -381,7 +384,7 @@ impl PirouetteApp {
     }
 
     /// Demo only: jump straight to a screen so it can be screenshotted
-    /// (`PIROUETTE_DEMO_STATE=settings|video|performance|app|colour|menu|editor|trim|play|best|compress|search|deleted|mixed|shots|shotmenu|shotsettings|hero`).
+    /// (`PIROUETTE_DEMO_STATE=settings|video|performance|app|colour|menu|editor|trim|play|best|compress|search|deleted|draw|shots|shotmenu|shotsettings|hero`).
     fn demo_state(&mut self, cx: &mut Context<Self>) {
         let Ok(state) = std::env::var("PIROUETTE_DEMO_STATE") else { return };
         cx.spawn(async move |this, cx| {
@@ -425,6 +428,10 @@ impl PirouetteApp {
                         app.show_part(Part::Audio, cx);
                     }
                     ("shots", _) => app.show_side(Tab::Shots, cx),
+                    ("draw", _) => {
+                        app.show_side(Tab::Shots, cx);
+                        app.demo_markup(cx);
+                    }
                     ("shotmenu", _) => {
                         app.show_side(Tab::Shots, cx);
                         let Some(p) = app.shots.found.get(2).map(|s| s.path.clone()) else { return };
@@ -482,10 +489,6 @@ impl PirouetteApp {
                     ("compress", Some(p)) => app.compress_clip(&p, cx),
                     ("search", _) => app.search.update(cx, |s, cx| s.set_text("val", cx)),
                     ("deleted", _) => app.demo_deleted(cx),
-                    ("mixed", _) => {
-                        app.toggle_setting("show_deleted", cx);
-                        app.pick_cell(Tab::Clips, 5);
-                    }
                     ("undo", Some(p)) => app.run_act(Act::Delete, p, cx),
                     ("help", _) => app.toggle_help(cx),
                     ("hero", _) => app.selected = app.clips.get(2).map(|c| c.path.clone()),
@@ -495,6 +498,30 @@ impl PirouetteApp {
             });
         })
         .detach();
+    }
+
+    /// A screenshot with something of everything drawn on it.
+    fn demo_markup(&mut self, cx: &mut Context<Self>) {
+        use crate::ink::{Kind, Mark};
+        use crate::markup::COLORS;
+        let at = std::env::var("PIROUETTE_DEMO_SHOT").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+        let Some(p) = self.shots.found.get(at).map(|s| s.path.clone()) else { return };
+        self.open_markup(&p, cx);
+        let Some(m) = self.markup.as_mut() else { return };
+        let (w, h) = m.size();
+        let k = w / 1920.0;
+        let at = |x: f32, y: f32| (x * w, y * h);
+        let loop_at = |i: i32| {
+            let a = i as f32 * 0.17 - 2.0;
+            at(0.735 + a.cos() * (0.075 + i as f32 * 0.0002), 0.33 + a.sin() * (0.12 + i as f32 * 0.0004))
+        };
+        let mark = |kind, color: usize, size: f32| std::sync::Arc::new(Mark { kind, color: COLORS[color], size: size * k });
+        m.change(vec![
+            mark(Kind::Pen((0..40).map(loop_at).collect()), 1, 8.0),
+            mark(Kind::Arrow(at(0.50, 0.56), at(0.64, 0.42)), 0, 10.0),
+            mark(Kind::Text(at(0.27, 0.60), "he was right here".into()), 4, 52.0),
+            mark(Kind::Box(at(0.018, 0.845), at(0.229, 0.955)), 2, 7.0),
+        ]);
     }
 
     fn demo_pick(&mut self, pick: Pick, cx: &mut Context<Self>) {
@@ -507,7 +534,7 @@ impl PirouetteApp {
 
     /// What was deleted, with the second one selected.
     fn demo_deleted(&mut self, cx: &mut Context<Self>) {
-        self.open_tray(cx);
+        self.open_drawer(cx);
         self.bin.selected = self.bin.shown_path(1);
         match std::env::var("PIROUETTE_DEMO_ASK").as_deref() {
             Ok("one") => self.bin.ask = self.bin.selected.clone().map(bin::Ask::One),
@@ -530,7 +557,8 @@ impl PirouetteApp {
     /// The keyboard is in a text field.
     pub fn typing(&self, window: &Window, cx: &gpui::App) -> bool {
         let own = self.color.iter().flat_map(|p| &p.fields);
-        [&self.search, &self.track_field].into_iter().chain(own).any(|f| f.read(cx).focus.is_focused(window))
+        let words = self.markup.iter().flat_map(|m| &m.typing).map(|t| &t.field);
+        [&self.search, &self.track_field].into_iter().chain(own).chain(words).any(|f| f.read(cx).focus.is_focused(window))
     }
 
     pub fn add_typed_track(&mut self, cx: &mut Context<Self>) {
@@ -590,7 +618,7 @@ impl PirouetteApp {
         if a_while || self.bin.is_stale() {
             self.look_in_bin();
         }
-        if a_while && (self.bin.open || self.config.show_deleted) {
+        if a_while && self.bin.open {
             cx.notify(); // "5 min ago" is 6 by now
         }
         self.ask_running();
@@ -747,6 +775,8 @@ impl PirouetteApp {
                 }
             }
             Msg::EditorSaved { ver, kind, result } => self.saved(ver, kind, result, cx),
+            Msg::Picture { ver, result } => return self.on_picture(ver, result, cx),
+            Msg::DrawingSaved { ver, kind, result } => self.markup_saved(ver, kind, result, cx),
         }
         true
     }
@@ -809,20 +839,18 @@ impl PirouetteApp {
     pub fn refilter(&mut self) {
         self.visible = library::visible(&self.clips, &self.filter, &self.query);
         self.filter_shots();
-        self.filter_bin();
     }
 
     fn apply_query(&mut self, query: String, cx: &mut Context<Self>) {
         self.query = query;
-        if self.editor.as_ref().is_none_or(|e| e.busy.is_none()) {
-            self.close_editor(cx);
+        if self.leave_editor(cx) {
             // The clips or the screenshots, and what was deleted of them.
             self.tab = self.side;
         }
         self.close_menu(false, cx);
         self.refilter();
         self.bin.ask = None;
-        self.bin.scroll.set_offset(Default::default());
+        self.bin.scroll = Default::default();
         self.shots.shape = None;
         // No motion for typing, and back to the top.
         self.entrance.epoch_at = None;
@@ -854,8 +882,8 @@ impl PirouetteApp {
     }
 
     pub fn move_focus(&mut self, dx: i32, dy: i32, cx: &mut Context<Self>) {
-        if let Some(pos) = library::move_focus(self.picked_cell(Tab::Clips), self.cells.len(), self.cols, dx, dy) {
-            self.pick_cell(Tab::Clips, pos);
+        if let Some(pos) = library::move_focus(self.focused_pos(), self.visible.len(), self.cols, dx, dy) {
+            self.selected = Some(self.clips[self.visible[pos]].path.clone());
             self.reveal = Some(false);
             self.hero.next_dur = Some(Duration::from_millis(120));
             cx.notify();
@@ -1045,6 +1073,7 @@ impl PirouetteApp {
         self.select(path.clone());
         match act {
             Act::Play => self.play(&path, cx),
+            Act::Edit if self.tab == Tab::Shots => self.open_markup(&path, cx),
             Act::Edit => self.open_editor(&path, cx),
             Act::Show => {
                 if let Err(e) = platform::reveal(&path) {
@@ -1223,7 +1252,7 @@ impl PirouetteApp {
         }
         let ver = self.next_id();
         self.close_menu(false, cx);
-        self.close_tray(cx);
+        self.close_drawer(cx);
         self.go_hover.clear();
         self.editor_scroll.set_offset(Default::default());
         self.editor = Some(Editor::open(&self.tx, ver, clip, self.config.full_quality_playback));
@@ -1329,14 +1358,7 @@ impl PirouetteApp {
                 self.rescan();
                 match kind {
                     SaveKind::Copy => self.say(format!("Saved as “{name}” · added to Clips"), false, cx),
-                    _ => {
-                        let tail = if platform::HAS_RECYCLE_BIN {
-                            "the original is in the Recycle Bin"
-                        } else {
-                            "replaced the original"
-                        };
-                        self.say(format!("Clip saved · {tail}"), false, cx)
-                    }
+                    _ => self.say_replaced("Clip", cx),
                 }
             }
             Err(e) => {
@@ -1346,6 +1368,12 @@ impl PirouetteApp {
                 self.say(e, true, cx);
             }
         }
+    }
+
+    /// `what` was saved over the one it was made from.
+    pub fn say_replaced(&mut self, what: &str, cx: &mut Context<Self>) {
+        let tail = if platform::HAS_RECYCLE_BIN { "the original is in the Recycle Bin" } else { "replaced the original" };
+        self.say(format!("{what} saved · {tail}"), false, cx);
     }
 
     // ------------------------------------------------------------- updates
@@ -1367,10 +1395,11 @@ impl PirouetteApp {
         cx.notify();
     }
 
-    /// A compression or a save is running. Saves are counted here because the
-    /// editor can be closed while one is still going.
+    /// A compression or a save is running, or there's a drawing that isn't
+    /// saved. Saves are counted here because the editor can be closed while one
+    /// is still going.
     pub fn working(&self) -> bool {
-        !self.jobs.is_empty() || self.saving > 0
+        !self.jobs.is_empty() || self.saving > 0 || self.markup.as_ref().is_some_and(|m| m.can_undo())
     }
 
     /// Restart into an installed update. Restarting would cut off a compression

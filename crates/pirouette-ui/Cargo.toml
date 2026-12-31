@@ -13,6 +13,10 @@ pirouette-core = { path = "../pirouette-core" }
 pirouette-media = { path = "../pirouette-media" }
 async-channel = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# Drawing on screenshots. GPUI brings all three along anyway.
+lyon = { version = "1", default-features = false }
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+ttf-parser = "0.25"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
