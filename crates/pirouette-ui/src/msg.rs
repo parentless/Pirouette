@@ -36,10 +36,10 @@ pub enum Msg {
     Shots { folder: PathBuf, shots: Vec<ClipInfo> },
     /// What's in the Recycle Bin.
     Bin { ver: u64, bin: Bin },
-    /// A clip or screenshot was deleted. With `undo` it's in the Recycle Bin.
-    Trashed { undo: Option<Box<Deleted>> },
-    /// A clip or screenshot is back from the Recycle Bin (or why not).
-    Restored(Result<PathBuf, String>),
+    /// Clips or screenshots were deleted. Those in `undo` are in the Recycle Bin.
+    Trashed { paths: HashSet<PathBuf>, undo: Vec<Deleted>, errors: Vec<String> },
+    /// Clips or screenshots are back from the Recycle Bin (or why not).
+    Restored(Vec<Result<PathBuf, String>>),
     Status(Option<RecorderStatus>),
     UpdateChecked(Result<Option<String>, String>),
     UpdateInstalled(Result<PathBuf, String>),

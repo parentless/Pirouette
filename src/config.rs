@@ -173,6 +173,9 @@ pub struct Config {
     pub shot_copy: bool,
     pub shot_format: ShotFormat,
     pub shot_folder: String,
+    /// Play the sound for clips when a screenshot is taken. Unless it's set, it's
+    /// as for clips, which is how it was before this could be set.
+    pub shot_sound: bool,
     /// Show a notification when a screenshot is saved.
     pub shot_notifications: bool,
 }
@@ -244,6 +247,7 @@ impl Default for Config {
             shot_resize: true,
             shot_cursor: false,
             shot_copy: true,
+            shot_sound: true,
             shot_format: ShotFormat::Png,
             shot_folder: path::join(&pictures, "Pirouette"),
             shot_notifications: true,
@@ -390,9 +394,13 @@ impl Config {
                     set(&mut self.shot_format, text().and_then(|t| ShotFormat::ALL.into_iter().find(|v| v.name() == t)))
                 }
                 "shot_folder" => set(&mut self.shot_folder, text().filter(|t| !t.is_empty())),
+                "shot_sound" => set(&mut self.shot_sound, flag()),
                 "shot_notifications" => set(&mut self.shot_notifications, flag()),
                 _ => {}
             }
+        }
+        if !text.lines().any(|line| line.trim_start().starts_with("shot_sound")) {
+            self.shot_sound = self.save_sound;
         }
     }
 
@@ -459,6 +467,7 @@ impl Config {
         line("shot_copy", self.shot_copy.to_string());
         line("shot_format", s(self.shot_format.name()));
         line("shot_folder", s(&self.shot_folder));
+        line("shot_sound", self.shot_sound.to_string());
         line("shot_notifications", self.shot_notifications.to_string());
         out
     }
@@ -615,7 +624,7 @@ mod tests {
         (cfg.video_format, cfg.steady_bitrate, cfg.replay_memory_mb) = (Codec::Hevc, true, 900);
         (cfg.only_in_games, cfg.tight_buffer, cfg.less_video_memory, cfg.log_memory) = (true, true, true, true);
         (cfg.full_quality_playback, cfg.admin_games) = (true, true);
-        (cfg.shot_pick_modifiers, cfg.shot_window_key, cfg.shot_copy) = (4, 0x2c, false);
+        (cfg.shot_pick_modifiers, cfg.shot_window_key, cfg.shot_copy, cfg.shot_sound) = (4, 0x2c, false, false);
         (cfg.shot_format, cfg.shot_folder) = (ShotFormat::Jpg, r"D:\My shots".into());
         (cfg.separate_audio_tracks, cfg.detect_apps) = (false, false);
         cfg.app_tracks = vec!["Discord: discord.exe".into(), r#"Odd "name": a.exe, b.exe"#.into()];
@@ -721,7 +730,7 @@ fps = nope
         }
         let mut c = base.clone();
         c.theme = Theme::Dark;
-        (c.shot_cursor, c.screenshots) = (true, false);
+        (c.shot_cursor, c.screenshots, c.shot_sound) = (true, false, false);
         assert!(!base.capture_settings_differ(&c));
     }
 
@@ -819,7 +828,9 @@ fps = nope
         cfg.replay_seconds = 120;
         (cfg.only_in_games, cfg.less_video_memory, cfg.log_memory, cfg.full_quality_playback) = (true, true, true, true);
         (cfg.shot_format, cfg.shot_cursor, cfg.shot_pick_key, cfg.admin_games) = (ShotFormat::Jpg, true, 0x2c, true);
+        (cfg.save_sound, cfg.shot_sound) = (false, true);
         let window = in_window(&cfg);
+        assert_eq!((window.save_sound, window.shot_sound), (false, true));
         assert!(window.admin_games);
         assert_eq!((window.shot_format.as_str(), window.shot_cursor, window.shot_pick_key), ("jpg", true, 0x2c));
         assert!(window.only_in_games && window.less_video_memory && window.log_memory && window.full_quality_playback && !window.tight_buffer);

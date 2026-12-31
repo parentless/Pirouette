@@ -11,7 +11,6 @@ use crate::app::{PirouetteApp, Tab};
 use crate::backend;
 use crate::jobs;
 use crate::library;
-use crate::msg::Msg;
 use crate::platform;
 
 /// The filter over the pictures.
@@ -94,6 +93,7 @@ impl PirouetteApp {
         self.close_menu(false, cx);
         self.close_drawer(cx);
         self.go_hover.clear();
+        self.ungroup();
         if self.side != side {
             let (games, from, to) = match side {
                 Tab::Shots => (&self.shots.games, &self.filter, &mut self.shots.game),
@@ -137,11 +137,12 @@ impl PirouetteApp {
     }
 
     /// Returns false when nothing on screen changed.
-    pub fn on_shots(&mut self, folder: PathBuf, found: Vec<ClipInfo>, cx: &mut Context<Self>) -> bool {
+    pub fn on_shots(&mut self, folder: PathBuf, mut found: Vec<ClipInfo>, cx: &mut Context<Self>) -> bool {
         self.shots.scanning = false;
         if folder != self.config.shot_folder {
             return false;
         }
+        found.retain(|s| !self.is_going(s));
         let page = &mut self.shots;
         let same = |a: &ClipInfo, b: &ClipInfo| a.path == b.path && a.size == b.size && a.modified == b.modified;
         let mut changed = !page.loaded;
@@ -164,6 +165,9 @@ impl PirouetteApp {
         }
         self.shots.loaded = true;
         if let Some(path) = self.shots.pending.take_if(|p| self.shots.found.iter().any(|s| &s.path == p)) {
+            if self.grouped() > 0 {
+                return true; // they're picking several
+            }
             self.shots.selected = Some(path);
             if !self.bin.open {
                 self.unpick_deleted();
@@ -179,6 +183,7 @@ impl PirouetteApp {
         let found = library::visible(&page.found, &page.game, query);
         page.visible = found.into_iter().filter(|&i| page.is_kind(&page.found[i])).collect();
         self.fill_drawer();
+        self.trim_group();
     }
 
     pub fn set_shot_kind(&mut self, kind: Option<Kind>, cx: &mut Context<Self>) {
@@ -186,6 +191,7 @@ impl PirouetteApp {
             return;
         }
         self.shots.kind = kind;
+        self.ungroup();
         self.shots.shape = None;
         self.unpick_deleted();
         self.filter_shots();
@@ -194,11 +200,13 @@ impl PirouetteApp {
         cx.notify();
     }
 
-    pub fn move_in_shots(&mut self, dx: i32, dy: i32, cx: &mut Context<Self>) {
-        let page = &mut self.shots;
-        if let Some(pos) = library::move_focus(page.focused_pos(), page.visible.len(), self.cols, dx, dy) {
-            page.reveal = Some(pos);
-            page.selected = page.shown_path(pos);
+    /// To another one, with `extend` taking all on the way.
+    pub fn move_in_shots(&mut self, dx: i32, dy: i32, extend: bool, cx: &mut Context<Self>) {
+        let page = &self.shots;
+        let pos = library::move_focus(page.focused_pos(), page.visible.len(), self.cols, dx, dy);
+        if let Some((pos, path)) = pos.and_then(|pos| Some((pos, page.shown_path(pos)?))) {
+            if extend { self.reach(&path, false) } else { self.select(path) }
+            self.shots.reveal = Some(pos);
             cx.notify();
         }
     }
@@ -215,22 +223,5 @@ impl PirouetteApp {
             Ok(()) => jobs::toast(tx, "Picture copied to clipboard", false),
             Err(e) => jobs::toast(tx, format!("Couldn't copy it: {e}"), true),
         });
-    }
-
-    pub fn delete_shot(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let pos = self.shots.focused_pos();
-        let folder = self.config.shot_folder.clone();
-        self.trash(path, move |tx| {
-            let shots = backend::scan_shots(&folder);
-            let _ = tx.send(Msg::Shots { folder, shots });
-        });
-        // The card goes away now; the scan confirms.
-        self.shots.found.retain(|s| s.path != path);
-        self.shots.games = backend::games(&self.shots.found);
-        self.drop_thumb(path, cx);
-        self.filter_shots();
-        let last = self.shots.visible.len().saturating_sub(1);
-        self.shots.selected = pos.and_then(|i| self.shots.shown_path(i.min(last)));
-        cx.notify();
     }
 }

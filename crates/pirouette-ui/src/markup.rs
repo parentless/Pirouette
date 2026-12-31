@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{AppContext, Bounds, Context, Entity, Pixels, Point, RenderImage, Subscription, Window};
+use gpui::{
+    AppContext, Bounds, Context, Entity, Pixels, Point, RenderImage, ScrollDelta, ScrollWheelEvent, Subscription, Window,
+};
 use pirouette_core::clips::ClipInfo;
 
 use crate::app::PirouetteApp;
@@ -26,6 +28,10 @@ pub enum Tool {
 
 /// Easy to see on most games, and black and white for the rest.
 pub const COLORS: [u32; 6] = [0xff3b30, 0xffd60a, 0x34c759, 0x0a84ff, 0xffffff, 0x000000];
+/// How much closer than the whole picture one can look, and what a notch of
+/// the wheel does.
+const MOST: f32 = 8.0;
+const NOTCH: f32 = 1.25;
 /// In a picture 1920 wide, and at least in a small one: lines, and letters.
 const LINES: [(f32, f32); 3] = [(4.0, 2.0), (8.0, 3.5), (16.0, 6.0)];
 const LETTERS: [(f32, f32); 3] = [(30.0, 12.0), (48.0, 18.0), (84.0, 30.0)];
@@ -43,6 +49,75 @@ pub struct Brush {
 impl Default for Brush {
     fn default() -> Self {
         Self { tool: Tool::Pen, color: 0, size: 1 }
+    }
+}
+
+/// Which part of the picture is shown, and how large.
+pub struct View {
+    /// 1 shows all of it.
+    pub zoom: f32,
+    /// What's in the middle, as parts of the picture's width and height.
+    middle: (f32, f32),
+    /// Where the pointer was, while it moves the picture.
+    pub grab: Option<Point<Pixels>>,
+    /// The picture's size when all of it is shown, and the place it has.
+    pub whole: (f32, f32),
+    pub room: Rc<Cell<Bounds<Pixels>>>,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self { zoom: 1.0, middle: (0.5, 0.5), grab: None, whole: (1.0, 1.0), room: Rc::default() }
+    }
+}
+
+/// Where a picture `len` long starts in this much room, with `middle` of it in
+/// the middle: never with a gap next to it, unless it's shorter.
+fn start(room: f32, len: f32, middle: f32) -> f32 {
+    if len <= room { (room - len) / 2.0 } else { (room / 2.0 - middle * len).clamp(room - len, 0.0) }
+}
+
+impl View {
+    pub fn size(&self) -> (f32, f32) {
+        (self.whole.0 * self.zoom, self.whole.1 * self.zoom)
+    }
+
+    /// The picture's top left corner in a room this large.
+    pub fn corner(&self, room: (f32, f32)) -> (f32, f32) {
+        let (w, h) = self.size();
+        (start(room.0, w, self.middle.0), start(room.1, h, self.middle.1))
+    }
+
+    fn room(&self) -> (f32, f32) {
+        let size = self.room.get().size;
+        (size.width.into(), size.height.into())
+    }
+
+    fn put_corner(&mut self, (x, y): (f32, f32)) {
+        let ((w, h), room) = (self.size(), self.room());
+        let middle = |room: f32, len: f32, at: f32| {
+            if len <= room { 0.5 } else { (room / 2.0 - at.clamp(room - len, 0.0)) / len }
+        };
+        self.middle = (middle(room.0, w, x), middle(room.1, h, y));
+    }
+
+    /// Closer or further away. What's under the pointer stays there.
+    fn zoom_by(&mut self, by: f32, at: Point<Pixels>) {
+        let (corner, size) = (self.corner(self.room()), self.size());
+        let from = self.room.get().origin;
+        let at = (f32::from(at.x - from.x), f32::from(at.y - from.y));
+        let part = |at: f32, corner: f32, size: f32| ((at - corner) / size.max(1.0)).clamp(0.0, 1.0);
+        let on = (part(at.0, corner.0, size.0), part(at.1, corner.1, size.1));
+        let zoom = (self.zoom * by).clamp(1.0, MOST);
+        // Rounding isn't zoom.
+        self.zoom = if zoom < 1.01 { 1.0 } else { zoom };
+        let size = self.size();
+        self.put_corner((at.0 - on.0 * size.0, at.1 - on.1 * size.1));
+    }
+
+    fn move_by(&mut self, by: Point<Pixels>) {
+        let (x, y) = self.corner(self.room());
+        self.put_corner((x + f32::from(by.x), y + f32::from(by.y)));
     }
 }
 
@@ -75,7 +150,8 @@ pub struct Markup {
     pub busy: Option<SaveKind>,
     /// Whether to throw the drawing away, as they're about to leave.
     pub asking: bool,
-    /// Where the picture is on screen.
+    pub view: View,
+    /// Where the picture is on screen, also the parts that are cut off.
     pub place: Rc<Cell<Bounds<Pixels>>>,
     pub painted: Rc<RefCell<Painted>>,
 }
@@ -169,6 +245,7 @@ impl PirouetteApp {
             typing: None,
             busy: None,
             asking: false,
+            view: View::default(),
             place: Rc::default(),
             painted: Rc::default(),
         });
@@ -216,8 +293,15 @@ impl PirouetteApp {
         self.editor.is_some() || self.markup.is_some()
     }
 
-    /// Have the picture made this large, in the screen's pixels.
-    pub fn fit_picture(&mut self, size: (u32, u32)) {
+    /// Have the picture made for a place this large, in the screen's pixels.
+    /// Closer up, it's one of a few larger sizes, so that turning the wheel
+    /// doesn't make a new one each time.
+    pub fn fit_picture(&mut self, (w, h): (f32, f32)) {
+        let Some(m) = self.markup.as_ref() else { return };
+        let step = 2_f32.powf(m.view.zoom.log2().ceil());
+        let (w, h) = ((w * step).round() as u32, (h * step).round() as u32);
+        // There isn't more to see than that.
+        let size = if w >= m.shot.width || h >= m.shot.height { (m.shot.width, m.shot.height) } else { (w, h) };
         let Some(m) = self.markup.as_mut().filter(|m| !m.loading && m.made_for != size) else { return };
         (m.loading, m.made_for) = (true, size);
         jobs::fit_picture(&self.tx, m.ver, m.shot.path.clone(), size);
@@ -238,6 +322,45 @@ impl PirouetteApp {
             }
         }
         true
+    }
+
+    // ------------------------------------------------------------- looking
+
+    /// The wheel turned over the picture.
+    pub fn zoom_picture(&mut self, ev: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        let Some(m) = self.markup.as_mut().filter(|m| m.live.is_none()) else { return };
+        // Windows makes three lines out of a notch, unless it's told otherwise.
+        let notches = match ev.delta {
+            ScrollDelta::Lines(by) => by.y / 3.0,
+            ScrollDelta::Pixels(by) => f32::from(by.y) / 60.0,
+        };
+        m.view.zoom_by(NOTCH.powf(notches.clamp(-3.0, 3.0)), ev.position);
+        cx.notify();
+    }
+
+    pub fn show_whole(&mut self, cx: &mut Context<Self>) {
+        if let Some(m) = self.markup.as_mut() {
+            m.view.zoom = 1.0;
+            cx.notify();
+        }
+    }
+
+    /// Take hold of the picture to move it, if there's more than fits.
+    pub fn grab_picture(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(m) = self.markup.as_mut().filter(|m| m.view.zoom > 1.0 && m.live.is_none()) {
+            m.view.grab = Some(at);
+            cx.notify();
+        }
+    }
+
+    /// The pointer went here with the picture, or let go of it.
+    pub fn move_picture(&mut self, to: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        let Some(view) = self.markup.as_mut().map(|m| &mut m.view) else { return };
+        if let (Some(from), Some(to)) = (view.grab, to) {
+            view.move_by(to - from);
+        }
+        view.grab = to;
+        cx.notify();
     }
 
     // ------------------------------------------------------------- drawing

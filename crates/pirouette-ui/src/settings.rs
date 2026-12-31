@@ -278,7 +278,12 @@ impl PirouetteApp {
         if let Some(v) = self.config.flag(key) {
             *v = on;
         }
-        self.save(vec![(key, on.to_string())]);
+        let mut changes = vec![(key, on.to_string())];
+        if key == "save_sound" {
+            // Without a setting of its own, screenshots would follow.
+            changes.push(("shot_sound", self.config.shot_sound.to_string()));
+        }
+        self.save(changes);
         self.ask_running();
         cx.notify();
     }

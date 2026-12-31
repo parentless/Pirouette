@@ -19,7 +19,7 @@ use crate::msg::SaveKind;
 use crate::theme::*;
 use crate::view::{FOOT_H, TOP_H, foot};
 use crate::view_side::Tip;
-use crate::widgets::{Look, action};
+use crate::widgets::{Look, Tnum, action};
 
 const PAD: f32 = 26.0;
 /// The tools: a row, the space above and below it, and between two rows.
@@ -113,14 +113,53 @@ impl PirouetteApp {
         let one_row = self.main_w - 2.0 * PAD >= ONE_ROW;
         let tools_h = ABOVE + ROW_H + BELOW + if one_row { 0.0 } else { ROW_GAP + ROW_H };
         let room = (self.main_w - 2.0 * PAD, (self.view_h - TOP_H - tools_h - FOOT_H).max(60.0));
-        let Some(m) = self.markup.as_ref() else { return div().into_any_element() };
+        let Some(m) = self.markup.as_mut() else { return div().into_any_element() };
         let (w, h) = m.size();
-        let zoom = (room.0 / w).min(room.1 / h).min(MAX_ZOOM);
-        let shown = ((w * zoom).max(1.0), (h * zoom).max(1.0));
+        let fit = (room.0 / w).min(room.1 / h).min(MAX_ZOOM);
+        let whole = ((w * fit).max(1.0), (h * fit).max(1.0));
+        m.view.whole = whole;
+        let (zoom, corner, area) = (m.view.zoom, m.view.corner(room), m.view.room.clone());
         let scale = window.scale_factor();
-        self.fit_picture(((shown.0 * scale).round() as u32, (shown.1 * scale).round() as u32));
+        self.fit_picture((whole.0 * scale, whole.1 * scale));
 
-        let picture = self.render_picture(shown, zoom, cx);
+        let picture = self.render_picture(corner, fit * zoom, cx);
+        let grab = |this: &mut Self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>| {
+            // Words that are being typed keep the keyboard.
+            window.prevent_default();
+            this.grab_picture(ev.position, cx);
+        };
+        let picture = div()
+            .id("room")
+            .relative()
+            .flex_none()
+            .h(px(room.1))
+            .overflow_hidden()
+            .child(canvas(move |b, _, _| area.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+            .child(picture)
+            .on_scroll_wheel(cx.listener(|this, ev, _, cx| this.zoom_picture(ev, cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(grab))
+            .on_mouse_down(MouseButton::Middle, cx.listener(grab));
+        let closer = (zoom > 1.0).then(|| {
+            let fit = div()
+                .id("mk-fit")
+                .occlude()
+                .cursor_pointer()
+                .h(px(26.))
+                .px(px(10.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .bg(c(BTN2))
+                .hover(|s| s.bg(c(BTN2_HOVER)))
+                .active(|s| s.bg(c(BTN2_PRESS)))
+                .text_size(px(12.))
+                .child(div().text_color(c(SOFT)).tnum().child(format!("{}%", (zoom * 100.0).round())))
+                .child("Fit")
+                .tooltip(|_, cx| cx.new(|_| Tip::note("Show all of it. Drag with the right button to move around")).into())
+                .on_click(cx.listener(|this, _, _, cx| this.show_whole(cx)));
+            div().absolute().top_0().left_0().right_0().h(px(TOP_H)).flex().items_center().justify_center().child(fit)
+        });
         let tools = self.render_tools(one_row, cx);
         let back = div()
             .id("mk-close")
@@ -148,16 +187,25 @@ impl PirouetteApp {
             .flex()
             .flex_col()
             .px(px(PAD))
+            .relative()
             .child(div().flex_none().h(px(TOP_H)).flex().items_center().child(back))
-            .child(div().flex_none().h(px(room.1)).flex().items_center().justify_center().child(picture))
+            .child(picture)
             .child(tools)
+            .children(closer)
             .into_any_element()
     }
 
-    fn render_picture(&mut self, (w, h): (f32, f32), zoom: f32, cx: &mut Context<Self>) -> AnyElement {
+    /// The picture, from this corner of its room, and `zoom` times its own size.
+    fn render_picture(&mut self, (x, y): (f32, f32), zoom: f32, cx: &mut Context<Self>) -> AnyElement {
         let below = self.marks_below();
         let brush = self.brush;
         let Some(m) = self.markup.as_ref() else { return div().into_any_element() };
+        let (w, h) = m.view.size();
+        let cursor = match brush.tool {
+            _ if m.view.grab.is_some() => CursorStyle::ClosedHand,
+            Tool::Text => CursorStyle::IBeam,
+            _ => CursorStyle::Crosshair,
+        };
         // The small one from the page is there at once.
         let small = || match self.thumbs.get(&m.shot.path).map(|t| &t.state) {
             Some(ThumbState::Ready(img)) => Some(img.clone()),
@@ -229,12 +277,13 @@ impl PirouetteApp {
         });
         div()
             .id("picture")
-            .relative()
-            .flex_none()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
             .w(px(w))
             .h(px(h))
             .bg(c(FIELD))
-            .cursor(if brush.tool == Tool::Text { CursorStyle::IBeam } else { CursorStyle::Crosshair })
+            .cursor(cursor)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
@@ -596,6 +645,68 @@ mod tests {
         assert_eq!(state(cx), (None, true));
         assert_eq!(cx.update(|_, cx| app.read(cx).shots.visible.len()), 1, "what was typed meanwhile");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn wheel_at(cx: &mut VisualTestContext, at: Point<Pixels>, notches: f32) {
+        let delta = gpui::ScrollDelta::Lines(point(0., 3. * notches));
+        cx.simulate_event(gpui::ScrollWheelEvent { position: at, delta, ..Default::default() });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn the_wheel_looks_closer(cx: &mut TestAppContext) {
+        let (app, cx, dir) = open("zoom", cx);
+        edit(&app, cx, &dir.join(PNG));
+        let place = |cx: &mut VisualTestContext| cx.update(|_, cx| app.read(cx).markup.as_ref().unwrap().place.get());
+        let near = |a: Pixels, b: Pixels| (f32::from(a) - f32::from(b)).abs() < 0.6;
+        let whole = place(cx);
+        // All of it is the least there is.
+        wheel_at(cx, whole.center(), -3.0);
+        assert_eq!(place(cx), whole);
+        // What's under the pointer stays there.
+        let at = on(&app, cx, 0.8, 0.25);
+        wheel_at(cx, at, 1.0);
+        wheel_at(cx, at, 2.0);
+        let closer = place(cx);
+        assert!(near(closer.size.width, whole.size.width * 1.25_f32.powi(3)), "{closer:?}");
+        let under = on(&app, cx, 0.8, 0.25);
+        assert!(near(under.x, at.x) && near(under.y, at.y), "{under:?} for {at:?}");
+        // A box drawn here is where it's seen, also in the file.
+        cx.simulate_keystrokes("b");
+        drag(&app, cx, (0.7, 0.2), (0.85, 0.4));
+        let Kind::Box(a, b) = cx.update(|_, cx| kinds(app.read(cx))[0].clone()) else { panic!() };
+        assert!((a.0 - 672.).abs() < 2. && (a.1 - 108.).abs() < 2. && (b.0 - 816.).abs() < 2. && (b.1 - 216.).abs() < 2., "{a:?} {b:?}");
+
+        // The right button moves it, up to its edges, and draws nothing.
+        let pull = |cx: &mut VisualTestContext, by: Point<Pixels>| {
+            let from = whole.center();
+            cx.simulate_mouse_down(from, MouseButton::Right, Modifiers::default());
+            cx.simulate_mouse_move(from + by, MouseButton::Right, Modifiers::default());
+            cx.simulate_mouse_up(from + by, MouseButton::Right, Modifiers::default());
+            cx.simulate_mouse_move(from, None, Modifiers::default());
+            cx.run_until_parked();
+        };
+        pull(cx, point(px(30.), px(-20.)));
+        let moved = place(cx);
+        assert!(near(moved.origin.x, closer.origin.x + px(30.)) && near(moved.origin.y, closer.origin.y - px(20.)), "{moved:?}");
+        pull(cx, point(px(9000.), px(9000.)));
+        let room = cx.update(|_, cx| app.read(cx).markup.as_ref().unwrap().view.room.get());
+        assert!(near(place(cx).origin.x, room.origin.x) && near(place(cx).origin.y, room.origin.y));
+        assert_eq!(cx.update(|_, cx| kinds(app.read(cx)).len()), 1);
+        // There's an end to it, and the button at the top shows all again.
+        for _ in 0..20 {
+            wheel_at(cx, whole.center(), 3.0);
+        }
+        assert_eq!(cx.update(|_, cx| app.read(cx).markup.as_ref().unwrap().view.zoom), 8.0);
+        cx.simulate_click(point(room.center().x, px(TOP_H / 2.0)), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(place(cx), whole);
+        // Back in the page, and saved.
+        click_foot(cx, 140.);
+        until(&app, cx, |app| app.markup.is_none() && app.shots.found.len() == 3);
+        let copy = dir.join("cs2 2026-12-22 10-00-00 (area) (edited).png");
+        assert!(red(pixel(&copy, 0.7, 0.3)) && !red(pixel(&copy, 0.78, 0.3)) && red(pixel(&copy, 0.85, 0.3)));
         let _ = std::fs::remove_dir_all(dir);
     }
 

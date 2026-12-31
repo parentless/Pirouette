@@ -511,14 +511,15 @@ impl App {
     /// Problems are always shown.
     fn notify_success(&self, title: &str, text: &str) {
         if self.cfg.notifications {
-            self.notify_unless_playing(title, text);
+            self.notify_unless_playing(title, text, self.cfg.save_sound);
         }
     }
 
-    fn notify_unless_playing(&self, title: &str, text: &str) {
+    /// `heard`: a sound says it too.
+    fn notify_unless_playing(&self, title: &str, text: &str, heard: bool) {
         // A pop-up over a borderless game can cost it smoothness for a few
         // seconds, so leave it out when the sound already says it worked.
-        if self.cfg.save_sound && fullscreen_app_running() {
+        if heard && fullscreen_app_running() {
             return;
         }
         self.toast(title, text, NIIF_NONE | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME);
@@ -597,14 +598,17 @@ impl App {
     fn on_shot_saved(&mut self, result: Result<shot::Saved, String>) {
         match result {
             Ok(saved) => {
-                self.play_saved_sound();
+                let sound = self.cfg.shot_sound;
+                if sound {
+                    util::play_saved_sound(&self.cfg.save_sound_file);
+                }
                 if self.cfg.shot_notifications {
                     let size = format!("{} \u{d7} {}", saved.width, saved.height);
                     if let Some(path) = &saved.path {
                         let copied = if saved.copied { ", copied too" } else { "" };
-                        self.notify_unless_playing("Screenshot saved", &format!("{} ({size}{copied})", path::file_name(path)));
+                        self.notify_unless_playing("Screenshot saved", &format!("{} ({size}{copied})", path::file_name(path)), sound);
                     } else {
-                        self.notify_unless_playing("Screenshot copied", &format!("{size}, ready to paste"));
+                        self.notify_unless_playing("Screenshot copied", &format!("{size}, ready to paste"), sound);
                     }
                 }
                 if saved.path.is_some() {

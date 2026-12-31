@@ -8,7 +8,7 @@ use std::time::{Instant, SystemTime};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, RenderImage, SharedString,
-    Stateful, Window, WindowControlArea, div, img, linear_color_stop, linear_gradient, px, uniform_list,
+    Stateful, TextRun, Window, WindowControlArea, div, img, linear_color_stop, linear_gradient, px, uniform_list,
 };
 use pirouette_core::recycled::Deleted;
 use pirouette_core::shots::title;
@@ -18,7 +18,7 @@ use crate::app::{Act, PirouetteApp, Tab, ThumbState};
 use crate::bin::{self, Ask};
 use crate::fmt;
 use crate::gfx;
-use crate::icons::Icon;
+use crate::icons::{GRID, Icon};
 use crate::library::{self, GAP_X, GAP_Y};
 use crate::theme::*;
 use crate::view::TOP_H;
@@ -30,6 +30,8 @@ use crate::widgets::{Tnum, length_badge};
 /// The line at the bottom of the page that opens the drawer, and how far the
 /// page fades out above it.
 const HINT_H: f32 = 28.0;
+/// What's in it is this high, with a little space below.
+const LINE_H: f32 = 24.0;
 const FADE_H: f32 = 30.0;
 /// Where a card can be dropped, while one is dragged.
 const DROP_H: f32 = 70.0;
@@ -43,23 +45,25 @@ const DRAWER_END: f32 = 20.0;
 
 /// The buttons that ask and the ones that answer are as wide, so the pointer
 /// is on "Keep" after the first click, not on what can't be undone.
-const ALL_W: f32 = 168.0;
 const RESTORE_W: f32 = 86.0;
 const TRASH_W: f32 = 30.0;
 const DELETE_W: f32 = 66.0;
 const KEEP_W: f32 = RESTORE_W + TRASH_W - DELETE_W;
 const BUTTON_H: f32 = 28.0;
-/// The button that really deletes them all, where there's little room.
-const ALL_SMALL_W: f32 = 84.0;
-/// With less room, the heading says less.
+/// The same for all of them, in the line at the drawer's bottom: around the
+/// words in it, between its parts, and the button that really does it.
+const LINE_PAD: f32 = 10.0;
+const LINE_GAP: f32 = 6.0;
+const LINE_DELETE_W: f32 = 58.0;
+/// With less room, the line says less.
 const ROOMY: f32 = 660.0;
+/// How far the drawer goes on below the window.
+const DRAWER_BELOW: f32 = 60.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tone {
     Plain,
     Danger,
-    /// Danger, but that only shows with the pointer on it.
-    Quiet,
 }
 
 fn button(id: impl Into<gpui::ElementId>, icon: Option<Icon>, label: impl Into<SharedString>, tone: Tone, w: f32, h: f32) -> Stateful<Div> {
@@ -67,9 +71,7 @@ fn button(id: impl Into<gpui::ElementId>, icon: Option<Icon>, label: impl Into<S
     let color = match tone {
         Tone::Plain => TEXT,
         Tone::Danger => DANGER,
-        Tone::Quiet => DIM,
     };
-    let (hover, press) = if tone == Tone::Quiet { (BTN2, BTN2_PRESS) } else { (BTN_HOVER, BTN_PRESS) };
     div()
         .id(id)
         .flex_none()
@@ -80,13 +82,13 @@ fn button(id: impl Into<gpui::ElementId>, icon: Option<Icon>, label: impl Into<S
         .w(px(w))
         .h(px(h))
         .rounded(px(7.))
-        .when(tone != Tone::Quiet, |d| d.bg(c(BTN)))
+        .bg(c(BTN))
         .text_color(c(color))
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
         .cursor_pointer()
-        .hover(move |s| s.bg(c(hover)))
-        .active(move |s| s.bg(c(press)))
+        .hover(|s| s.bg(c(BTN_HOVER)))
+        .active(|s| s.bg(c(BTN_PRESS)))
         .children(icon.map(|i| gfx::icon(i, color)))
         .when(!label.is_empty(), |d| d.child(label))
 }
@@ -104,6 +106,28 @@ fn lit(group: &'static str, rest: u32, hot: u32, draw: impl Fn(u32) -> Div) -> D
         .child(swap(div().absolute().top_0().left_0().opacity(0.0), 1.0).child(draw(hot)))
 }
 
+/// The trash icon and a word.
+fn trash_sign(label: &'static str, color: u32) -> Div {
+    div().flex().items_center().gap(px(LINE_GAP)).text_color(c(color)).whitespace_nowrap().child(gfx::icon(Icon::Trash, color)).child(label)
+}
+
+/// How wide this is in a line at the bottom.
+fn line_width(text: &str, window: &Window) -> f32 {
+    let font = gpui::font(if crate::has_inter() { "Inter" } else { ".SystemUIFont" });
+    let run = TextRun { len: text.len(), font, color: c(TEXT).into(), background_color: None, underline: None, strikethrough: None };
+    window.text_system().shape_line(SharedString::from(text.to_string()), px(12.), &[run], None).width.into()
+}
+
+/// The line at the drawer's bottom.
+struct DrawerLine {
+    info: String,
+    question: String,
+    label: &'static str,
+    /// Where the button starts, and its width.
+    at: f32,
+    button_w: f32,
+}
+
 /// A card on its way out.
 pub struct Dragged(pub PathBuf);
 
@@ -112,6 +136,8 @@ pub struct DragPicture {
     img: Option<Arc<RenderImage>>,
     /// Where the pointer was on the card.
     at: Point<Pixels>,
+    /// How many go with it.
+    n: usize,
 }
 
 const DRAG_W: f32 = 144.0;
@@ -130,7 +156,12 @@ impl Render for DragPicture {
                 .bg(c(FIELD))
                 .opacity(0.85)
                 .children(self.img.clone().map(|i| img(i).absolute().top_0().left_0().size_full().rounded(px(7.)).object_fit(gpui::ObjectFit::Cover)))
-                .child(div().absolute().top_0().left_0().size_full().rounded(px(7.)).border(px(1.5)).border_color(c(RED))),
+                .child(div().absolute().top_0().left_0().size_full().rounded(px(7.)).border(px(1.5)).border_color(c(RED)))
+                .when(self.n > 1, |d| {
+                    let count = div().absolute().top(px(-9.)).right(px(-9.)).min_w(px(22.)).h(px(22.)).px(px(6.)).rounded(px(11.));
+                    let count = count.flex().items_center().justify_center().bg(c(RED)).text_color(c(MAIN));
+                    d.child(count.text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).tnum().child(self.n.to_string()))
+                }),
         )
     }
 }
@@ -142,6 +173,11 @@ fn fade(top: f32) -> Div {
     div().absolute().left_0().right_0().top(px(top)).h(px(-top)).bg(linear_gradient(180.0, from, to))
 }
 
+/// The line at the bottom of the page.
+fn hint_line() -> Div {
+    div().absolute().left_0().right_0().bottom_0().h(px(HINT_H)).flex().justify_center().child(fade(-FADE_H))
+}
+
 impl PirouetteApp {
     /// Let a card be dragged down to delete it.
     pub fn draggable(&self, card: Stateful<Div>, path: &std::path::Path) -> Stateful<Div> {
@@ -149,7 +185,8 @@ impl PirouetteApp {
             Some(ThumbState::Ready(i)) => Some(i.clone()),
             _ => None,
         };
-        card.on_drag(Dragged(path.to_path_buf()), move |_, at, _, cx| cx.new(|_| DragPicture { img: img.clone(), at }))
+        let n = if self.is_grouped(path) { self.grouped() } else { 1 };
+        card.on_drag(Dragged(path.to_path_buf()), move |_, at, _, cx| cx.new(|_| DragPicture { img: img.clone(), at, n }))
     }
 
     /// The page has clips or screenshots on it, not something else.
@@ -157,10 +194,10 @@ impl PirouetteApp {
         !self.editing() && matches!(self.tab, Tab::Clips | Tab::Shots)
     }
 
-    /// How much of the page's bottom the line about deleted ones takes. Nothing
-    /// if there are none.
+    /// How much of the page's bottom the line about deleted ones takes, or the
+    /// one about those that are picked. Nothing if there are none.
     pub fn hint_space(&self) -> f32 {
-        if self.has_drawer() && !self.bin.visible.is_empty() { HINT_H } else { 0.0 }
+        if self.has_drawer() && (!self.bin.visible.is_empty() || self.grouped() > 0) { HINT_H } else { 0.0 }
     }
 
     /// Where the drawer's top edge is when it's open.
@@ -188,8 +225,8 @@ impl PirouetteApp {
         if !self.bin.slide.done(now) {
             window.request_animation_frame();
         }
-        let hint = (up < 1.0).then(|| self.render_hint(up, cx)).flatten();
-        let drawer = (self.bin.open || up > 0.0).then(|| self.render_drawer(up, cx));
+        let hint = (up < 1.0).then(|| if self.grouped() > 0 { Some(self.render_grouped(cx)) } else { self.render_hint(up, cx) }).flatten();
+        let drawer = (self.bin.open || up > 0.0).then(|| self.render_drawer(up, window, cx));
         hint.into_iter().chain(drawer).collect()
     }
 
@@ -214,18 +251,29 @@ impl PirouetteApp {
             .child(lit("deleted-hint", DIM, TEXT, |color| div().text_color(c(color)).child(format!("{n} deleted"))))
             .child(div().opacity(0.6).group_hover("deleted-hint", |s| s.opacity(1.0)).child(gfx::icon(Icon::Up, SOFT)))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, _| this.hold_drawer(f32::from(ev.position.y))));
-        let hint = div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .h(px(HINT_H))
-            .opacity((1.0 - up * 3.0).max(0.0))
+        Some(hint_line().opacity((1.0 - up * 3.0).max(0.0)).child(line).into_any_element())
+    }
+
+    /// The same place while several are picked: "5 clips selected", and a button
+    /// to delete them.
+    fn render_grouped(&self, cx: &mut Context<Self>) -> AnyElement {
+        let sign = |color| trash_sign("Delete", color);
+        let delete = div()
+            .id("delete-group")
+            .group("delete-group")
+            .h_full()
+            .px(px(10.))
             .flex()
-            .justify_center()
-            .child(fade(-FADE_H))
-            .child(line);
-        Some(hint.into_any_element())
+            .items_center()
+            .cursor_pointer()
+            .child(lit("delete-group", SOFT, DANGER, sign))
+            .on_click(cx.listener(|this, _, window, cx| {
+                window.focus(&this.focus);
+                this.delete_group(cx);
+            }));
+        let text = div().text_color(c(TEXT)).child(format!("{} selected", self.group_count()));
+        let line = div().h_full().flex().items_center().gap(px(6.)).pb(px(4.)).text_size(px(12.)).tnum().child(text).child(delete);
+        hint_line().child(line).into_any_element()
     }
 
     /// Where a card that's dragged can be let go of to delete it.
@@ -253,11 +301,12 @@ impl PirouetteApp {
     }
 
     /// The drawer, with what's behind it dimmed.
-    fn render_drawer(&mut self, up: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_drawer(&mut self, up: f32, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let open = self.bin.open;
         let top = self.drawer_top();
         let head = self.render_drawer_head(cx);
         let cards = self.render_drawer_cards(cx);
+        let line = self.render_drawer_line(window, cx);
         let drawer = div()
             .id("drawer")
             .absolute()
@@ -265,14 +314,15 @@ impl PirouetteApp {
             .right_0()
             .top(px(self.view_h - HINT_H - up * self.drawer_travel()))
             // Pulled too far, there's still no gap under it.
-            .h(px(self.view_h - top + 60.0))
+            .h(px(self.view_h - top + DRAWER_BELOW))
             .bg(c(MAIN))
             .border_t_1()
             .border_color(ca(0xffffff, 0x12))
             .opacity((up * 4.0).min(1.0))
             .occlude()
             .child(head)
-            .child(cards);
+            .child(cards)
+            .children(line);
         let behind = div()
             .id("drawer-backdrop")
             .absolute()
@@ -302,40 +352,14 @@ impl PirouetteApp {
 
     /// The drawer's handle too: a click closes it, and it can be pulled down.
     fn render_drawer_head(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let n = self.bin.visible.len();
-        let size = self.bin.shown().map(|d| d.clip.size).sum();
-        let asking = self.bin.ask == Some(Ask::All);
-        let game = if self.tab == Tab::Shots { &self.shots.game } else { &self.filter };
-        let game = Some(game).filter(|g| *g != library::ALL);
-        let roomy = self.main_w >= ROOMY;
-        let line = if asking {
-            if roomy { "This can't be undone" } else { "Can't be undone" }.to_string()
-        } else if n == 0 {
-            String::new()
-        } else if !roomy {
-            format!("{n}  ·  {}", fmt::total(size))
-        } else {
-            let mut line = format!("{}  ·  {}", bin::count(self.bin.shown()), fmt::total(size));
-            if let Some(game) = game {
-                line = format!("{line}  ·  {}", fmt::game(game));
-            }
-            if !self.query.is_empty() {
-                line = format!("{line}  ·  Results for “{}”", self.query);
-            }
-            line
-        };
-        // Its width is worked out here: text that only fills what's left over
-        // is cut off without the three dots.
-        const TITLE_W: f32 = 60.0;
-        const GAP: f32 = 9.0;
-        let taken = match (asking, roomy) {
-            _ if n == 0 => TITLE_W + GAP,
-            (true, true) => TITLE_W + GAP + 2.0 * (ALL_W + GAP),
-            (true, false) => ALL_SMALL_W + ALL_W + 2.0 * GAP,
-            (false, _) => TITLE_W + GAP + ALL_W + GAP,
-        };
-        let line_w = self.main_w - PAD - DRAWER_END - taken - GAP - BUTTON_H;
-        let mut row = div()
+        // Only what it's narrowed down to: how many there are is at the bottom.
+        let mut only = Vec::new();
+        if !self.bin.visible.is_empty() {
+            let game = if self.tab == Tab::Shots { &self.shots.game } else { &self.filter };
+            only.extend((game != library::ALL).then(|| fmt::game(game).to_string()));
+            only.extend((!self.query.is_empty()).then(|| format!("Results for “{}”", self.query)));
+        }
+        div()
             .id("drawer-head")
             .absolute()
             .top_0()
@@ -346,59 +370,74 @@ impl PirouetteApp {
             .pr(px(DRAWER_END))
             .flex()
             .items_center()
-            .gap(px(GAP))
+            .gap(px(9.))
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, _| this.hold_drawer(f32::from(ev.position.y))))
-            .when(roomy || !asking, |d| {
-                d.child(div().flex_none().w(px(TITLE_W)).text_size(px(15.5)).text_color(c(SOFT)).font_weight(FontWeight::SEMIBOLD).child("Deleted"))
-            })
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(line_w))
-                    .text_size(px(12.5))
-                    .text_color(c(if asking { DANGER } else { DIM }))
-                    .tnum()
-                    .truncate()
-                    .child(line),
-            );
-        if n > 0 {
-            // The others aren't meant when only some are listed.
-            let some = game.is_some() || !self.query.is_empty() || (self.tab == Tab::Shots && self.shots.kind.is_some());
-            let label = if some { "Delete these for good" } else { "Delete all for good" };
-            // Not part of the handle.
-            row = row.child(div().flex_none().flex().gap(px(GAP)).occlude().children(self.all_buttons(label, n, cx)));
-        }
-        row.child(div().flex_none().size(px(BUTTON_H)).flex().items_center().justify_center().child(gfx::icon(Icon::Down, SOFT)))
+            .child(div().flex_none().text_size(px(15.5)).text_color(c(SOFT)).font_weight(FontWeight::SEMIBOLD).child("Deleted"))
+            .child(div().flex_1().min_w_0().text_size(px(12.5)).text_color(c(DIM)).truncate().child(only.join("  ·  ")))
+            .child(div().flex_none().size(px(BUTTON_H)).flex().items_center().justify_center().child(gfx::icon(Icon::Down, SOFT)))
     }
 
-    /// One button that asks before it deletes `n` at once, and then the answers.
-    fn all_buttons(&self, label: &'static str, n: usize, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
-        if self.bin.ask == Some(Ask::All) {
-            let what = if n == 1 { "it".into() } else { n.to_string() };
-            let (yes, w) = match self.main_w >= ROOMY {
-                true => (format!("Delete {what} for good"), ALL_W),
-                false => (format!("Delete {what}"), ALL_SMALL_W),
-            };
-            return vec![
-                button("erase-all", None, yes, Tone::Danger, w, BUTTON_H).on_click(cx.listener(|this, _, _, cx| this.erase_asked(cx))),
-                button("keep-all", None, "Keep", Tone::Plain, ALL_W, BUTTON_H).on_click(cx.listener(|this, _, _, cx| this.ask_erase(None, cx))),
-            ];
+    /// What the line at the drawer's bottom says. None if there's nothing.
+    fn drawer_line(&self, window: &Window) -> Option<DrawerLine> {
+        let n = self.bin.visible.len();
+        if n == 0 {
+            return None;
         }
-        let label = lit("ask-all", DIM, DANGER, move |color| div().text_color(c(color)).child(label));
-        vec![
-            button("ask-all", None, "", Tone::Quiet, ALL_W, BUTTON_H)
-                .group("ask-all")
-                .child(label)
-                .on_click(cx.listener(|this, _, _, cx| this.ask_erase(Some(Ask::All), cx))),
-        ]
+        // The others aren't meant when only some are listed.
+        let shots = self.tab == Tab::Shots;
+        let game = if shots { &self.shots.game } else { &self.filter };
+        let some = game != library::ALL || !self.query.is_empty() || (shots && self.shots.kind.is_some());
+        let (label, question) = match (n, some) {
+            (1, _) => ("Delete", "Delete it for good?".to_string()),
+            (_, true) => ("Delete these", format!("Delete these {n} for good?")),
+            (_, false) => ("Delete all", format!("Delete all {n} for good?")),
+        };
+        let size = fmt::total(self.bin.shown().map(|d| d.clip.size).sum());
+        let count = if self.main_w >= ROOMY { bin::count(self.bin.shown()) } else { n.to_string() };
+        let info = format!("{count}  ·  {size}");
+
+        // "Keep" is exactly where the button was. What's left of that is about
+        // as long before and after, so both are nearly in the middle.
+        let button_w = 2.0 * LINE_PAD + GRID as f32 + LINE_GAP + line_width(label, window).ceil();
+        let left = (line_width(&info, window) + line_width(&question, window) + LINE_GAP + LINE_DELETE_W) / 2.0 + LINE_GAP;
+        let at = ((self.main_w + left - button_w) / 2.0).round();
+        Some(DrawerLine { info, question, label, at, button_w })
+    }
+
+    /// How many there are, and a button that asks before it deletes them all.
+    /// At the bottom, like the page's own lines.
+    fn render_drawer_line(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+        let DrawerLine { info, question, label, at, button_w } = self.drawer_line(window)?;
+        let cell = |id: &'static str, w: f32| {
+            div().id(id).group(id).flex_none().w(px(w)).h(px(LINE_H)).flex().items_center().justify_center().rounded(px(6.)).cursor_pointer()
+        };
+        let answer = |id, w, color, label| {
+            cell(id, w).text_color(c(color)).hover(|s| s.bg(c(BTN2_HOVER))).active(|s| s.bg(c(BTN2_PRESS))).child(label)
+        };
+        let before = div().absolute().top_0().right(px(self.main_w - at + LINE_GAP)).h(px(LINE_H)).flex().items_center().gap(px(LINE_GAP));
+        let before = before.whitespace_nowrap().text_color(c(TEXT));
+        let (before, button) = if self.bin.ask == Some(Ask::All) {
+            let yes = answer("erase-all", LINE_DELETE_W, DANGER, "Delete").on_click(cx.listener(|this, _, _, cx| this.erase_asked(cx)));
+            let no = answer("keep-all", button_w, TEXT, "Keep").bg(c(BTN2)).on_click(cx.listener(|this, _, _, cx| this.ask_erase(None, cx)));
+            (before.child(question).child(yes), no)
+        } else {
+            let ask = cell("ask-all", button_w)
+                .child(lit("ask-all", SOFT, DANGER, |color| trash_sign(label, color)))
+                .on_click(cx.listener(|this, _, _, cx| this.ask_erase(Some(Ask::All), cx)));
+            (before.child(info), ask)
+        };
+        let line = div().relative().size_full().text_size(px(12.)).tnum().child(before);
+        Some(hint_line().bottom(px(DRAWER_BELOW)).child(line.child(button.absolute().top_0().left(px(at)))))
     }
 
     /// The cards, as on the page. There can be hundreds, so only those in sight
     /// are really there.
     fn render_drawer_cards(&mut self, cx: &mut Context<Self>) -> Div {
         let n = self.bin.visible.len();
-        let area = div().absolute().top(px(DRAWER_HEAD)).left_0().right_0().h(px(self.view_h - self.drawer_top() - DRAWER_HEAD));
+        // They end where that line starts; the drawer's outline takes a pixel.
+        let line = if n > 0 { HINT_H + 1.0 } else { 0.0 };
+        let area = div().absolute().top(px(DRAWER_HEAD)).left_0().right_0().h(px(self.view_h - self.drawer_top() - DRAWER_HEAD - line));
         if n == 0 {
             let none = (!self.query.is_empty()).then(|| format!("Nothing deleted matches “{}”.", self.query));
             return area.child(div().px(px(PAD)).py(px(4.)).text_color(c(DIM)).truncate().children(none));
@@ -672,10 +711,12 @@ mod tests {
         cx.run_until_parked();
     }
 
-    /// The buttons in the drawer's heading, left of the arrow that closes it.
-    fn click_all(app: &Entity<PirouetteApp>, cx: &mut VisualTestContext, from_right: f32) {
-        let (w, top) = (window(cx).0, sizes(app, cx).1);
-        click(cx, w - DRAWER_END - BUTTON_H - 9.0 - from_right, top + DRAWER_HEAD / 2.0);
+    /// In the line at the drawer's bottom, `dx` right of the middle of "Delete
+    /// all", or of "Keep", which is in the same place.
+    fn click_all(app: &Entity<PirouetteApp>, cx: &mut VisualTestContext, dx: f32) {
+        let line = cx.update(|window, cx| app.read(cx).drawer_line(window)).unwrap();
+        let h = window(cx).1;
+        click(cx, SIDE_W + line.at + line.button_w / 2.0 + dx, h - HINT_H + LINE_H / 2.0);
     }
 
     /// The middle of the trash button, and of the "Delete" that's there next.
@@ -700,12 +741,17 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.join("bin")).unwrap().count(), 4);
 
         // The rest, with the button for all: Keep is where it was.
-        click_all(&app, cx, ALL_W / 2.0);
-        assert_eq!(ask(cx), Some(Ask::All));
-        click_all(&app, cx, ALL_W / 2.0);
-        assert_eq!(ask(cx), None);
-        click_all(&app, cx, ALL_W / 2.0);
-        click_all(&app, cx, ALL_W * 1.5 + 9.0);
+        let line = cx.update(|window, cx| app.read(cx).drawer_line(window)).unwrap();
+        assert_eq!((line.info.as_str(), line.label, line.question.as_str()), ("2 clips  ·  2 KB", "Delete all", "Delete all 2 for good?"));
+        let half = line.button_w / 2.0;
+        for dx in [0.0, 2.0 - half, half - 2.0] {
+            click_all(&app, cx, dx);
+            assert_eq!(ask(cx), Some(Ask::All));
+            click_all(&app, cx, dx);
+            assert_eq!(ask(cx), None);
+        }
+        click_all(&app, cx, 0.0);
+        click_all(&app, cx, -half - LINE_GAP - LINE_DELETE_W / 2.0);
         until(&app, cx, |app| app.toast.as_ref().is_some_and(|t| t.text.starts_with("Deleted 2 clips for good")));
         assert_eq!(std::fs::read_dir(dir.join("bin")).unwrap().count(), 0);
         assert_eq!(cx.update(|_, cx| app.read(cx).clips.len()), 1, "clips that weren't deleted stay");
@@ -748,7 +794,9 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.update(|_, cx| app.read(cx).bin.open && names(app.read(cx)) == [NAMES[2], NAMES[0]]));
         // All of these, and only these.
-        click_all(&app, cx, ALL_W / 2.0);
+        let line = cx.update(|window, cx| app.read(cx).drawer_line(window)).unwrap();
+        assert_eq!((line.label, line.question.as_str()), ("Delete these", "Delete these 2 for good?"));
+        click_all(&app, cx, 0.0);
         assert_eq!(cx.update(|_, cx| app.read(cx).bin.ask.clone()), Some(Ask::All));
         cx.simulate_keystrokes("escape");
         assert!(cx.update(|_, cx| app.read(cx).bin.ask.is_none() && app.read(cx).bin.open));
@@ -888,7 +936,7 @@ mod tests {
         cx.run_until_parked();
         let (cw, top) = sizes(&app, cx);
         let cols = cx.update(|_, cx| app.read(cx).cols);
-        let view = window(cx).1 - top - DRAWER_HEAD;
+        let view = window(cx).1 - top - DRAWER_HEAD - HINT_H - 1.0;
         let step = library::card_height(cw) + GAP_Y;
         let state = |cx: &mut VisualTestContext| {
             cx.update(|_, cx| {
@@ -923,31 +971,24 @@ mod tests {
     fn a_deleted_clip_can_be_brought_back_at_once(cx: &mut TestAppContext) {
         let (app, cx, dir) = open("undo", cx);
         let clip = dir.join("kept 2026-12-23 10-00-00.mp4");
-        let undo = |app: &PirouetteApp| app.toast.as_ref().is_some_and(|t| t.undo.is_some());
+        let key = if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" };
         cx.simulate_keystrokes("escape");
-        for by_key in [true, false] {
+        for wait in [true, false] {
             app.update(cx, |app, cx| app.run_act(crate::app::Act::Delete, clip.clone(), cx));
-            until(&app, cx, undo);
-            assert!(!clip.exists());
-            assert_eq!(cx.update(|_, cx| app.read(cx).bin.clips().len()), 4);
-            if by_key {
-                cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" });
-            } else {
-                // The button is somewhere right of the middle.
-                let size = cx.update(|window, _| window.viewport_size());
-                for i in 0..20 {
-                    if cx.update(|_, cx| undo(app.read(cx))) {
-                        cx.simulate_click(point(size.width / 2.0 + px(i as f32 * 12.0), size.height - px(33. + HINT_H)), Modifiers::default());
-                    }
-                }
-                assert!(!cx.update(|_, cx| undo(app.read(cx))), "the button wasn't there");
+            if wait {
+                until(&app, cx, |app| app.bin.undo.len() == 1);
+                assert!(!clip.exists());
+                assert_eq!(cx.update(|_, cx| app.read(cx).bin.clips().len()), 4);
+                assert!(cx.update(|_, cx| app.read(cx).toast.is_none()), "it goes without a word");
             }
-            until(&app, cx, |app| app.clips.len() == 1 && app.bin.clips().len() == 3);
+            // Also right away, before it's in the bin.
+            cx.simulate_keystrokes(key);
+            until(&app, cx, |app| app.clips.len() == 1 && app.bin.clips().len() == 3 && app.deleting.is_empty());
             assert!(clip.exists());
             assert!(cx.update(|_, cx| app.read(cx).selected == Some(clip.clone())));
         }
         // Nothing left to undo.
-        cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" });
+        cx.simulate_keystrokes(key);
         assert_eq!(cx.update(|_, cx| app.read(cx).bin.clips().len()), 3);
         let _ = std::fs::remove_dir_all(dir);
     }

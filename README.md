@@ -65,7 +65,9 @@ The picture is never re-encoded, so saving is quick and looks exactly like the o
 
 **Compress** makes a copy as close as it can get to the size you pick in the settings, and never over it: 8, 10, 15, 20, 25, 50 or 100 MB. It starts at 50. **Compress to** lets you pick another size for just this clip. If the first pass comes out too small or too big, it takes another, up to four in all, so no quality is given away. Only a clip where little happens can end up smaller, when more wouldn't make a difference. If the clip already fits, it's copied as it is. If not, or if it's an HEVC clip that Discord may not play, it's re-encoded to H.264 at the best quality that fits. Your graphics card does all of it if it can, from reading the clip to writing the new one. The sound stays exactly as recorded, unless a long clip needs the room. The picture does lose some quality, and more so for long clips and small sizes, where it gets smaller too. Trimming first helps, and the editor can do both in one go.
 
-**Copy file** puts the clip on the clipboard, ready to paste into a chat. **Delete** moves it to the Recycle Bin, and **Undo** in the message that follows brings it straight back.
+**Copy file** puts the clip on the clipboard, ready to paste into a chat. **Delete** moves it to the Recycle Bin without asking, and <kbd>Ctrl</kbd>+<kbd>Z</kbd> brings it straight back.
+
+**Several at once:** click one, then hold <kbd>Shift</kbd> and click another to pick everything in between. <kbd>Ctrl</kbd> and a click adds one or takes it out again. Then press <kbd>Delete</kbd>, or use the line at the bottom, a right-click, or drag them down. It works the same for screenshots.
 
 ## Screenshots, too
 
@@ -79,18 +81,18 @@ The full screen and the window you're in are saved the moment you press their ke
   <img src="docs/screenshots.webp" alt="The switch set to Screenshots: pictures of games, a window and parts of the screen, each in its own shape, with a right-click menu: Edit, Open in default app, Copy picture, Show in folder, Delete" width="860">
 </p>
 
-**Auto-copy** puts every screenshot on the clipboard, ready to paste. With **Pick** that happens as soon as you let go of the box, and again when you change it, so you don't have to save anything. It's on at first. The files go to `Pictures\Pirouette`, and into the window: the **Clips | Screenshots** switch at the top left goes from one to the other and stays with the game you picked. You can show just the full screens, windows or areas. Under **Settings > Screenshots** you can change the keys and the folder, switch from PNG to smaller JPG files, turn off Auto-copy, include the mouse cursor, or turn it all off, which frees the keys for other apps.
+**Auto-copy** puts every screenshot on the clipboard, ready to paste. With **Pick** that happens as soon as you let go of the box, and again when you change it, so you don't have to save anything. It's on at first. The files go to `Pictures\Pirouette`, and into the window: the **Clips | Screenshots** switch at the top left goes from one to the other and stays with the game you picked. You can show just the full screens, windows or areas. Under **Settings > Screenshots** you can change the keys and the folder, switch from PNG to smaller JPG files, turn off Auto-copy or the sound, include the mouse cursor, or turn it all off, which frees the keys for other apps.
 
 <p align="center">
   <img src="docs/draw.webp" alt="A screenshot open in the editor with a yellow circle, a red arrow, words and a green box drawn on it. Below it are the tools, six colours, three sizes, undo and redo, and the buttons Cancel, Save as copy and Save" width="860">
 </p>
 
-**Double-click a screenshot to draw on it.** There's a pen, an arrow, a box and text, in six colours and three sizes. Click words with the text tool to change them. <kbd>Ctrl</kbd>+<kbd>Z</kbd> goes back as far as you like. **Save as copy** keeps both, and **Save** replaces the screenshot, with the old one in the Recycle Bin. If you leave with a drawing that isn't saved, it asks first.
+**Double-click a screenshot to draw on it.** There's a pen, an arrow, a box and text, in six colours and three sizes. Turn the mouse wheel to zoom in and out, and drag with the right button to move around. Click words with the text tool to change them. <kbd>Ctrl</kbd>+<kbd>Z</kbd> goes back as far as you like. **Save as copy** keeps both, and **Save** replaces the screenshot, with the old one in the Recycle Bin. If you leave with a drawing that isn't saved, it asks first.
 
 ## Deleted isn't gone yet
 
 <p align="center">
-  <img src="docs/deleted.webp" alt="The drawer with deleted clips, open over the clips: their size and when they were deleted, a Restore button on one of them, and Delete all for good at the top" width="860">
+  <img src="docs/deleted.webp" alt="The drawer with deleted clips, open over the clips: their size and when they were deleted, a Restore button on one of them, and at the bottom how many there are and Delete all" width="860">
 </p>
 
 Once something is deleted, a small line at the bottom says how many. Click it, or pull it up, and a drawer slides over the page with your clips that are in the Windows Recycle Bin, the newest deletion first, and how much space they take. Screenshots have a drawer of their own, and with a game picked it's only about that game. Hover one to restore it or to delete it for good, or clear them all at once. To delete a clip or screenshot you can also drag it: the bottom of the window is then the place to drop it.
@@ -109,7 +111,8 @@ Deleting for good always asks first, because it can't be undone. Only what came 
 | <kbd>Ctrl</kbd>+<kbd>C</kbd> | Copy file | <kbd>Esc</kbd> | Back to the library |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | Search | <kbd>F</kbd> | Full screen |
 | <kbd>Delete</kbd> | Move to the Recycle Bin | | |
-| <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Undo a delete, while its message is up | | |
+| <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Undo a delete, and the ones before it | | |
+| <kbd>Shift</kbd>+arrow keys | Pick several | | |
 
 With **Screenshots**, <kbd>Enter</kbd> or <kbd>E</kbd> opens the one you picked to draw on it, and <kbd>Ctrl</kbd>+<kbd>C</kbd> copies the picture itself. While drawing, <kbd>P</kbd>, <kbd>A</kbd>, <kbd>B</kbd> and <kbd>T</kbd> are the pen, arrow, box and text, <kbd>Ctrl</kbd>+<kbd>Z</kbd> undoes, <kbd>Ctrl</kbd>+<kbd>Y</kbd> redoes, and <kbd>Esc</kbd> goes back.
 
@@ -161,7 +164,7 @@ A replay recorder runs all the time, for the few moments you want to keep. So ev
 - **Clip names:** after the app on screen, like `cs2 2026-12-26 21-14-03.mp4`. That's how the window sorts them by game.
 - **Audio trouble:** if a device can't be recorded, a warning sign shows up at the bottom of the window. Click it for what's wrong and how to fix it, and for details to send to someone who helps you.
 
-Everything is on the window's **Settings** page, which the tray menu opens too. Under **App** you can swap the red for amber, green, blue, purple, pink, grey, or any colour you like. Settings and the log live in `%APPDATA%\pirouette\`.
+Everything is on the window's **Settings** page, which the tray menu opens too. Under **App** you can swap the red for blue, white, or any colour you like. Settings and the log live in `%APPDATA%\pirouette\`.
 
 Two more are only in `config.toml` there:
 

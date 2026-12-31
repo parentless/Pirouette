@@ -188,6 +188,7 @@ impl PirouetteApp {
         self.want_thumb(shot, &shot.path);
         let path = shot.path.clone();
         let selected = self.shots.selected.as_ref() == Some(&path);
+        let grouped = self.is_grouped(&path);
         let group: SharedString = format!("shot-{pos}").into();
         let outline = div()
             .absolute()
@@ -196,7 +197,11 @@ impl PirouetteApp {
             .size_full()
             .rounded(px(7.))
             .group_hover(group.clone(), |s| s.bg(ca(0xffffff, 0x12)))
-            .map(|d| if selected { d.border(px(1.5)).border_color(c(RED)) } else { d.border_1().border_color(ca(0xffffff, 0x12)) });
+            .when(grouped, |d| d.bg(ca(RED, 0x30)))
+            .map(|d| match selected || grouped {
+                true => d.border(px(1.5)).border_color(c(RED)),
+                false => d.border_1().border_color(ca(0xffffff, 0x12)),
+            });
         let thumb = div()
             .relative()
             .flex_none()
@@ -224,9 +229,9 @@ impl PirouetteApp {
             .w(px(cw))
             .h(px(ch))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                this.select(p_click.clone());
+                this.click_card(&p_click, ev.modifiers());
                 window.focus(&this.focus);
-                if ev.click_count() >= 2 {
+                if ev.click_count() >= 2 && ev.modifiers() == Default::default() {
                     this.run_act(Act::Edit, p_click.clone(), cx);
                 }
                 cx.notify();
@@ -255,19 +260,25 @@ impl PirouetteApp {
     pub fn shots_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let m = &ev.keystroke.modifiers;
         let act = match ev.keystroke.key.as_str() {
-            "left" => return self.move_in_shots(-1, 0, cx),
-            "right" => return self.move_in_shots(1, 0, cx),
-            "up" => return self.move_in_shots(0, -1, cx),
-            "down" => return self.move_in_shots(0, 1, cx),
+            "left" => return self.move_in_shots(-1, 0, m.shift, cx),
+            "right" => return self.move_in_shots(1, 0, m.shift, cx),
+            "up" => return self.move_in_shots(0, -1, m.shift, cx),
+            "down" => return self.move_in_shots(0, 1, m.shift, cx),
             "menu" => return self.menu_from_keyboard(cx),
             "f10" if m.shift => return self.menu_from_keyboard(cx),
             // Holding a key down doesn't open or delete one after another.
             _ if ev.is_held => return,
+            "escape" => {
+                self.ungroup();
+                return cx.notify();
+            }
+            "delete" => Act::Delete,
+            "backspace" if cfg!(target_os = "macos") => Act::Delete,
+            // The rest is for one at a time.
+            _ if self.grouped() > 0 => return,
             "enter" => Act::Edit,
             "e" if !m.secondary() => Act::Edit,
             "c" if m.secondary() => Act::CopyPicture,
-            "delete" => Act::Delete,
-            "backspace" if cfg!(target_os = "macos") => Act::Delete,
             _ => return,
         };
         // Only for one the user picked, and that's still listed.
@@ -398,7 +409,7 @@ mod tests {
         assert_eq!(menu(cx), Some((5, dir.join(NAMES[1]))));
         // Up from the top is Delete.
         cx.simulate_keystrokes("up enter");
-        let undo = |app: &PirouetteApp| app.toast.as_ref().is_some_and(|t| t.undo.is_some());
+        let undo = |app: &PirouetteApp| app.bin.undo.len() == 1 && app.bin.clips().len() == 1;
         until(&app, cx, undo);
         assert!(!dir.join(NAMES[1]).exists());
         assert_eq!(cx.update(|_, cx| (names(app.read(cx)).len(), app.read(cx).bin.clips().len())), (3, 1));
@@ -418,6 +429,121 @@ mod tests {
         assert!(dir.join(NAMES[0]).exists());
         assert!(cx.update(|_, cx| !app.read(cx).bin.open), "nothing is left in it");
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn several_are_deleted_together(cx: &mut TestAppContext) {
+        let (app, cx, dir) = open("group", cx);
+        let (shift, ctrl) = (Modifiers::shift(), Modifiers::secondary_key());
+        let left = |cx: &mut VisualTestContext| cx.update(|_, cx| names(app.read(cx)).join("|"));
+        let picked = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let app = app.read(cx);
+                let on = app.shots.shown().map(|s| if app.is_grouped(&s.path) { '#' } else { '.' });
+                (on.collect::<String>(), app.shots.focused_pos())
+            })
+        };
+        let is = |on: &str, focus: usize| (on.to_string(), Some(focus));
+        let at: Vec<_> = (0..3).map(|i| card(&app, cx, i)).collect();
+        let click = |cx: &mut VisualTestContext, i: usize, keys: Modifiers| {
+            cx.simulate_click(at[i], keys);
+            cx.run_until_parked();
+        };
+        // Shift takes all in between, and starts again from the same one.
+        click(cx, 0, Modifiers::default());
+        assert_eq!(picked(cx), is("....", 0));
+        click(cx, 2, shift);
+        assert_eq!(picked(cx), is("###.", 2));
+        click(cx, 1, shift);
+        assert_eq!(picked(cx), is("##..", 1));
+        // Ctrl takes one out or adds it, and one alone is no group.
+        click(cx, 0, ctrl);
+        assert_eq!(picked(cx), is("....", 1));
+        click(cx, 2, ctrl);
+        assert_eq!(picked(cx), is(".##.", 2));
+        // The keys, and Esc.
+        cx.simulate_keystrokes("shift-right");
+        assert_eq!(picked(cx), is("..##", 3));
+        cx.simulate_keystrokes("escape");
+        assert_eq!(picked(cx), is("....", 3));
+        // What the search hides isn't part of it any more.
+        click(cx, 0, Modifiers::default());
+        click(cx, 2, shift);
+        app.update(cx, |app, cx| app.search.update(cx, |s, cx| s.set_text("cs2", cx)));
+        cx.run_until_parked();
+        assert_eq!(picked(cx), is("##", 1));
+        app.update(cx, |app, cx| app.search.update(cx, |s, cx| s.set_text("", cx)));
+        cx.run_until_parked();
+        assert_eq!(picked(cx), is("#.#.", 2));
+
+        // Enter is for one at a time. Right-click offers only to delete them.
+        cx.simulate_keystrokes("enter");
+        assert!(cx.update(|_, cx| app.read(cx).markup.is_none()));
+        cx.simulate_mouse_down(at[0], MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| app.read(cx).menu.as_ref().map(|m| m.items.len())), Some(1));
+        assert_eq!(picked(cx).0, "#.#.");
+        cx.simulate_keystrokes("down enter");
+        assert_eq!(left(cx), [NAMES[1], NAMES[3]].join("|"), "at once");
+        until(&app, cx, |app| app.bin.clips().len() == 2 && app.deleting.is_empty());
+        assert_eq!(picked(cx), is("..", 0));
+        assert!(cx.update(|_, cx| app.read(cx).toast.is_none()));
+        // One more, and then back in two steps.
+        cx.simulate_keystrokes("delete");
+        until(&app, cx, |app| app.bin.undo.len() == 2);
+        let undo = if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" };
+        cx.simulate_keystrokes(undo);
+        until(&app, cx, |app| names(app).len() == 2 && app.bin.clips().len() == 2);
+        cx.simulate_keystrokes(undo);
+        until(&app, cx, |app| names(app).len() == 4 && app.bin.clips().is_empty());
+        assert_eq!(left(cx), NAMES.join("|"));
+
+        // With the line at the bottom, or dragged there.
+        for drag in [false, true] {
+            click(cx, 0, Modifiers::default());
+            click(cx, 1, shift);
+            let size = cx.update(|window, _| window.viewport_size());
+            let middle = size.width - px(cx.update(|_, cx| app.read(cx).main_w) / 2.0);
+            if drag {
+                cx.simulate_mouse_down(at[1], MouseButton::Left, Modifiers::default());
+                let to = point(middle, size.height - px(30.));
+                for p in [at[1] + point(px(9.), px(9.)), to, to] {
+                    cx.simulate_mouse_move(p, MouseButton::Left, Modifiers::default());
+                }
+                cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+            } else {
+                // "2 screenshots selected", then "Delete".
+                cx.simulate_click(point(middle + px(65.), size.height - px(15.)), Modifiers::default());
+            }
+            cx.run_until_parked();
+            assert_eq!(left(cx), [NAMES[2], NAMES[3]].join("|"), "drag: {drag}");
+            until(&app, cx, |app| app.bin.clips().len() == 2 && app.deleting.is_empty());
+            cx.simulate_keystrokes(undo);
+            until(&app, cx, |app| names(app).len() == 4 && app.bin.clips().is_empty());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn those_on_their_way_out_stay_hidden(cx: &mut TestAppContext) {
+        let (app, cx, dir) = open("going", cx);
+        app.update(cx, |app, cx| {
+            let all = app.shots.found.clone();
+            app.select(all[0].path.clone());
+            app.reach(&all[2].path, false);
+            app.delete_group(cx);
+            // A look at the folder from before that comes in late.
+            app.on_shots(dir.clone(), all, cx);
+            assert_eq!(names(app), [NAMES[3]]);
+        });
+        until(&app, cx, |app| app.bin.clips().len() == 3 && app.deleting.is_empty());
+        // One that can't be deleted comes back, and that's worth saying.
+        app.update(cx, |app, cx| {
+            std::fs::remove_file(dir.join(NAMES[3])).unwrap();
+            app.delete(dir.join(NAMES[3]), cx);
+        });
+        until(&app, cx, |app| app.toast.as_ref().is_some_and(|t| t.error && t.text.starts_with("Couldn't delete it")));
         let _ = std::fs::remove_dir_all(dir);
     }
 

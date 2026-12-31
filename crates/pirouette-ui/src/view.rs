@@ -144,6 +144,9 @@ pub const SHOT_MENU: [MenuItem; 5] = [
     MenuItem { act: Act::Delete, label: "Delete", icon: Icon::Trash, kbd: "Del", sep_before: true },
 ];
 
+/// For several at once.
+pub const GROUP_MENU: [MenuItem; 1] = [item(Act::Delete, "Delete", Icon::Trash, "Del")];
+
 const MENU_W: f32 = 236.0;
 const ITEM_H: f32 = 32.0;
 /// The item with a line of explanation under its name.
@@ -260,7 +263,7 @@ impl Render for PirouetteApp {
             // Holds the keyboard focus; its keys bubble up to `on_key`.
             .child(div().absolute().size_0().track_focus(&self.focus));
         if let Some(full) = self.render_full(cx) {
-            return root.child(full).children(self.render_toast(cx)).into_any_element();
+            return root.child(full).children(self.render_toast()).into_any_element();
         }
 
         let settings = !self.editing() && self.tab == Tab::Settings;
@@ -320,7 +323,7 @@ impl Render for PirouetteApp {
             .children(self.render_pick(window, cx))
             .children(self.render_color(window, cx))
             .children(self.render_help(window, cx))
-            .children(self.render_toast(cx))
+            .children(self.render_toast())
             // Outer frame, drawn last so it sits on top of everything.
             .child(div().absolute().top_0().left_0().size_full().border_1().border_color(c(EDGE)))
             .into_any_element()
@@ -363,6 +366,10 @@ impl PirouetteApp {
                 cx.notify();
             }
             return;
+        }
+        if self.markup.as_ref().is_some_and(|m| m.view.grab.is_some()) {
+            let held = matches!(ev.pressed_button, Some(MouseButton::Right | MouseButton::Middle));
+            return self.move_picture(held.then_some(ev.position), cx);
         }
         if self.markup.as_ref().is_some_and(|m| m.live.is_some()) {
             match ev.pressed_button {
@@ -466,24 +473,33 @@ impl PirouetteApp {
             }
             return;
         }
-        // Everything but Delete acts on the clip the hero shows.
+        let many = self.grouped() > 0;
+        // Everything but Delete acts on the clip the hero shows, and on nothing
+        // with several picked.
         let shown = self.hero_clip().map(|c| c.path.clone());
         let act = match k {
             "enter" => Some(Act::Play),
             "e" if !m.secondary() => Some(Act::Edit),
             "d" if m.secondary() => Some(Act::Compress),
             "c" if m.secondary() => Some(Act::Copy),
+            // Holding the key down doesn't delete one after another.
+            "delete" | "backspace" if ev.is_held => None,
             "delete" => return self.delete_selected(cx),
             "backspace" if cfg!(target_os = "macos") => return self.delete_selected(cx),
-            "left" => return self.move_focus(-1, 0, cx),
-            "right" => return self.move_focus(1, 0, cx),
-            "up" => return self.move_focus(0, -1, cx),
-            "down" => return self.move_focus(0, 1, cx),
+            "left" => return self.move_focus(-1, 0, m.shift, cx),
+            "right" => return self.move_focus(1, 0, m.shift, cx),
+            "up" => return self.move_focus(0, -1, m.shift, cx),
+            "down" => return self.move_focus(0, 1, m.shift, cx),
+            "escape" if many => {
+                self.ungroup();
+                cx.notify();
+                None
+            }
             "menu" => return self.menu_from_keyboard(cx),
             "f10" if m.shift => return self.menu_from_keyboard(cx),
             _ => None,
         };
-        if let (Some(act), Some(p)) = (act, shown) {
+        if let (Some(act), Some(p), false) = (act, shown, many) {
             self.run_act(act, p, cx);
         }
     }
@@ -501,13 +517,13 @@ impl PirouetteApp {
         let path = if self.tab == Tab::Shots {
             if self.shots.focused_pos().is_none() {
                 self.shots.selected = None;
-                self.move_in_shots(0, 0, cx);
+                self.move_in_shots(0, 0, false, cx);
             }
             self.shots.selected.clone()
         } else {
             if self.focused_pos().is_none() {
                 self.selected = None;
-                self.move_focus(0, 0, cx);
+                self.move_focus(0, 0, false, cx);
             }
             self.selected.clone()
         };
@@ -637,6 +653,7 @@ impl PirouetteApp {
         let y = f32::from(m.pos.y).min(f32::from(vp.height) - menu_height(items) - 8.0).max(4.0);
         let size = self.clip(&path).map_or(0, |c| c.size);
 
+        let many = self.is_grouped(&path).then(|| format!("Delete {}", self.group_count()));
         let mut panel = menu_box("menu", x, y, MENU_W);
         for (i, it) in items.iter().enumerate() {
             if it.sep_before {
@@ -680,7 +697,7 @@ impl PirouetteApp {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .child(div().child(it.label))
+                        .child(div().child(many.clone().unwrap_or_else(|| it.label.into())))
                         .children(note.map(|n| {
                             div().text_size(px(11.5)).line_height(px(15.)).text_color(c(DIM)).truncate().child(n)
                         })),
@@ -741,7 +758,7 @@ impl PirouetteApp {
         Some(layer.child(panel).children(sizes).into_any_element())
     }
 
-    fn render_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_toast(&self) -> Option<AnyElement> {
         let t = self.toast.as_ref()?;
         // Not over the line about deleted ones either.
         let bottom = if self.editing() { FOOT_H + 12.0 } else { 14.0 + self.hint_space() };
@@ -763,28 +780,7 @@ impl PirouetteApp {
                 blur_radius: px(20.),
                 spread_radius: px(0.),
             }])
-            .child(div().min_w_0().child(t.text.clone()))
-            .when(t.undo.is_some(), |d| {
-                d.py(px(5.)).pr(px(6.)).child(
-                    div()
-                        .id("undo")
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(7.))
-                        .h(px(26.))
-                        .px(px(10.))
-                        .rounded(px(6.))
-                        .bg(c(BTN))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(c(BTN_HOVER)))
-                        .active(|s| s.bg(c(BTN_PRESS)))
-                        .child(crate::gfx::icon(Icon::Undo, TEXT))
-                        .child("Undo")
-                        .on_click(cx.listener(|this, _, _, cx| this.undo_delete(cx))),
-                )
-            });
+            .child(div().min_w_0().child(t.text.clone()));
         let pill: AnyElement = if t.closing {
             anim::exit(pill, ("toast-out", t.id), 150, 6.0).into_any_element()
         } else {
@@ -1017,7 +1013,7 @@ mod window_tests {
         assert!(!open(cx));
         // A ready-made one, two to the left, is still a click away.
         cx.simulate_click(button.center() - point(px(64.), px(0.)), Default::default());
-        assert_eq!(accent(cx), "pink");
+        assert_eq!(accent(cx), "blue");
         app.update(cx, |app, _| app.config.accent = "red".into());
         crate::theme::set_accent(crate::theme::Accent::Red);
     }
@@ -1442,7 +1438,7 @@ mod window_tests {
         app.update(cx, |app, cx| {
             app.set_word("shot_format", "jpg", cx);
             assert_eq!(app.config.shot_format, "jpg");
-            for key in ["shot_resize", "shot_cursor", "shot_copy", "shot_notifications"] {
+            for key in ["shot_resize", "shot_cursor", "shot_copy", "shot_sound", "shot_notifications"] {
                 let before = app.config.flag(key).copied().unwrap();
                 app.toggle_setting(key, cx);
                 assert_eq!(app.config.flag(key).copied(), Some(!before), "{key}");

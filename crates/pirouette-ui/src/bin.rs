@@ -13,6 +13,7 @@ use crate::anim::Tween;
 use crate::app::{PirouetteApp, Tab};
 use crate::backend::{self, Bin, Folders};
 use crate::fmt;
+use crate::group::failed;
 use crate::jobs;
 use crate::library;
 use crate::msg::Msg;
@@ -46,6 +47,9 @@ pub struct Page {
     pub visible: Vec<usize>,
     pub selected: Option<PathBuf>,
     pub ask: Option<Ask>,
+    /// What was deleted since the window opened, together what went together,
+    /// for Ctrl+Z.
+    pub undo: Vec<Vec<Deleted>>,
     /// The drawer, and how far it's up, 0 to 1.
     pub open: bool,
     pub slide: Tween,
@@ -64,6 +68,7 @@ impl Default for Page {
             visible: Vec::new(),
             selected: None,
             ask: None,
+            undo: Vec::new(),
             open: false,
             slide: Tween::sheet(0.0),
             pull: None,
@@ -137,6 +142,7 @@ impl PirouetteApp {
     pub fn open_drawer(&mut self, cx: &mut Context<Self>) {
         self.close_menu(false, cx);
         self.unpick_deleted();
+        self.ungroup();
         self.scroll_drawer(0);
         self.bin.open = true;
         self.bin.slide.retarget(Instant::now(), 1.0, Duration::from_millis(340));
@@ -300,6 +306,9 @@ impl PirouetteApp {
         let pos = self.bin.focused_pos();
         let (gone, kept) = std::mem::take(&mut self.bin.found.clips).into_iter().partition(|d| which(d));
         self.bin.found.clips = kept;
+        // There's nothing about them to undo any more.
+        self.bin.undo.iter_mut().for_each(|list| list.retain(|d| !which(d)));
+        self.bin.undo.retain(|list| !list.is_empty());
         self.bin_changed();
         self.bin.ask = None;
         if self.bin.selected.is_none()
@@ -313,41 +322,44 @@ impl PirouetteApp {
     pub fn restore_path(&mut self, path: &Path, cx: &mut Context<Self>) {
         let clip = self.bin.clips().iter().find(|d| d.clip.path == path).cloned();
         if let Some(d) = clip {
-            self.restore(d, cx);
+            self.restore(vec![d], cx);
         }
     }
 
-    fn restore(&mut self, d: Deleted, cx: &mut Context<Self>) {
-        let (_, ver) = self.take_from_bin(|other| other.clip.path == d.clip.path);
+    pub fn restore(&mut self, list: Vec<Deleted>, cx: &mut Context<Self>) {
+        let (_, ver) = self.take_from_bin(|other| list.iter().any(|d| d.clip.path == other.clip.path));
         let folders = self.folders();
         jobs::spawn(&self.tx, "restore", move |tx| {
-            let _ = tx.send(Msg::Restored(backend::restore(&d).map_err(|e| e.to_string())));
+            let back = list.iter().map(|d| backend::restore(d).map_err(|e| e.to_string()));
+            let _ = tx.send(Msg::Restored(back.collect()));
             look(tx, ver, &folders);
         });
         self.close_empty_drawer(cx);
         cx.notify();
     }
 
-    pub fn on_restored(&mut self, result: Result<PathBuf, String>, cx: &mut Context<Self>) {
-        match result {
-            Ok(path) => {
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let renamed = name.contains("(restored");
-                let shot = is_picture(&path);
-                if shot {
-                    self.shots.pending = Some(path);
-                    self.scan_shots_again();
-                } else {
-                    self.pending_select = Some(path);
-                    self.scan_clips_again();
-                }
-                if renamed {
-                    self.say(format!("Restored as “{name}”"), false, cx);
-                } else {
-                    self.say(if shot { "Back in your screenshots" } else { "Back in your clips" }, false, cx);
-                }
+    pub fn on_restored(&mut self, results: Vec<Result<PathBuf, String>>, cx: &mut Context<Self>) {
+        let n = results.len();
+        let (back, errors): (Vec<_>, Vec<_>) = results.into_iter().partition(|r| r.is_ok());
+        let errors: Vec<String> = errors.into_iter().filter_map(Result::err).collect();
+        let first = back.into_iter().flatten().next();
+        let shot = first.as_deref().is_some_and(is_picture);
+        let renamed = first.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+        if let Some(path) = first {
+            if shot {
+                self.shots.pending = Some(path);
+                self.scan_shots_again();
+            } else {
+                self.pending_select = Some(path);
+                self.scan_clips_again();
             }
-            Err(e) => self.say(format!("Couldn't restore: {e}"), true, cx),
+        }
+        if let Some(text) = failed("restore", n, &errors) {
+            self.say(text, true, cx);
+        } else if let Some(name) = renamed.filter(|name| n == 1 && name.contains("(restored")) {
+            self.say(format!("Restored as “{name}”"), false, cx);
+        } else {
+            self.say(if shot { "Back in your screenshots" } else { "Back in your clips" }, false, cx);
         }
     }
 
@@ -374,13 +386,6 @@ impl PirouetteApp {
         });
         self.close_empty_drawer(cx);
         cx.notify();
-    }
-
-    /// Bring back what was just deleted, while its message is up.
-    pub fn undo_delete(&mut self, cx: &mut Context<Self>) {
-        let Some(d) = self.toast.as_mut().and_then(|t| t.undo.take()) else { return };
-        self.toast = None;
-        self.restore(*d, cx);
     }
 
     /// To another one in the drawer.

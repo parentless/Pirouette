@@ -255,10 +255,9 @@ impl Overlay {
         c.round(panel.grown(-px(1).max(1)), px(9), MENU, 256);
         for b in &self.buttons {
             let hover = over == Some(b.action);
-            // The accent darkened, so white text stands out on any of them.
             let color = match (b.action, hover) {
-                (Action::Save, false) => mix(accent, 0, 104),
-                (Action::Save, true) => mix(accent, 0, 80),
+                (Action::Save, false) => darkened(accent, 152),
+                (Action::Save, true) => darkened(accent, 176),
                 (_, false) => BUTTON,
                 (_, true) => BUTTON_HOVER,
             };
@@ -277,6 +276,14 @@ enum Item {
 pub fn dimmed(picture: &Picture) -> Picture {
     let pixels = picture.pixels.iter().map(|&p| mix(p, SHADE, 154) | OPAQUE).collect();
     Picture { pixels, ..*picture }
+}
+
+/// `keep` of 256 parts of a colour, or less of a very bright one, so that white
+/// text stands out on it.
+fn darkened(color: u32, keep: u32) -> u32 {
+    let part = |shift: u32, weight: u32| (color >> shift & 0xff) * weight;
+    let light = ((part(16, 77) + part(8, 150) + part(0, 29)) >> 8).max(1);
+    mix(color, 0, 256 - keep.min(keep * 190 / light))
 }
 
 /// `a` with `amount` of 256 parts of `b`.
@@ -493,6 +500,18 @@ mod tests {
             draw(&mut fresh, &shown, bright.area());
             assert!(canvas == fresh, "step {i}");
         }
+    }
+
+    #[test]
+    fn white_text_stands_out_on_any_colour() {
+        assert_eq!(darkened(0xf14d58, 152), mix(0xf14d58, 0, 104));
+        assert_eq!(darkened(0, 152), 0);
+        for color in [0xffffff, 0xffff00, 0x00ffff, 0x00ff00, 0xc1c1c1, 0xf0a300, 0x4b99fe] {
+            let (rest, hover) = (darkened(color, 152), darkened(color, 176));
+            let green = |c: u32| c >> 8 & 0xff;
+            assert!(green(rest) <= 0x9a && green(rest) < green(hover), "{color:06x}: {rest:06x} {hover:06x}");
+        }
+        assert_eq!((darkened(0xffffff, 152), darkened(0xffffff, 176)), (0x707070, 0x828282));
     }
 
     #[test]

@@ -209,9 +209,11 @@ fn unused_path(folder: &str, stem: &str, kind: Kind, extension: &str, exists: im
 fn accent_color(name: &str) -> u32 {
     let own = || name.strip_prefix('#').filter(|h| h.len() == 6).and_then(|h| u32::from_str_radix(h, 16).ok());
     match name {
+        "blue" => 0x4b99fe,
+        "white" => 0xffffff,
+        // The window offered these up to 0.0.20.
         "amber" => 0xf0a300,
         "green" => 0x4fc470,
-        "blue" => 0x4b99fe,
         "purple" => 0xa773fe,
         "pink" => 0xf164af,
         "grey" => 0xc1c1c1,
@@ -545,7 +547,7 @@ mod tests {
 
     #[test]
     fn the_box_has_the_windows_colour() {
-        assert_eq!(["red", "blue", "#ff8800", "#nope"].map(accent_color), [0xf14d58, 0x4b99fe, 0xff8800, 0xf14d58]);
+        assert_eq!(["red", "blue", "white", "green", "#ff8800", "#nope"].map(accent_color), [0xf14d58, 0x4b99fe, 0xffffff, 0x4fc470, 0xff8800, 0xf14d58]);
     }
 
     #[test]

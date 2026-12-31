@@ -372,6 +372,16 @@ impl PirouetteApp {
             only_if(
                 on,
                 self.switch_row(
+                    "shot_sound",
+                    "Play a sound when one is taken",
+                    "It's the same sound as for clips, which you can change under Clips.",
+                    now,
+                    cx,
+                ),
+            ),
+            only_if(
+                on,
+                self.switch_row(
                     "shot_notifications",
                     "Show a notification when one is saved",
                     "You'll still hear about it if something goes wrong.",

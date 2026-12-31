@@ -71,20 +71,15 @@ pub const CLOSE: u32 = 0xc42b3a;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Accent {
     Red,
-    Amber,
-    Green,
     Blue,
-    Purple,
-    Pink,
-    Grey,
+    White,
     /// Any colour, 0xRRGGBB.
     Own(u32),
 }
 
 impl Accent {
     /// The ready-made ones, in the order of `ACCENTS`.
-    pub const ALL: [Accent; 7] =
-        [Accent::Red, Accent::Amber, Accent::Green, Accent::Blue, Accent::Purple, Accent::Pink, Accent::Grey];
+    pub const ALL: [Accent; 3] = [Accent::Red, Accent::Blue, Accent::White];
 
     /// As a number: its place in `ALL`, or a colour with a mark above it.
     fn code(self) -> u32 {
@@ -109,7 +104,7 @@ impl Accent {
     pub fn name(self) -> &'static str {
         match self {
             Accent::Own(_) => "Your own",
-            _ => ["Red", "Amber", "Green", "Blue", "Purple", "Pink", "Grey"][self.code() as usize],
+            _ => ["Red", "Blue", "White"][self.code() as usize],
         }
     }
 
@@ -123,12 +118,8 @@ impl Accent {
     fn recipe(self) -> (f32, f32, f32) {
         match self {
             Accent::Red => (0.0, 1.0, 0.0),
-            Accent::Amber => (75.0, 0.85, 0.12),
-            Accent::Green => (150.0, 0.8, 0.08),
             Accent::Blue => (256.0, 0.95, 0.03),
-            Accent::Purple => (298.0, 1.0, 0.02),
-            Accent::Pink => (350.0, 0.95, 0.05),
-            Accent::Grey => (0.0, 0.0, 0.16),
+            Accent::White => Accent::Own(0xffffff).recipe(),
             Accent::Own(rgb) => {
                 let (red, own) = (to_oklab(RED), to_oklab(visible(rgb)));
                 let strength = own[1].hypot(own[2]) / red[1].hypot(red[2]);
@@ -182,8 +173,10 @@ pub fn shade(v: u32, accent: Accent) -> u32 {
     if accent == Accent::Red || matches!(v, DANGER | WARN | CLOSE | 0xffffff | 0x000000) {
         return v;
     }
-    if let (Accent::Own(rgb), RED) = (accent, v) {
-        return visible(rgb); // the very colour that was picked
+    match (accent, v) {
+        (Accent::Own(rgb), RED) => return visible(rgb), // the very colour that was picked
+        (Accent::White, RED) => return 0xffffff,
+        _ => {}
     }
     let (hue, strength, lighter) = accent.recipe();
     let [l, a, b] = to_oklab(v);
@@ -325,7 +318,7 @@ mod tests {
                 assert_ne!(shade(RED, a), shade(RED, *b));
             }
         }
-        let grey = shade(SEL, Accent::Grey);
+        let grey = shade(SEL, Accent::White);
         assert_eq!((grey >> 16, (grey >> 8) & 0xff), (grey & 0xff, grey & 0xff));
         assert_eq!(Accent::from_key("plaid"), Accent::Red);
     }
@@ -335,7 +328,7 @@ mod tests {
     #[test]
     fn the_recorder_knows_the_ready_made_ones() {
         let all = Accent::ALL.map(|a| shade(RED, a));
-        assert_eq!(all, [0xf14d58, 0xf0a300, 0x4fc470, 0x4b99fe, 0xa773fe, 0xf164af, 0xc1c1c1], "{all:06x?}");
+        assert_eq!(all, [0xf14d58, 0x4b99fe, 0xffffff], "{all:06x?}");
     }
 
     #[test]

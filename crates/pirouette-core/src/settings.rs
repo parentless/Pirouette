@@ -31,7 +31,19 @@ pub fn config_dir() -> PathBuf {
 pub const COMPRESS_SIZES: [u32; 7] = [8, 10, 15, 20, 25, 50, 100];
 
 /// The window's ready-made colours. Any other is "#rrggbb".
-pub const ACCENTS: [&str; 7] = ["red", "amber", "green", "blue", "purple", "pink", "grey"];
+pub const ACCENTS: [&str; 3] = ["red", "blue", "white"];
+/// There were more of them up to 0.0.20. Whoever has one keeps it, as a colour
+/// of their own. The recorder's `accent_color` in src/shot.rs has them too.
+const OLD_ACCENTS: [(&str, u32); 5] =
+    [("amber", 0xf0a300), ("green", 0x4fc470), ("purple", 0xa773fe), ("pink", 0xf164af), ("grey", 0xc1c1c1)];
+
+/// `accent` as config.toml has it. `None` for what isn't a colour.
+fn read_accent(text: String) -> Option<String> {
+    match OLD_ACCENTS.iter().find(|(name, _)| *name == text) {
+        Some((_, rgb)) => Some(format_color(*rgb)),
+        None => (ACCENTS.contains(&text.as_str()) || parse_color(&text).is_some()).then_some(text),
+    }
+}
 
 /// 0xRRGGBB of "#ff8800", in capitals or not, with or without the #.
 pub fn parse_color(text: &str) -> Option<u32> {
@@ -142,6 +154,8 @@ pub struct Config {
     /// "png" | "jpg"
     pub shot_format: String,
     pub shot_folder: PathBuf,
+    /// Unless it's set, it's as `save_sound`.
+    pub shot_sound: bool,
     pub shot_notifications: bool,
 }
 
@@ -176,6 +190,7 @@ impl Config {
             "shot_resize" => &mut self.shot_resize,
             "shot_cursor" => &mut self.shot_cursor,
             "shot_copy" => &mut self.shot_copy,
+            "shot_sound" => &mut self.shot_sound,
             "shot_notifications" => &mut self.shot_notifications,
             _ => return None,
         })
@@ -285,6 +300,7 @@ fn default_config(home: Option<String>) -> Config {
         shot_copy: true,
         shot_format: "png".into(),
         shot_folder: base.join("Pictures").join("Pirouette"),
+        shot_sound: true,
         shot_notifications: true,
     }
 }
@@ -332,7 +348,7 @@ fn parse_config(cfg: &mut Config, text: &str) {
             "shot_folder" if !text.is_empty() => cfg.shot_folder = PathBuf::from(text),
             "shot_format" if matches!(text.as_str(), "png" | "jpg") => cfg.shot_format = text,
             "theme" if matches!(text.as_str(), "system" | "light" | "dark") => cfg.theme = text,
-            "accent" if ACCENTS.contains(&text.as_str()) || parse_color(&text).is_some() => cfg.accent = text,
+            "accent" => cfg.accent = read_accent(text).unwrap_or(std::mem::take(&mut cfg.accent)),
             "video_format" if matches!(text.as_str(), "h264" | "hevc") => cfg.video_format = text,
             "gpu_priority" if matches!(text.as_str(), "low" | "normal" | "high") => cfg.gpu_priority = text,
             "system_audio_device" => cfg.system_audio_device = text,
@@ -340,6 +356,9 @@ fn parse_config(cfg: &mut Config, text: &str) {
             "save_sound_file" => cfg.save_sound_file = text,
             _ => {}
         }
+    }
+    if !text.lines().any(|line| line.trim_start().starts_with("shot_sound")) {
+        cfg.shot_sound = cfg.save_sound;
     }
 }
 
@@ -682,7 +701,7 @@ mod tests {
             ("save_sound_file", r"C:\Sounds\my ding.wav".into()),
             ("notifications", "false".into()),
             ("theme", "dark".into()),
-            ("accent", "green".into()),
+            ("accent", "white".into()),
             ("gpu_priority", "high".into()),
             ("low_impact", "true".into()),
             ("start_with_windows", "true".into()),
@@ -709,6 +728,8 @@ mod tests {
             ("shot_notifications", "false".into()),
         ];
         save_keys(&d, &updates).unwrap();
+        assert!(!load_config(&d).shot_sound, "as for clips, until it's set");
+        save_keys(&d, &[("shot_sound", "true".into())]).unwrap();
         let wanted = Config {
             hotkey_modifiers: 6,
             hotkey_key: 112,
@@ -736,7 +757,7 @@ mod tests {
             save_sound_file: r"C:\Sounds\my ding.wav".into(),
             notifications: false,
             theme: "dark".into(),
-            accent: "green".into(),
+            accent: "white".into(),
             gpu_priority: "high".into(),
             low_impact: true,
             start_with_windows: true,
@@ -760,6 +781,7 @@ mod tests {
             shot_copy: false,
             shot_format: "jpg".into(),
             shot_folder: r"D:\Shots".into(),
+            shot_sound: true,
             shot_notifications: false,
         };
         assert_eq!(load_config(&d), wanted);
@@ -782,6 +804,11 @@ mod tests {
         assert_eq!(load_config(&d).accent, "#0a8cff");
         std::fs::write(d.join("config.toml"), "accent = \"#nope\"\n").unwrap();
         assert_eq!(load_config(&d).accent, "red");
+        // Those that aren't offered any more look the same as before.
+        for (name, now) in [("green", "#4fc470"), ("grey", "#c1c1c1"), ("white", "white"), ("blue", "blue")] {
+            std::fs::write(d.join("config.toml"), format!("accent = \"{name}\"\n")).unwrap();
+            assert_eq!(load_config(&d).accent, now);
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

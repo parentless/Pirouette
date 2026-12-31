@@ -10,6 +10,7 @@ mod dither;
 mod editor;
 mod fmt;
 mod gfx;
+mod group;
 mod hero;
 mod hotkey;
 mod icons;

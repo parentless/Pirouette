@@ -9,7 +9,6 @@ use async_channel::Receiver;
 use std::time::{Duration, Instant};
 
 use pirouette_core::clips::ClipInfo;
-use pirouette_core::recycled::Deleted;
 use pirouette_core::settings::{AudioTrouble, Config, RecorderStatus};
 use gpui::{
     AppContext, Bounds, Context, Entity, FocusHandle, ListAlignment, ListState, Pixels, Point, RenderImage,
@@ -22,6 +21,7 @@ use crate::bin;
 use crate::editor::Editor;
 use crate::markup::{Brush, Markup};
 use crate::gfx;
+use crate::group::Group;
 use crate::hero::HeroState;
 use crate::icons::Icon;
 use crate::jobs::{self, CompressReq, ThumbPool, Tx};
@@ -34,7 +34,7 @@ use crate::settings::{self, OpenPick, Pick, Recording};
 use crate::shots;
 use crate::trace;
 use crate::update;
-use crate::view::{MENU, MenuItem, SHOT_MENU};
+use crate::view::{GROUP_MENU, MENU, MenuItem, SHOT_MENU};
 use crate::view_color::ColorPick;
 use crate::view_full::Full;
 use crate::view_settings::Part;
@@ -102,8 +102,6 @@ pub struct Toast {
     pub id: u64,
     pub text: String,
     pub error: bool,
-    /// The clip this is about, to bring it back from the Recycle Bin.
-    pub undo: Option<Box<Deleted>>,
     pub closing: bool,
 }
 
@@ -137,6 +135,11 @@ pub struct PirouetteApp {
     pub thumb_order: VecDeque<PathBuf>,
     pub pool: Arc<ThumbPool>,
     pub selected: Option<PathBuf>,
+    /// More than one that's picked.
+    pub group: Group,
+    /// On their way to the Recycle Bin, and whether to undo that right away.
+    pub deleting: Vec<HashSet<PathBuf>>,
+    pub undo_soon: bool,
     pub pending_select: Option<PathBuf>,
     pub discord_ok: HashSet<PathBuf>,
     pub fresh: HashMap<PathBuf, Instant>,
@@ -279,6 +282,9 @@ impl PirouetteApp {
             thumb_order: VecDeque::new(),
             pool,
             selected: None,
+            group: Group::default(),
+            deleting: Vec::new(),
+            undo_soon: false,
             pending_select: None,
             discord_ok: HashSet::new(),
             fresh: HashMap::new(),
@@ -384,7 +390,7 @@ impl PirouetteApp {
     }
 
     /// Demo only: jump straight to a screen so it can be screenshotted
-    /// (`PIROUETTE_DEMO_STATE=settings|video|performance|app|colour|menu|editor|trim|play|best|compress|search|deleted|draw|shots|shotmenu|shotsettings|hero`).
+    /// (`PIROUETTE_DEMO_STATE=settings|video|performance|app|colour|menu|editor|trim|play|best|compress|search|deleted|draw|drawzoom|group|shots|shotmenu|shotsettings|hero`).
     fn demo_state(&mut self, cx: &mut Context<Self>) {
         let Ok(state) = std::env::var("PIROUETTE_DEMO_STATE") else { return };
         cx.spawn(async move |this, cx| {
@@ -428,9 +434,12 @@ impl PirouetteApp {
                         app.show_part(Part::Audio, cx);
                     }
                     ("shots", _) => app.show_side(Tab::Shots, cx),
-                    ("draw", _) => {
+                    ("draw" | "drawzoom", _) => {
                         app.show_side(Tab::Shots, cx);
                         app.demo_markup(cx);
+                        if state == "drawzoom" {
+                            app.demo_zoom(cx);
+                        }
                     }
                     ("shotmenu", _) => {
                         app.show_side(Tab::Shots, cx);
@@ -489,7 +498,11 @@ impl PirouetteApp {
                     ("compress", Some(p)) => app.compress_clip(&p, cx),
                     ("search", _) => app.search.update(cx, |s, cx| s.set_text("val", cx)),
                     ("deleted", _) => app.demo_deleted(cx),
-                    ("undo", Some(p)) => app.run_act(Act::Delete, p, cx),
+                    ("group", Some(p)) => {
+                        app.select(p);
+                        let to = app.clips.get(4).map(|c| c.path.clone()).unwrap_or_default();
+                        app.reach(&to, false);
+                    }
                     ("help", _) => app.toggle_help(cx),
                     ("hero", _) => app.selected = app.clips.get(2).map(|c| c.path.clone()),
                     _ => {}
@@ -522,6 +535,20 @@ impl PirouetteApp {
             mark(Kind::Text(at(0.27, 0.60), "he was right here".into()), 4, 52.0),
             mark(Kind::Box(at(0.018, 0.845), at(0.229, 0.955)), 2, 7.0),
         ]);
+    }
+
+    /// The wheel turned a few times over the arrow.
+    fn demo_zoom(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            let _ = this.update(cx, |app, cx| {
+                let Some(b) = app.markup.as_ref().map(|m| m.place.get()) else { return };
+                let position = gpui::point(b.origin.x + b.size.width * 0.66, b.origin.y + b.size.height * 0.42);
+                let delta = gpui::ScrollDelta::Lines(gpui::point(0., 9.));
+                app.zoom_picture(&gpui::ScrollWheelEvent { position, delta, ..Default::default() }, cx);
+            });
+        })
+        .detach();
     }
 
     fn demo_pick(&mut self, pick: Pick, cx: &mut Context<Self>) {
@@ -672,8 +699,8 @@ impl PirouetteApp {
             }
             Msg::Shots { folder, shots } => return self.on_shots(folder, shots, cx),
             Msg::Bin { ver, bin } => return self.on_bin(ver, bin, cx),
-            Msg::Trashed { undo } => self.say_deleted(undo, cx),
-            Msg::Restored(result) => self.on_restored(result, cx),
+            Msg::Trashed { paths, undo, errors } => self.on_trashed(paths, undo, errors, cx),
+            Msg::Restored(results) => self.on_restored(results, cx),
             Msg::Status(s) => {
                 self.status = s;
                 let line = self.status_line();
@@ -783,7 +810,8 @@ impl PirouetteApp {
 
     // ------------------------------------------------------------- listing
 
-    fn apply_scan(&mut self, clips: Vec<ClipInfo>, cx: &mut Context<Self>) -> bool {
+    fn apply_scan(&mut self, mut clips: Vec<ClipInfo>, cx: &mut Context<Self>) -> bool {
+        clips.retain(|c| !self.is_going(c));
         let same = self.loaded
             && self.clips.len() == clips.len()
             && self.clips.iter().zip(&clips).all(|(a, b)| a.path == b.path && a.size == b.size && a.modified == b.modified);
@@ -815,6 +843,11 @@ impl PirouetteApp {
         }
         if let Some(p) = self.pending_select.take() {
             if self.clips.iter().any(|c| c.path == p) {
+                // Not while they're picking several: Delete would then be about
+                // this one.
+                if self.grouped() > 0 {
+                    return true;
+                }
                 self.selected = Some(p);
                 if !self.bin.open {
                     self.unpick_deleted();
@@ -867,6 +900,7 @@ impl PirouetteApp {
         }
         *filter = game.to_string();
         self.close_menu(false, cx);
+        self.ungroup();
         self.unpick_deleted();
         self.shots.shape = None;
         self.refilter();
@@ -881,9 +915,11 @@ impl PirouetteApp {
         self.visible.iter().position(|&i| &self.clips[i].path == sel)
     }
 
-    pub fn move_focus(&mut self, dx: i32, dy: i32, cx: &mut Context<Self>) {
+    /// To another clip, with `extend` taking all on the way.
+    pub fn move_focus(&mut self, dx: i32, dy: i32, extend: bool, cx: &mut Context<Self>) {
         if let Some(pos) = library::move_focus(self.focused_pos(), self.visible.len(), self.cols, dx, dy) {
-            self.selected = Some(self.clips[self.visible[pos]].path.clone());
+            let path = self.clips[self.visible[pos]].path.clone();
+            if extend { self.reach(&path, false) } else { self.select(path) }
             self.reveal = Some(false);
             self.hero.next_dur = Some(Duration::from_millis(120));
             cx.notify();
@@ -950,21 +986,8 @@ impl PirouetteApp {
         if error && !backend::is_demo() {
             crate::trace::log(&format!("told the user: {text}"));
         }
-        self.toast = Some(Toast { id, text, error, undo: None, closing: false });
+        self.toast = Some(Toast { id, text, error, closing: false });
         self.hold_toast(id, if error { 4500 } else { 2600 }, cx);
-        cx.notify();
-    }
-
-    /// Say that something was deleted, with a button to bring it back if it's in
-    /// the Recycle Bin.
-    fn say_deleted(&mut self, undo: Option<Box<Deleted>>, cx: &mut Context<Self>) {
-        if undo.is_none() {
-            return self.say("Deleted", false, cx);
-        }
-        let id = self.next_id();
-        self.toast = Some(Toast { id, text: "Moved to the Recycle Bin".into(), error: false, undo, closing: false });
-        // Time to change one's mind.
-        self.hold_toast(id, 6000, cx);
         cx.notify();
     }
 
@@ -990,19 +1013,14 @@ impl PirouetteApp {
 
     // ---------------------------------------------------------------- menu
 
-    /// The clip, or the screenshot on their page.
-    pub fn select(&mut self, path: PathBuf) {
-        self.unpick_deleted();
-        match self.tab {
-            Tab::Shots => self.shots.selected = Some(path),
-            _ => self.selected = Some(path),
-        }
-    }
-
     pub fn open_menu(&mut self, path: PathBuf, pos: Point<Pixels>, animate: bool, cx: &mut Context<Self>) {
         let ver = self.next_id();
-        self.select(path.clone());
-        let items: &[MenuItem] = if self.tab == Tab::Shots { &SHOT_MENU } else { &MENU };
+        let items: &[MenuItem] = if self.is_grouped(&path) {
+            &GROUP_MENU
+        } else {
+            self.select(path.clone());
+            if self.tab == Tab::Shots { &SHOT_MENU } else { &MENU }
+        };
         self.menu = Some(Menu { path, items, pos, sel: if animate { None } else { Some(0) }, sizes: Tween::at(0.0), hover: 0, animate, ver, closing: false });
         cx.notify();
     }
@@ -1070,6 +1088,9 @@ impl PirouetteApp {
             return self.show_sizes(true, cx);
         }
         self.close_menu(false, cx);
+        if act == Act::Delete {
+            return self.delete(path, cx);
+        }
         self.select(path.clone());
         match act {
             Act::Play => self.play(&path, cx),
@@ -1081,12 +1102,10 @@ impl PirouetteApp {
                 }
             }
             Act::Compress => self.compress_clip(&path, cx),
-            Act::CompressTo => {}
+            Act::CompressTo | Act::Delete => {}
             Act::Copy => self.copy_clip(&path, cx),
             Act::Open => self.open_shot(&path, cx),
             Act::CopyPicture => self.copy_shot(&path),
-            Act::Delete if self.tab == Tab::Shots => self.delete_shot(&path, cx),
-            Act::Delete => self.delete_clip(&path, cx),
         }
     }
 
@@ -1103,52 +1122,6 @@ impl PirouetteApp {
             Err(e) => jobs::toast(tx, e, true),
         });
         cx.notify();
-    }
-
-    fn delete_clip(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if self.jobs.contains_key(path) {
-            self.say("This clip is being compressed", true, cx);
-            return;
-        }
-        let pos = self.focused_pos();
-        let folder = self.config.save_folder.clone();
-        self.trash(path, move |tx| {
-            let clips = backend::scan(&folder);
-            let _ = tx.send(Msg::Scanned { folder, clips });
-        });
-        // Optimistic: the card goes away now; the scan confirms.
-        self.clips.retain(|c| c.path != path);
-        self.drop_thumb(path, cx);
-        self.games = backend::games(&self.clips);
-        self.refilter();
-        self.selected = pos
-            .and_then(|i| self.visible.get(i.min(self.visible.len().saturating_sub(1))))
-            .map(|&i| self.clips[i].path.clone());
-        cx.notify();
-    }
-
-    /// Move a file to the Recycle Bin, say so, and then see what's left.
-    pub fn trash(&mut self, path: &Path, then: impl FnOnce(&Tx) + Send + 'static) {
-        let p = path.to_path_buf();
-        let folders = self.folders();
-        let ver = self.bin.change();
-        // Not an older one that had the same name.
-        let since = std::time::SystemTime::now() - Duration::from_secs(5);
-        jobs::spawn(&self.tx, "delete", move |tx| {
-            let trashed = backend::trash(&p);
-            let deleted = bin::look(tx, ver, &folders);
-            match trashed {
-                // Windows skips the Recycle Bin for some files, like very big
-                // ones or those on a network drive, so only what's there can
-                // come back.
-                Ok(_) => {
-                    let undo = deleted.into_iter().find(|d| d.original == p && d.at >= since).map(Box::new);
-                    let _ = tx.send(Msg::Trashed { undo });
-                }
-                Err(e) => jobs::toast(tx, format!("Couldn't delete: {e}"), true),
-            }
-            then(tx);
-        });
     }
 
     // ------------------------------------------------------------ compress

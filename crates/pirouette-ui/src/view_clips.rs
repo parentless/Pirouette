@@ -297,6 +297,7 @@ impl PirouetteApp {
         self.want_thumb(clip, &clip.path);
         let path = clip.path.clone();
         let selected = self.selected.as_ref() == Some(&path);
+        let grouped = self.is_grouped(&path);
         let job = self.jobs.get(&path).map(|j| (j.shown, j.note.clone()));
         let group: SharedString = format!("card-{pos}").into();
         let th = (cw * 9.0 / 16.0).round();
@@ -309,8 +310,8 @@ impl PirouetteApp {
             .size_full()
             .rounded(px(7.))
             .group_hover(group.clone(), |s| s.bg(ca(0xffffff, 0x12)));
-        outline = if selected {
-            outline.border(px(1.5)).border_color(c(RED))
+        outline = if selected || grouped {
+            outline.border(px(1.5)).border_color(c(RED)).when(grouped, |d| d.bg(ca(RED, 0x30)))
         } else {
             outline.border_1().border_color(ca(0xffffff, 0x12))
         };
@@ -368,9 +369,9 @@ impl PirouetteApp {
             .w(px(cw))
             .h(px(ch))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                this.select(p_click.clone());
+                this.click_card(&p_click, ev.modifiers());
                 window.focus(&this.focus);
-                if ev.click_count() >= 2 {
+                if ev.click_count() >= 2 && ev.modifiers() == Default::default() {
                     this.run_act(Act::Edit, p_click.clone(), cx);
                 }
                 cx.notify();
