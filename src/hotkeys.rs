@@ -10,6 +10,9 @@
 //!    is set the moment the hotkey's modifiers are held, and gone once they
 //!    aren't. Keys do wait for a hook, so it's never there for normal typing or
 //!    playing, and it runs on a thread that does nothing else.
+//!
+//! While an app running as administrator is in front, 2 and 3 hear nothing. For
+//! those there's a helper with the same listener and more rights: see admin.rs.
 
 use crate::prelude::*;
 
@@ -120,7 +123,7 @@ impl Hotkeys {
         if self.keys.iter().all(|k| k.1 == 0) {
             return;
         }
-        self.listener = Listener::start(hwnd, self.keys);
+        self.listener = Listener::start(hwnd, self.keys.to_vec());
         if self.listener.is_none() {
             log!("couldn't listen to the keyboard, so another app can keep a hotkey from working");
         }
@@ -172,13 +175,15 @@ impl Hotkeys {
 }
 
 /// The thread behind raw input and the hook. Ends when dropped.
-struct Listener {
+pub struct Listener {
     thread: Option<thread::JoinHandle>,
     id: u32,
 }
 
 impl Listener {
-    fn start(app: HWND, keys: [Keys; COUNT]) -> Option<Self> {
+    /// `app` gets a WM_HEARD for each press, with the key's place in `keys`,
+    /// counted from 1. For ours, that's what `ALL` has.
+    pub fn start(app: HWND, keys: Vec<Keys>) -> Option<Self> {
         let listening = Arc::new(AtomicBool::new(false));
         let id = Arc::new(AtomicU32::new(0));
         let ready = unsafe { CreateEventW(None, true, false, None) }.ok()?;
@@ -212,7 +217,7 @@ impl Drop for Listener {
     }
 }
 
-fn listen(app: HWND, keys: [Keys; COUNT], ready: impl FnOnce(bool)) {
+fn listen(app: HWND, keys: Vec<Keys>, ready: impl FnOnce(bool)) {
     // Keys wait for the hook, so nothing may keep it from running, a busy game
     // included. It only ever has a few microseconds of work.
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
@@ -227,7 +232,7 @@ fn listen(app: HWND, keys: [Keys; COUNT], ready: impl FnOnce(bool)) {
         }
         return ready(false);
     }
-    EAR.with(|e| *e.borrow_mut() = Some(Ear { app, keys, down: None }));
+    EAR.with(|e| *e.borrow_mut() = Some(Ear { app, keys: keys.clone(), down: None }));
     ready(true);
 
     let mut hook: Option<HHOOK> = None;
@@ -272,7 +277,7 @@ struct Key {
 
 struct Ear {
     app: HWND,
-    keys: [Keys; COUNT],
+    keys: Vec<Keys>,
     /// The key that last went down, and when that was last heard of.
     down: Option<(u32, i64)>,
 }
@@ -321,7 +326,7 @@ impl Ear {
         // Shift is often held in a game, to run, and shouldn't get in the way.
         let find = |held| self.keys.iter().position(|k| *k == (held, vk));
         let i = find(held).or_else(|| find(held & !MOD_SHIFT.0))?;
-        Some(ALL[i])
+        Some(i as i32 + 1)
     }
 
     /// Raw input calls the number pad's keys Home, Up and so on, whether Num
@@ -415,14 +420,14 @@ mod tests {
     const SHIFT: u32 = MOD_SHIFT.0;
     const MS: i64 = SECOND / 1000;
 
-    /// Raw input goes to one window per process.
-    static KEYBOARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // Raw input goes to one window per process, and which keys are heard
+    // depends on the window in front, so these tests take turns with those
+    // that open windows.
+    use crate::pick::tests::DESKTOP as KEYBOARD;
 
     /// The first two hotkeys, without the ones for screenshots.
     fn ear(two: [Keys; 2]) -> Ear {
-        let mut keys = [(0, 0); COUNT];
-        keys[..2].copy_from_slice(&two);
-        Ear { app: HWND::default(), keys, down: None }
+        Ear { app: HWND::default(), keys: two.to_vec(), down: None }
     }
 
     fn down(vk: u32) -> Key {
@@ -475,11 +480,12 @@ mod tests {
         let alt = MOD_ALT.0;
         assert_eq!(chosen(&cfg)[2..], [(alt, 0x7a), (alt, 0x7b), (CTRL | alt, 0x7a)]);
         let mut e = ear([(0, 0); 2]);
-        e.keys = chosen(&cfg);
+        e.keys = chosen(&cfg).to_vec();
         assert_eq!(e.on_key(down(0x7a), 0, || alt), Some(SHOT_SCREEN));
         e.on_key(up(0x7a), 0, || alt);
         assert_eq!(e.on_key(down(0x7a), 0, || CTRL | alt), Some(SHOT_PICK));
         assert_eq!(e.on_key(down(0x7b), 0, || alt), Some(SHOT_WINDOW));
+        assert_eq!(ALL, [1, 2, 3, 4, 5]); // counted from 1, for the listener
         cfg.screenshots = false;
         assert_eq!(chosen(&cfg)[2..], [(0, 0); 3]);
         assert_ne!(chosen(&cfg)[0].1, 0);
@@ -554,6 +560,10 @@ mod tests {
         }
     }
 
+    fn in_front(hwnd: HWND) -> bool {
+        unsafe { GetForegroundWindow() == hwnd }
+    }
+
     fn send(vk: u32, up: bool) -> bool {
         let flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
         let ki = KEYBDINPUT { wVk: VIRTUAL_KEY(vk as u16), dwFlags: flags, ..Default::default() };
@@ -622,8 +632,15 @@ mod tests {
             return;
         }
         let (other, ours) = (window(), window());
+        // With an app in front that has more rights than this one, only Windows'
+        // own hotkeys work. So this is in front itself.
+        let front = unsafe {
+            let (class, style) = (w!("STATIC"), WS_POPUP | WS_VISIBLE);
+            CreateWindowExW(WS_EX_TOPMOST, class, w!(""), style, 0, 0, 200, 100, None, None, None, None).unwrap()
+        };
+        let _ = unsafe { SetForegroundWindow(front) };
         let mut h = Hotkeys::default();
-        let mut report = String::new();
+        let mut report = format!("{} in front; ", if in_front(front) { "we're" } else { "something else is" });
 
         h.take(ours, &config(CTRL, KEY));
         assert_eq!(h.hold[0], Hold::Ours);
@@ -655,7 +672,9 @@ mod tests {
         app.join().unwrap();
 
         h.release(ours);
+        report += if in_front(front) { "; still" } else { "; no longer" };
         unsafe {
+            let _ = DestroyWindow(front);
             let _ = DestroyWindow(other);
             let _ = DestroyWindow(ours);
         }

@@ -33,6 +33,9 @@ pub struct Devices {
 pub struct Recorder {
     /// Add or remove the Windows startup entry; says whether that worked.
     pub set_autostart: fn(bool) -> bool,
+    /// Have hotkeys work in games that run as administrator, or stop doing so.
+    /// Waits for the user to answer Windows' question.
+    pub set_admin_games: fn(bool) -> Result<(), String>,
     pub devices: fn() -> Devices,
     /// Exe names of the apps with sound open.
     pub apps_with_audio: fn() -> Vec<String>,
@@ -52,6 +55,7 @@ impl Default for Recorder {
     fn default() -> Self {
         Self {
             set_autostart: |_| false,
+            set_admin_games: |_| Err("This only works on Windows".into()),
             devices: Devices::default,
             apps_with_audio: Vec::new,
             running_apps: Vec::new,

@@ -27,7 +27,7 @@ use crate::spill::{self, Spill};
 use crate::status::{StatusFile, WAITING};
 use crate::trouble::{self, Trouble};
 use crate::util::{copy_wide, hotkey_name, wide};
-use crate::{clock, icon, log, mux, pick, settings, theme, util};
+use crate::{admin, clock, icon, log, mux, pick, settings, theme, util};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_CLIP_SAVED: u32 = WM_APP + 2;
@@ -69,6 +69,15 @@ const CMD_SHOT: usize = 106;
 
 /// How long the tray menu takes to fade away, in ms.
 const MENU_FADES: u32 = 300;
+
+/// What a click on the notification brings up.
+#[derive(Clone, Copy, Default)]
+enum Opens {
+    #[default]
+    Folder,
+    Window,
+    Settings,
+}
 
 type TrayState = (usize, String, Vec<Trouble>, Option<bool>);
 
@@ -122,14 +131,21 @@ struct App {
     hover_refreshed: i64,
     /// The current audio problem has already been announced.
     audio_warned: bool,
-    /// The notification shown last is about that.
-    audio_toast: Cell<bool>,
+    /// What a click on the notification shown last does.
+    toast_opens: Cell<Opens>,
     taskbar_created: u32,
     msg_show_settings: u32,
     msg_reload_config: u32,
     msg_pause_hotkeys: u32,
     status_file: StatusFile,
     hotkeys: Hotkeys,
+    helper: admin::Link,
+    front: admin::Front,
+    /// Apps running as administrator that were noted, and whether the user was
+    /// told that a hotkey may not work in them.
+    admin_apps: Vec<(String, bool)>,
+    /// What the helper sends: it's ready, a hotkey was heard.
+    msgs_helper: (u32, u32),
     /// The clip, recording or screenshot saved last.
     last_saved: Option<String>,
 }
@@ -207,19 +223,30 @@ pub fn run(first_run: bool) {
             tray_shown: None,
             hover_refreshed: 0,
             audio_warned: false,
-            audio_toast: Cell::new(false),
+            toast_opens: Cell::default(),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             msg_show_settings: show_settings_message(),
             msg_reload_config: reload_config_message(),
             msg_pause_hotkeys: pause_hotkeys_message(),
             status_file: StatusFile::default(),
             hotkeys: Hotkeys::default(),
+            helper: admin::Link::default(),
+            front: admin::Front::default(),
+            admin_apps: Vec::new(),
+            msgs_helper: admin::to_recorder(),
             last_saved: None,
             cfg,
         };
+        // Run as administrator, this still hears a window that isn't.
+        for msg in [app.msg_show_settings, app.msg_reload_config, app.msg_pause_hotkeys] {
+            admin::allow_from_below(hwnd, msg);
+        }
         APP.with(|a| *a.borrow_mut() = Some(app));
 
         with_app(|a| {
+            if a.cfg.admin_games {
+                a.helper.start();
+            }
             a.start_or_stop_capture();
             a.add_tray_icon();
             a.write_status();
@@ -331,6 +358,7 @@ impl App {
 
     fn on_status_timer(&mut self) {
         self.start_or_stop_capture();
+        self.check_admin_games();
         self.update_tray(false);
         let ring = &self.ring;
         self.spill.tick(ring);
@@ -338,6 +366,47 @@ impl App {
             let ring = ring.lock();
             (ring.bytes(), ring.disk_bytes())
         });
+    }
+
+    /// A game that runs as administrator keeps hotkeys from us that belong to
+    /// another app too. Better to say so than to have them do nothing.
+    fn check_admin_games(&mut self) {
+        if self.helper.is_overdue() {
+            log!("the administrator listener didn't start");
+            self.notify(
+                "Hotkeys may not work in some games",
+                "The part that listens in games running as administrator didn't start. Turn that setting off and on again.",
+            );
+            self.toast_opens.set(Opens::Settings);
+        }
+        let Some(app) = self.front.look() else { return };
+        let i = self.admin_apps.iter().position(|(known, _)| known == app).unwrap_or_else(|| {
+            log!("{app} runs as administrator");
+            self.admin_apps.push((app.to_string(), false));
+            self.admin_apps.len() - 1
+        });
+        // With the setting on, the helper is there or on its way. And only
+        // games matter: nobody clips an installer.
+        if self.admin_apps[i].1 || self.cfg.admin_games || !fullscreen_app_running() {
+            return;
+        }
+        let shared = self.names_of(Hold::Shared);
+        if shared.is_empty() {
+            return;
+        }
+        self.admin_apps[i].1 = true;
+        let app = &self.admin_apps[i].0;
+        log!("{shared} may not work in {app}: another app has it too");
+        let fix = if crate::HAS_WINDOW {
+            "Click here to have it work in games that run as administrator."
+        } else {
+            "Pick another hotkey in Settings."
+        };
+        self.notify(
+            &format!("{shared} may not work here"),
+            &format!("{app} runs as administrator, and another app uses {shared} too. {fix}"),
+        );
+        self.toast_opens.set(Opens::Settings);
     }
 
     fn audio_problem(&self) -> Vec<Trouble> {
@@ -399,7 +468,7 @@ impl App {
             self.audio_warned = true;
             let what = if crate::HAS_WINDOW { "Click here, then on the warning sign, to see how to fix it." } else { "" };
             self.notify("Pirouette can't record audio", &format!("{}\n{what}", trouble::line(&audio)));
-            self.audio_toast.set(true);
+            self.toast_opens.set(Opens::Window);
         }
         let recording = self.recording.as_ref().map(|r| r.stopping());
         let state = (self.current_icon().0 as usize, status, audio, recording);
@@ -427,7 +496,7 @@ impl App {
     }
 
     fn toast(&self, title: &str, text: &str, flags: NOTIFY_ICON_INFOTIP_FLAGS) {
-        self.audio_toast.set(false);
+        self.toast_opens.set(Opens::Folder);
         let mut nid = self.tray_data();
         nid.uFlags = NIF_INFO;
         copy_wide(&mut nid.szInfoTitle, title);
@@ -463,6 +532,7 @@ impl App {
             } else {
                 let _ = KillTimer(Some(self.hwnd), TIMER_HOTKEYS);
                 self.hotkeys.take(self.hwnd, &self.cfg);
+                self.helper.tell(&hotkeys::chosen(&self.cfg));
             }
         }
     }
@@ -470,11 +540,8 @@ impl App {
     /// `chosen`: the user just picked them, so say what's worth knowing.
     fn register_hotkeys(&mut self, chosen: bool) {
         self.hotkeys.take(self.hwnd, &self.cfg);
-        let names = |hold| {
-            let keys = self.hotkeys.with(hold).into_iter().map(|(modifiers, key)| hotkey_name(modifiers, key));
-            keys.collect::<Vec<_>>().join(" and ")
-        };
-        let (ours, shared, refused) = (names(Hold::Ours), names(Hold::Shared), names(Hold::Refused));
+        self.helper.tell(&hotkeys::chosen(&self.cfg));
+        let (ours, shared, refused) = (self.names_of(Hold::Ours), self.names_of(Hold::Shared), self.names_of(Hold::Refused));
         if !ours.is_empty() {
             log!("hotkey {ours} is set");
         }
@@ -494,6 +561,12 @@ impl App {
                 &format!("Another app already uses {refused}. Pick a different one in Settings."),
             );
         }
+    }
+
+    /// "Alt+F10 and Alt+F9": the hotkeys held that way.
+    fn names_of(&self, hold: Hold) -> String {
+        let keys = self.hotkeys.with(hold).into_iter().map(|(modifiers, key)| hotkey_name(modifiers, key));
+        keys.collect::<Vec<_>>().join(" and ")
     }
 
     /// `way`: how it was heard first, for the log.
@@ -730,6 +803,9 @@ impl App {
         if old.start_with_windows != self.cfg.start_with_windows && !util::set_autostart(self.cfg.start_with_windows) {
             log!("couldn't change the Windows startup entry");
         }
+        if old.admin_games != self.cfg.admin_games {
+            if self.cfg.admin_games { self.helper.start() } else { self.helper.stop() }
+        }
         if old.theme != self.cfg.theme {
             theme::set_menu_theme(theme::is_dark(self.cfg.theme));
         }
@@ -844,10 +920,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     with_app(|a| a.on_tray_hover());
                 }
                 NIN_BALLOONUSERCLICK => {
-                    if with_app(|a| a.audio_toast.get()).unwrap_or(false) {
-                        open_pirouette();
-                    } else if let Some((folder, clip)) = with_app(|a| (a.cfg.save_folder.clone(), a.last_saved.clone())) {
-                        open_folder(&folder, clip.as_ref());
+                    let with = with_app(|a| (a.toast_opens.get(), a.cfg.save_folder.clone(), a.last_saved.clone()));
+                    match with {
+                        Some((Opens::Folder, folder, clip)) => open_folder(&folder, clip.as_ref()),
+                        Some((Opens::Window, ..)) => open_pirouette(),
+                        Some((Opens::Settings, ..)) => open_settings(),
+                        None => {}
                     }
                 }
                 _ => {}
@@ -892,6 +970,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         _ => {
             // The rest are registered messages, whose numbers aren't constants.
+            let (ready, heard) = with_app(|a| a.msgs_helper).unwrap_or_default();
+            if msg == ready && msg != 0 {
+                with_app(|a| {
+                    a.helper.is_ready(wparam.0);
+                    a.helper.tell(&hotkeys::chosen(&a.cfg));
+                });
+                return LRESULT(0);
+            }
+            if msg == heard && msg != 0 {
+                with_app(|a| a.on_hotkey(wparam.0 as i32, "the administrator listener"));
+                return LRESULT(0);
+            }
             let (taskbar, show, reload, pause) = with_app(|a| {
                 (
                     msg == a.taskbar_created,

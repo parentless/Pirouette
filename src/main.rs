@@ -8,6 +8,7 @@
 #[cfg_attr(all(feature = "nostd", not(test)), macro_use)]
 extern crate alloc;
 
+mod admin;
 mod app;
 mod audio;
 mod capture;
@@ -45,10 +46,10 @@ mod theme;
 mod trouble;
 mod util;
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError};
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, ExitProcess};
 use windows::Win32::UI::Controls::{ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::core::w;
@@ -105,6 +106,10 @@ fn run_window() {
     }
     pirouette_ui::run(pirouette_ui::Recorder {
         set_autostart: util::set_autostart,
+        set_admin_games: |on| {
+            init_com();
+            admin::set(on)
+        },
         devices,
         apps_with_audio,
         running_apps: || util::processes().into_iter().map(|p| p.exe).collect(),
@@ -135,6 +140,10 @@ fn launched_again() {
 }
 
 fn main() {
+    // The helper for games that run as administrator, or setting it up.
+    if let Some(code) = admin::handle_command_line(&util::command_line()) {
+        unsafe { ExitProcess(code) };
+    }
     // `pirouette.exe --ui` is the window (opened by the recorder). It is the same
     // exe, so there is a single download, but a separate process so the
     // recorder stays tiny while the window is closed.
@@ -149,7 +158,8 @@ fn main() {
 
         // Single instance. The handle stays open for as long as this runs.
         let mutex = CreateMutexW(None, true, w!("Local\\Pirouette.SingleInstance"));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        // Denied is what a recorder running as administrator answers.
+        if [ERROR_ALREADY_EXISTS, ERROR_ACCESS_DENIED].contains(&GetLastError()) {
             // Held on to, it would outlive the recorder and keep it from
             // starting again while the window below is open.
             if let Ok(m) = mutex {

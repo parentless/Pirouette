@@ -500,7 +500,7 @@ mod tests {
 
     /// A few colours in a pattern no codec is tuned for.
     fn sample(width: u32, height: u32) -> Picture {
-        let pixels = (0..width * height).map(|i| OPAQUE | (i * 0x01_0203) & 0xffffff).collect();
+        let pixels = (0..width * height).map(|i| OPAQUE | i.wrapping_mul(0x01_0203) & 0xffffff).collect();
         Picture { width, height, pixels }
     }
 

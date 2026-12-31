@@ -1418,6 +1418,22 @@ mod window_tests {
     }
 
     #[gpui::test]
+    fn the_administrator_switch_moves_once_windows_agrees(cx: &mut TestAppContext) {
+        crate::backend::use_demo();
+        let (app, cx) = cx.add_window_view(|window, cx| PirouetteApp::new(window, cx));
+        app.update(cx, |app, cx| {
+            app.toggle_setting("admin_games", cx);
+            assert!(app.admin_asking && !app.config.admin_games);
+            app.on_admin_games(Err("Windows needs your permission for this".into()), cx);
+            assert!(!app.admin_asking && !app.config.admin_games);
+            assert!(app.toast.as_ref().is_some_and(|t| t.error));
+            app.toggle_setting("admin_games", cx);
+            app.on_admin_games(Ok(true), cx);
+            assert!(!app.admin_asking && app.config.admin_games);
+        });
+    }
+
+    #[gpui::test]
     fn start_with_windows_leaves_opening_the_window_alone(cx: &mut TestAppContext) {
         crate::backend::use_demo();
         let (app, cx) = cx.add_window_view(|window, cx| PirouetteApp::new(window, cx));

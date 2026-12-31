@@ -128,6 +128,8 @@ pub struct Config {
     /// Open the Pirouette window also when Windows starts the recorder. Off by
     /// default: only the tray icon then. Launched by hand, it always opens.
     pub open_window_on_start: bool,
+    /// Hotkeys also work in games that run as administrator: see admin.rs.
+    pub admin_games: bool,
     /// GPU scheduling priority of the capture device.
     pub gpu_priority: GpuPriority,
     /// Stay out of the game's way: lowest GPU priority and a gentler capture
@@ -219,6 +221,7 @@ impl Default for Config {
             accent: "red".into(),
             start_with_windows: false,
             open_window_on_start: false,
+            admin_games: false,
             gpu_priority: GpuPriority::Normal,
             low_impact: false,
             hold_frames: false,
@@ -358,6 +361,7 @@ impl Config {
                 "theme" => set(&mut self.theme, text().and_then(|t| Theme::ALL.into_iter().find(|v| v.name() == t))),
                 "start_with_windows" => set(&mut self.start_with_windows, flag()),
                 "open_window_on_start" => set(&mut self.open_window_on_start, flag()),
+                "admin_games" => set(&mut self.admin_games, flag()),
                 "gpu_priority" => set(
                     &mut self.gpu_priority,
                     text().and_then(|t| GpuPriority::ALL.into_iter().find(|v| v.name() == t)),
@@ -431,6 +435,7 @@ impl Config {
         line("accent", s(&self.accent));
         line("start_with_windows", self.start_with_windows.to_string());
         line("open_window_on_start", self.open_window_on_start.to_string());
+        line("admin_games", self.admin_games.to_string());
         line("gpu_priority", s(self.gpu_priority.name()));
         line("low_impact", self.low_impact.to_string());
         line("hold_frames", self.hold_frames.to_string());
@@ -608,7 +613,7 @@ mod tests {
         cfg.capture_stats = true;
         (cfg.video_format, cfg.steady_bitrate, cfg.replay_memory_mb) = (Codec::Hevc, true, 900);
         (cfg.only_in_games, cfg.tight_buffer, cfg.less_video_memory, cfg.log_memory) = (true, true, true, true);
-        cfg.full_quality_playback = true;
+        (cfg.full_quality_playback, cfg.admin_games) = (true, true);
         (cfg.shot_pick_modifiers, cfg.shot_window_key, cfg.shot_copy) = (4, 0x2c, false);
         (cfg.shot_format, cfg.shot_folder) = (ShotFormat::Jpg, r"D:\My shots".into());
         (cfg.separate_audio_tracks, cfg.detect_apps) = (false, false);
@@ -812,8 +817,9 @@ fps = nope
         cfg.bitrate_mbps = 35;
         cfg.replay_seconds = 120;
         (cfg.only_in_games, cfg.less_video_memory, cfg.log_memory, cfg.full_quality_playback) = (true, true, true, true);
-        (cfg.shot_format, cfg.shot_cursor, cfg.shot_pick_key) = (ShotFormat::Jpg, true, 0x2c);
+        (cfg.shot_format, cfg.shot_cursor, cfg.shot_pick_key, cfg.admin_games) = (ShotFormat::Jpg, true, 0x2c, true);
         let window = in_window(&cfg);
+        assert!(window.admin_games);
         assert_eq!((window.shot_format.as_str(), window.shot_cursor, window.shot_pick_key), ("jpg", true, 0x2c));
         assert!(window.only_in_games && window.less_video_memory && window.log_memory && window.full_quality_playback && !window.tight_buffer);
         assert_eq!(window.app_tracks, cfg.app_tracks);

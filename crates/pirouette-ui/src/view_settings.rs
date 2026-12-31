@@ -153,7 +153,7 @@ impl PirouetteApp {
             .px(px(SIDES))
             .pb(px(SIDES));
         let page = match self.part {
-            Part::Saving => page.child(self.saving_options(cx)),
+            Part::Saving => page.child(self.saving_options(now, cx)),
             Part::Video => page.child(self.video_options(now, cx)),
             Part::Audio => page.child(self.audio_options(now, cx)),
             Part::Clips => page.child(self.clip_options(now, cx)),
@@ -233,11 +233,18 @@ impl PirouetteApp {
         div().flex_none().mx(px(SIDES)).pt(px(14.)).pb(px(14.)).border_b_1().border_color(c(CARD_EDGE)).child(tabs)
     }
 
-    fn saving_options(&mut self, cx: &mut Context<Self>) -> Div {
+    fn saving_options(&mut self, now: Instant, cx: &mut Context<Self>) -> Div {
         group("Saving", "", [
             self.hotkey_row(Hotkey::Save, "Save clip", "Keeps what just happened.", cx),
             self.pick_row(Pick::Replay, "Replay length", "How much of it a clip keeps.", cx),
             self.hotkey_row(Hotkey::Record, "Record", "Starts a recording of any length, and stops it.", cx),
+            self.switch_row(
+                "admin_games",
+                "Work in games that run as administrator",
+                "Turn this on if a hotkey does nothing in a game. Windows asks for permission once.",
+                now,
+                cx,
+            ),
         ])
     }
 

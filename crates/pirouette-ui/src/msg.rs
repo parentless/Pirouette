@@ -51,6 +51,9 @@ pub enum Msg {
     ShowSettings,
     Devices(Devices),
     Hevc(Hevc),
+    /// Hotkeys work in games that run as administrator, or no longer do (or why
+    /// that couldn't be changed).
+    AdminGames(Result<bool, String>),
     /// Apps that have sound open.
     Apps(Vec<String>),
     /// Everything that's running, as lowercase exe names.

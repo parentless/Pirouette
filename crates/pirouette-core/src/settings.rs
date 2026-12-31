@@ -107,6 +107,9 @@ pub struct Config {
     pub start_with_windows: bool,
     /// Open this window also when Windows starts the recorder (default: no, only the tray icon).
     pub open_window_on_start: bool,
+    /// Hotkeys also work in games that run as administrator. Takes a helper
+    /// that has to be put in place first.
+    pub admin_games: bool,
     /// Record only while a game is open.
     pub only_in_games: bool,
     /// How much of a long replay the recorder holds in memory. Only changed by
@@ -163,6 +166,7 @@ impl Config {
             "low_impact" => &mut self.low_impact,
             "start_with_windows" => &mut self.start_with_windows,
             "open_window_on_start" => &mut self.open_window_on_start,
+            "admin_games" => &mut self.admin_games,
             "only_in_games" => &mut self.only_in_games,
             "tight_buffer" => &mut self.tight_buffer,
             "less_video_memory" => &mut self.less_video_memory,
@@ -261,6 +265,7 @@ fn default_config(home: Option<String>) -> Config {
         low_impact: false,
         start_with_windows: false,
         open_window_on_start: false,
+        admin_games: false,
         only_in_games: false,
         replay_memory_mb: 500,
         tight_buffer: false,
@@ -682,6 +687,7 @@ mod tests {
             ("low_impact", "true".into()),
             ("start_with_windows", "true".into()),
             ("open_window_on_start", "true".into()),
+            ("admin_games", "true".into()),
             ("only_in_games", "true".into()),
             ("replay_memory_mb", "900".into()),
             ("tight_buffer", "true".into()),
@@ -735,6 +741,7 @@ mod tests {
             low_impact: true,
             start_with_windows: true,
             open_window_on_start: true,
+            admin_games: true,
             only_in_games: true,
             replay_memory_mb: 900,
             tight_buffer: true,

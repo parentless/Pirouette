@@ -168,6 +168,8 @@ pub struct PirouetteApp {
     pub saver: std::sync::mpsc::Sender<Vec<(&'static str, String)>>,
     pub devices: Devices,
     pub hevc: Hevc,
+    /// Windows is asking whether that's allowed.
+    pub admin_asking: bool,
     /// Apps on offer in `Pick::App`.
     pub apps: Vec<String>,
     /// What's running, as lowercase exe names. `None`: not known yet.
@@ -297,6 +299,7 @@ impl PirouetteApp {
             saver,
             devices: Devices::default(),
             hevc: Hevc::default(),
+            admin_asking: false,
             apps: Vec::new(),
             running: None,
             pick: None,
@@ -679,6 +682,7 @@ impl PirouetteApp {
             Msg::Toast { text, error } => self.say(text, error, cx),
             Msg::ShowSettings => self.show_settings(cx),
             Msg::Hevc(hevc) => self.hevc = hevc,
+            Msg::AdminGames(result) => self.on_admin_games(result, cx),
             Msg::Devices(devices) => {
                 let changed = devices != self.devices;
                 self.devices = devices;

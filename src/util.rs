@@ -292,10 +292,14 @@ pub fn hotkey_name(modifiers: u32, vk: u32) -> String {
 /// and friends a head start on the audio devices instead of racing them.
 const AUTOSTART_FLAG: &str = "--autostart";
 
+pub fn command_line() -> String {
+    let line = unsafe { GetCommandLineW() };
+    if line.is_null() { String::new() } else { unsafe { line.to_string() }.unwrap_or_default() }
+}
+
 /// Whether Windows started us at sign-in (as opposed to the user).
 pub fn launched_at_login() -> bool {
-    let line = unsafe { GetCommandLineW() };
-    !line.is_null() && unsafe { line.to_string() }.is_ok_and(|s| s.contains(AUTOSTART_FLAG))
+    command_line().contains(AUTOSTART_FLAG)
 }
 
 /// Removes the startup entry the app had before it was called Pirouette.

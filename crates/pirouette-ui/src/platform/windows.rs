@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, GlobalFree, HANDLE, HLOCAL, LPARAM, LRESULT, LocalFree, WPARAM,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, GlobalFree, HANDLE, HLOCAL, LPARAM, LRESULT, LocalFree, WPARAM,
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
@@ -73,7 +73,8 @@ fn clean_abs_path(path: &Path) -> PathBuf {
 pub fn single_instance() -> bool {
     unsafe {
         let Ok(handle) = CreateMutexW(None, true, w!("Local\\Pirouette.UI.SingleInstance")) else {
-            return true;
+            // The answer when the one that's open runs as administrator.
+            return GetLastError() != ERROR_ACCESS_DENIED;
         };
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = CloseHandle(handle);

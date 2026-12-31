@@ -558,6 +558,11 @@ pub mod tests {
         }
         let hwnd = HWND(OPEN.load(Ordering::Acquire) as _);
         for &(msg, wparam, (x, y)) in messages {
+            if (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&msg) {
+                // Windows reports where the real pointer is every now and then,
+                // so that has to be the same place.
+                let _ = unsafe { SetCursorPos(PLACE.left + x, PLACE.top + y) };
+            }
             let at = LPARAM((x & 0xffff | y << 16) as isize);
             if unsafe { PostMessageW(Some(hwnd), msg, WPARAM(wparam), at) }.is_err() {
                 break; // closed already

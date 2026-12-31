@@ -266,6 +266,9 @@ impl PirouetteApp {
 
     pub fn toggle_setting(&mut self, key: &'static str, cx: &mut Context<Self>) {
         let Some(on) = self.config.flag(key).map(|v| !*v) else { return };
+        if key == "admin_games" {
+            return self.ask_for_admin_games(on);
+        }
         if key == "start_with_windows" && !backend::set_autostart(on) {
             self.say("Windows didn't let Pirouette change its startup entry", true, cx);
             return;
@@ -275,6 +278,28 @@ impl PirouetteApp {
         }
         self.save(vec![(key, on.to_string())]);
         self.ask_running();
+        cx.notify();
+    }
+
+    /// The switch moves once Windows has said yes.
+    fn ask_for_admin_games(&mut self, on: bool) {
+        if std::mem::replace(&mut self.admin_asking, true) {
+            return;
+        }
+        jobs::spawn(&self.tx, "admin games", move |tx| {
+            let _ = tx.send(Msg::AdminGames(backend::set_admin_games(on).map(|()| on)));
+        });
+    }
+
+    pub fn on_admin_games(&mut self, result: Result<bool, String>, cx: &mut Context<Self>) {
+        self.admin_asking = false;
+        match result {
+            Ok(on) => {
+                self.config.admin_games = on;
+                self.save(vec![("admin_games", on.to_string())]);
+            }
+            Err(why) => self.say(why, true, cx),
+        }
         cx.notify();
     }
 

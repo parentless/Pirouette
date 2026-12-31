@@ -80,6 +80,11 @@ pub fn set_autostart(on: bool) -> bool {
     is_demo() || (recorder().set_autostart)(on)
 }
 
+/// Takes as long as the user does to answer Windows.
+pub fn set_admin_games(on: bool) -> Result<(), String> {
+    if is_demo() { Ok(()) } else { (recorder().set_admin_games)(on) }
+}
+
 pub fn devices() -> Devices {
     if !is_demo() {
         return (recorder().devices)();
