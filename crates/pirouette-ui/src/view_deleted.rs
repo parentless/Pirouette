@@ -873,6 +873,8 @@ mod tests {
     fn the_drawer_follows_the_keys_through_hundreds(cx: &mut TestAppContext) {
         let (app, cx, dir) = open("many", cx);
         app.update(cx, |app, cx| {
+            // A look that's still on its way would bring back the real ones.
+            app.bin.change();
             let one = app.bin.clips()[0].clone();
             let many = (0..300).map(|i| {
                 let mut d = one.clone();
