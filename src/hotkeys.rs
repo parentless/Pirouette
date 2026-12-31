@@ -420,9 +420,10 @@ mod tests {
     const SHIFT: u32 = MOD_SHIFT.0;
     const MS: i64 = SECOND / 1000;
 
-    // Raw input goes to one window per process, and which keys are heard
-    // depends on the window in front, so these tests take turns with those
-    // that open windows.
+    // Raw input goes to one window per process. And while a window of this same
+    // process is in front, neither that nor a hook hears anything here, so
+    // these tests take turns with those that open windows. A game is always
+    // another process, and so is Pirouette's window.
     use crate::pick::tests::DESKTOP as KEYBOARD;
 
     /// The first two hotkeys, without the ones for screenshots.
@@ -560,8 +561,8 @@ mod tests {
         }
     }
 
-    fn in_front(hwnd: HWND) -> bool {
-        unsafe { GetForegroundWindow() == hwnd }
+    fn in_front() -> String {
+        crate::util::foreground_app_name()
     }
 
     fn send(vk: u32, up: bool) -> bool {
@@ -636,15 +637,8 @@ mod tests {
             return;
         }
         let (other, ours) = (window(), window());
-        // With an app in front that has more rights than this one, only Windows'
-        // own hotkeys work. So this is in front itself.
-        let front = unsafe {
-            let (class, style) = (w!("STATIC"), WS_POPUP | WS_VISIBLE);
-            CreateWindowExW(WS_EX_TOPMOST, class, w!(""), style, 0, 0, 200, 100, None, None, None, None).unwrap()
-        };
-        let _ = unsafe { SetForegroundWindow(front) };
         let mut h = Hotkeys::default();
-        let mut report = format!("{} in front; ", if in_front(front) { "we're" } else { "something else is" });
+        let mut report = format!("in front: {}; ", in_front());
 
         h.take(ours, &config(CTRL, KEY));
         assert_eq!(h.hold[0], Hold::Ours);
@@ -676,9 +670,8 @@ mod tests {
         app.join().unwrap();
 
         h.release(ours);
-        report += if in_front(front) { "; still" } else { "; no longer" };
+        report += &format!("; in front: {}", in_front());
         unsafe {
-            let _ = DestroyWindow(front);
             let _ = DestroyWindow(other);
             let _ = DestroyWindow(ours);
         }
