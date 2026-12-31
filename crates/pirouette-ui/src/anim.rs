@@ -2,7 +2,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use gpui::{Animation, AnimationExt, IntoElement, Styled};
+use gpui::{Animation, AnimationExt, IntoElement, Styled, Window};
 
 static REDUCED: AtomicBool = AtomicBool::new(false);
 
@@ -161,6 +161,19 @@ where
             el.opacity(p).mt(gpui::px((1.0 - p) * rise))
         },
     )
+}
+
+/// Like `enter`, for what came at that moment. Without an element around it
+/// that's gone afterwards: a button in there would forget that it's pressed,
+/// and miss the click.
+pub fn appear<E: Styled>(el: E, at: Option<Instant>, delay_ms: u64, dur_ms: u64, rise: f32, window: &Window) -> E {
+    let delay = Duration::from_millis(if reduced_motion() { 0 } else { delay_ms });
+    let dur = Duration::from_millis(dur_ms);
+    let Some(gone) = at.map(|at| at.elapsed()).filter(|t| *t < delay + dur) else { return el };
+    window.request_animation_frame();
+    let p = delayed(gone.as_secs_f32() / (delay + dur).as_secs_f32(), delay, dur);
+    let rise = if reduced_motion() { 0.0 } else { rise };
+    el.opacity(p).mt(gpui::px((1.0 - p) * rise))
 }
 
 /// Fade-out (+ optional drop) used for fast exits.

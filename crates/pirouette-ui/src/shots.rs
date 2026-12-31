@@ -108,7 +108,6 @@ impl PirouetteApp {
             self.tab = side;
             self.unpick_deleted();
             (self.shots.shape, self.list_shape) = (None, None);
-            self.entrance.epoch += 1;
             self.entrance.epoch_at = Some(Instant::now());
         }
         if side == Tab::Shots {
@@ -195,7 +194,6 @@ impl PirouetteApp {
         self.shots.shape = None;
         self.unpick_deleted();
         self.filter_shots();
-        self.entrance.epoch += 1;
         self.entrance.epoch_at = Some(Instant::now());
         cx.notify();
     }

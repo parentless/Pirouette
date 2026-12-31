@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, KeyDownEvent, ListOffset, MouseButton, MouseDownEvent, ObjectFit, SharedString,
-    StyledImage, Window, canvas, div, img, list, px,
+    AnyElement, ClickEvent, Context, Div, FontWeight, KeyDownEvent, ListOffset, MouseButton, MouseDownEvent, ObjectFit,
+    SharedString, Stateful, StyledImage, Window, canvas, div, img, list, px,
 };
 use pirouette_core::clips::ClipInfo;
 use pirouette_core::shots::title;
@@ -19,7 +19,7 @@ use crate::library::{self, GAP_X, GAP_Y};
 use crate::settings::Hotkey;
 use crate::shots::KINDS;
 use crate::theme::*;
-use crate::view_clips::{PAD, recent};
+use crate::view_clips::PAD;
 use crate::widgets::{Tnum, segment_option, segmented};
 
 /// Where the first row of pictures starts, and the filter over them.
@@ -64,8 +64,8 @@ impl PirouetteApp {
         if !self.slides["shot_kind"].done(now) {
             window.request_animation_frame();
         }
-        list(self.shots.list.clone(), cx.processor(move |this, ix: usize, _, cx| {
-            if ix == 0 { this.render_shots_head(filter, cx) } else { this.render_shots_row(ix - 1, cx) }
+        list(self.shots.list.clone(), cx.processor(move |this, ix: usize, window, cx| {
+            if ix == 0 { this.render_shots_head(filter, cx) } else { this.render_shots_row(ix - 1, window, cx) }
         }))
         .flex_1()
         .min_h_0()
@@ -156,7 +156,7 @@ impl PirouetteApp {
             .into_any_element()
     }
 
-    fn render_shots_row(&mut self, row: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_shots_row(&mut self, row: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let cols = self.cols;
         let cw = library::card_width(self.main_w - 2.0 * PAD, cols).floor();
         let ch = library::card_height(cw);
@@ -165,7 +165,7 @@ impl PirouetteApp {
         for pos in row * cols..(row + 1) * cols {
             let Some(&i) = self.shots.visible.get(pos) else { break };
             let shot = self.shots.found[i].clone();
-            line = line.child(self.render_shot_card(pos, &shot, cw, ch, cx));
+            line = line.child(self.render_shot_card(pos, &shot, (cw, ch), window, cx));
         }
         line.into_any_element()
     }
@@ -184,7 +184,7 @@ impl PirouetteApp {
         }
     }
 
-    fn render_shot_card(&mut self, pos: usize, shot: &ClipInfo, cw: f32, ch: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_shot_card(&mut self, pos: usize, shot: &ClipInfo, (cw, ch): (f32, f32), window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         self.want_thumb(shot, &shot.path);
         let path = shot.path.clone();
         let selected = self.shots.selected.as_ref() == Some(&path);
@@ -248,13 +248,8 @@ impl PirouetteApp {
             card = card.child(canvas(move |b, _, _| cell.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full());
         }
         card = self.draggable(card, &path);
-        if recent(self.entrance.epoch_at, 300) {
-            anim::enter(card, ("shot-fade", self.entrance.epoch as usize * 4096 + pos), 0, 160, 0.0).into_any_element()
-        } else if recent(self.fresh.get(&path).copied(), 400) {
-            anim::enter(card, ("shot-new", pos), 0, 150, 0.0).into_any_element()
-        } else {
-            card.into_any_element()
-        }
+        let card = anim::appear(card, self.fresh.get(&path).copied(), 0, 150, 0.0, window);
+        anim::appear(card, self.entrance.epoch_at, 0, 160, 0.0, window)
     }
 
     pub fn shots_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -522,6 +517,44 @@ mod tests {
             cx.simulate_keystrokes(undo);
             until(&app, cx, |app| names(app).len() == 4 && app.bin.clips().is_empty());
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The cards fade in at first. A click counts, also when that ends between
+    /// pressing the button and letting go of it.
+    #[gpui::test]
+    fn a_click_outlasts_the_fade(cx: &mut TestAppContext) {
+        let (app, cx, dir) = open("fade", cx);
+        let press = |cx: &mut VisualTestContext, at| {
+            app.update(cx, |app, cx| {
+                app.entrance.first_at = Some(Instant::now() - Duration::from_secs(60));
+                app.entrance.epoch_at = Some(Instant::now());
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+            app.update(cx, |app, cx| {
+                app.entrance.epoch_at = None;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+        };
+        let second = card(&app, cx, 1);
+        press(cx, second);
+        assert_eq!(cx.update(|_, cx| app.read(cx).shots.selected.clone()), Some(dir.join(NAMES[1])));
+        // The clips too.
+        std::fs::create_dir_all(dir.join("clips")).unwrap();
+        for day in 1..4 {
+            std::fs::write(dir.join(format!("clips/cs2 2026-12-0{day} 11-00-00.mp4")), b"x").unwrap();
+        }
+        app.update(cx, |app, cx| {
+            app.scan_again();
+            app.show_side(Tab::Clips, cx);
+        });
+        until(&app, cx, |app| app.clips.len() == 3);
+        press(cx, point(second.x, px(crate::view_clips::CARDS_TOP + 50.)));
+        assert_eq!(cx.update(|_, cx| app.read(cx).selected.clone()), Some(dir.join("clips/cs2 2026-12-02 11-00-00.mp4")));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, ListOffset, MouseButton, MouseDownEvent, ObjectFit, SharedString,
-    StyledImage, Window, canvas, div, img, list, px,
+    AnyElement, ClickEvent, Context, Div, FontWeight, ListOffset, MouseButton, MouseDownEvent, ObjectFit, SharedString,
+    Stateful, StyledImage, Window, canvas, div, img, list, px,
 };
 use pirouette_core::clips::ClipInfo;
 
@@ -30,10 +30,6 @@ pub const CARDS_TOP: f32 = HERO_H + HEADING_TOP + HEADING_H + HEADING_GAP;
 
 /// Card entrance delays on first show, ms.
 const DELAYS: [u64; 7] = [260, 300, 335, 365, 390, 410, 420];
-
-pub fn recent(t: Option<Instant>, ms: u64) -> bool {
-    t.is_some_and(|t| t.elapsed() < Duration::from_millis(ms))
-}
 
 impl PirouetteApp {
     /// The clip the hero shows: the selected one if listed, else the first.
@@ -107,8 +103,8 @@ impl PirouetteApp {
         let top = self.list.logical_scroll_top();
         self.list_still = top.item_ix == 0 && top.offset_in_item == px(0.);
         let state = self.list.clone();
-        list(state, cx.processor(move |this, ix: usize, _, cx| {
-            if ix == 0 { this.render_top(go, cx) } else { this.render_row(ix - 1, cx) }
+        list(state, cx.processor(move |this, ix: usize, window, cx| {
+            if ix == 0 { this.render_top(go, window, cx) } else { this.render_row(ix - 1, window, cx) }
         }))
         .flex_1()
         .min_h_0()
@@ -116,7 +112,7 @@ impl PirouetteApp {
     }
 
     /// Item 0: hero, heading and, when there is nothing to list, why.
-    fn render_top(&mut self, go: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_top(&mut self, go: f32, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let heading: SharedString = if !self.query.is_empty() {
             format!("Results for “{}”", self.query).into()
         } else if self.filter == library::ALL {
@@ -128,7 +124,7 @@ impl PirouetteApp {
         let has_hero = hero.is_some();
         let mut top = div().w_full().flex().flex_col();
         if let Some(clip) = hero {
-            top = top.child(self.render_hero(&clip, go, cx));
+            top = top.child(self.render_hero(&clip, go, window, cx));
         }
         top = top.child(
             div()
@@ -156,7 +152,7 @@ impl PirouetteApp {
         top.into_any_element()
     }
 
-    fn render_hero(&mut self, clip: &ClipInfo, go: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_hero(&mut self, clip: &ClipInfo, go: f32, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let path = clip.path.clone();
         let frame = self.hero.shown.as_ref().map(|f| (f.img.clone(), f.buf.width, f.buf.height));
         let art = div().absolute().top_0().left_0().w_full().h(px(ART_H)).overflow_hidden().child(
@@ -249,26 +245,25 @@ impl PirouetteApp {
             })
             .child(div().min_w_0().truncate().child(meter));
 
-        let text = div().absolute().left(px(PAD)).right(px(PAD)).bottom_0().flex().flex_col();
-        let text: AnyElement = if recent(self.entrance.first_at, 900) {
-            text.child(anim::enter(kick, "intro-kick", 100, 400, 8.0))
-                .child(anim::enter(title, "intro-title", 100, 500, 14.0))
-                .child(anim::enter(meter, "intro-meter", 170, 420, 8.0))
-                .child(anim::enter(buttons, "intro-buttons", 210, 420, 6.0))
-                .into_any_element()
-        } else {
-            let text = text.child(kick).child(title).child(meter).child(buttons);
-            if recent(self.entrance.epoch_at, 300) {
-                anim::enter(text, ("hero-fade", self.entrance.epoch as usize), 0, 160, 0.0).into_any_element()
-            } else {
-                text.into_any_element()
-            }
-        };
+        let first = self.entrance.first_at;
+        let text = div()
+            .absolute()
+            .left(px(PAD))
+            .right(px(PAD))
+            .bottom_0()
+            .flex()
+            .flex_col()
+            .child(anim::appear(kick, first, 100, 400, 8.0, window))
+            .child(anim::appear(title, first, 100, 500, 14.0, window))
+            // It has a margin of its own.
+            .child(anim::appear(div().flex().flex_col().child(meter), first, 170, 420, 8.0, window))
+            .child(anim::appear(buttons, first, 210, 420, 6.0, window));
+        let text = anim::appear(text, self.entrance.epoch_at, 0, 160, 0.0, window);
 
         div().relative().flex_none().w_full().h(px(HERO_H)).child(art).child(text).into_any_element()
     }
 
-    fn render_row(&mut self, row: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&mut self, row: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let cols = self.cols;
         let cw = library::card_width(self.main_w - 2.0 * PAD, cols).floor();
         let ch = library::card_height(cw);
@@ -278,7 +273,7 @@ impl PirouetteApp {
             let pos = row * cols + col;
             let Some(&i) = self.visible.get(pos) else { break };
             let clip = self.clips[i].clone();
-            line = line.child(self.render_card(pos, &clip, cw, ch, cx));
+            line = line.child(self.render_card(pos, &clip, (cw, ch), window, cx));
         }
         line.into_any_element()
     }
@@ -293,7 +288,7 @@ impl PirouetteApp {
         }
     }
 
-    fn render_card(&mut self, pos: usize, clip: &ClipInfo, cw: f32, ch: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_card(&mut self, pos: usize, clip: &ClipInfo, (cw, ch): (f32, f32), window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         self.want_thumb(clip, &clip.path);
         let path = clip.path.clone();
         let selected = self.selected.as_ref() == Some(&path);
@@ -404,17 +399,12 @@ impl PirouetteApp {
 
         // Entrance: staggered rise on first show, quick fade on filter change
         // or for a clip that just appeared. Never once scrolled.
-        let still = self.list_still;
-        if still && recent(self.entrance.first_at, 900) {
-            let delay = DELAYS[pos.min(DELAYS.len() - 1)];
-            anim::enter(card, ("card-in", pos), delay, 420, 10.0).into_any_element()
-        } else if still && recent(self.entrance.epoch_at, 300) {
-            anim::enter(card, ("card-fade", self.entrance.epoch as usize * 4096 + pos), 0, 160, 0.0).into_any_element()
-        } else if recent(self.fresh.get(&path).copied(), 400) {
-            anim::enter(card, ("card-new", pos), 0, 150, 0.0).into_any_element()
-        } else {
-            card.into_any_element()
+        let card = anim::appear(card, self.fresh.get(&path).copied(), 0, 150, 0.0, window);
+        if !self.list_still {
+            return card;
         }
+        let card = anim::appear(card, self.entrance.epoch_at, 0, 160, 0.0, window);
+        anim::appear(card, self.entrance.first_at, DELAYS[pos.min(DELAYS.len() - 1)], 420, 10.0, window)
     }
 }
 

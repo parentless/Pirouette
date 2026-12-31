@@ -110,7 +110,6 @@ pub struct Entrance {
     /// First time clips were shown: staggered rise.
     pub first_at: Option<Instant>,
     /// Last filter change: plain quick fade.
-    pub epoch: u64,
     pub epoch_at: Option<Instant>,
 }
 
@@ -320,7 +319,7 @@ impl PirouetteApp {
             color_place: Rc::default(),
             recording: None,
             track_field,
-            entrance: Entrance { first_at: None, epoch: 0, epoch_at: None },
+            entrance: Entrance { first_at: None, epoch_at: None },
             cols: 3,
             main_w: 678.0,
             view_h: 600.0,
@@ -904,7 +903,6 @@ impl PirouetteApp {
         self.unpick_deleted();
         self.shots.shape = None;
         self.refilter();
-        self.entrance.epoch += 1;
         self.entrance.epoch_at = Some(Instant::now());
         self.list_shape = None;
         cx.notify();
