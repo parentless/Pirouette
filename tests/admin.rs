@@ -2,8 +2,8 @@
 //! is in front: which hotkeys does it hear? Without its helper, only those that
 //! no other app has. With it, all of them.
 //!
-//! This puts the helper in Program Files and takes it away again, so it only
-//! runs on the build server.
+//! This puts the helper in Program Files and takes it away again, and uses the
+//! real settings folder, so it only runs on the build server.
 #![cfg(windows)]
 
 use std::ffi::c_void;
@@ -127,25 +127,46 @@ fn send(vk: u32, up: bool) {
     std::thread::sleep(Duration::from_millis(150));
 }
 
+fn write_config(folder: &Path, key: u32, admin_games: bool) {
+    let text = format!(
+        "save_folder = '{}'\nhotkey_modifiers = 2\nhotkey_key = {key}\nrecord_hotkey_key = 0\nscreenshots = false\n\
+         save_sound = false\nseparate_audio_tracks = false\nadmin_games = {admin_games}\n",
+        folder.join("clips").display()
+    );
+    std::fs::write(folder.join("config.toml"), text).unwrap();
+}
+
 struct Recorder {
     folder: PathBuf,
     front: HWND,
+    process: HANDLE,
+}
+
+impl Drop for Recorder {
+    /// Also when something went wrong, so it isn't in the other tests' way.
+    fn drop(&mut self) {
+        if let Some(hwnd) = window(w!("Pirouette.Recorder")) {
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
+        unsafe {
+            if WaitForSingleObject(self.process, 20_000).0 != 0 {
+                let _ = TerminateProcess(self.process, 1);
+            }
+            let mut code = 0;
+            let _ = GetExitCodeProcess(self.process, &mut code);
+            say(&format!("the recorder ended with {code:#x}. Its log:\n{}", self.log()));
+        }
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
 }
 
 impl Recorder {
     fn configure(&self, key: u32, admin_games: bool) {
-        let clips = self.folder.join("clips");
-        let text = format!(
-            "save_folder = '{}'\nhotkey_modifiers = 2\nhotkey_key = {key}\nrecord_hotkey_key = 0\nscreenshots = false\n\
-             save_sound = false\nseparate_audio_tracks = false\nadmin_games = {admin_games}\n",
-            clips.display()
-        );
-        std::fs::write(self.folder.join("config.toml"), text).unwrap();
-        if let Some(hwnd) = window(w!("Pirouette.Recorder")) {
-            unsafe {
-                let reload = RegisterWindowMessageW(w!("Pirouette.ReloadConfig"));
-                PostMessageW(Some(hwnd), reload, WPARAM(0), LPARAM(0)).unwrap();
-            }
+        write_config(&self.folder, key, admin_games);
+        let hwnd = window(w!("Pirouette.Recorder")).expect("the recorder is gone");
+        unsafe {
+            let reload = RegisterWindowMessageW(w!("Pirouette.ReloadConfig"));
+            PostMessageW(Some(hwnd), reload, WPARAM(0), LPARAM(0)).unwrap();
         }
     }
 
@@ -191,20 +212,19 @@ fn hotkeys_work_in_front_of_an_administrator() {
         return say("SKIPPED: only on the build server, as administrator");
     }
     let user = user(token);
-    let appdata = std::env::temp_dir().join(format!("pirouette-admin-{}", std::process::id()));
-    // The only test in this process, so nobody else reads it meanwhile.
-    unsafe { std::env::set_var("APPDATA", &appdata) };
-    let r = Recorder { folder: appdata.join("pirouette"), front: open_admin_window() };
-    std::fs::create_dir_all(&r.folder).unwrap();
+    // The recorder asks Windows for it, so it can't be sent elsewhere.
+    let folder = Path::new(&std::env::var_os("APPDATA").unwrap()).join("pirouette");
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    write_config(&folder, F23, false);
+    let r = Recorder { folder, front: open_admin_window(), process: start_as_normal_app(&user) };
     let helper = Path::new(&std::env::var_os("ProgramFiles").unwrap()).join(TASK).join(format!("{TASK}.exe"));
 
-    r.configure(F23, false);
-    let process = start_as_normal_app(&user);
-    assert!(r.logs("hotkey Ctrl+F23 is set", 30_000), "{}", r.log());
+    assert!(r.logs("hotkey Ctrl+F23 is set", 30_000), "it didn't start");
     let alone = r.press(F23);
 
     r.configure(F22, false);
-    assert!(r.logs("hotkey Ctrl+F22 belongs to another app too", 10_000), "{}", r.log());
+    assert!(r.logs("hotkey Ctrl+F22 belongs to another app too", 10_000));
     let shared = r.press(F22);
 
     // What the switch in the settings does, but for Windows' question.
@@ -212,7 +232,7 @@ fn hotkeys_work_in_front_of_an_administrator() {
     assert!(ended.success(), "setting up: {ended}");
     assert!(has_task() && helper.exists());
     r.configure(F22, true);
-    assert!(r.logs("the administrator listener is ready", 30_000), "{}", r.log());
+    assert!(r.logs("the administrator listener is ready", 30_000));
     std::thread::sleep(Duration::from_millis(500));
     let helped = r.press(F22);
     let again = r.press(F22);
@@ -221,20 +241,8 @@ fn hotkeys_work_in_front_of_an_administrator() {
     r.configure(F22, false);
     let gone = until(20_000, || window(w!("Pirouette.Keys")).is_none() && !has_task() && !helper.exists());
 
-    unsafe {
-        if let Some(hwnd) = window(w!("Pirouette.Recorder")) {
-            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-        }
-        if WaitForSingleObject(process, 20_000).0 != 0 {
-            let _ = TerminateProcess(process, 1);
-        }
-    }
     say(&format!("only ours: {alone:?}; shared: {shared:?}; shared, with the helper: {helped:?}, {again:?}; gone: {gone}"));
-    let log = r.log();
-    say(&format!("the recorder's log:\n{log}"));
-    let _ = std::fs::remove_dir_all(&appdata);
-
-    assert!(!log.contains("running as administrator already"));
+    assert!(!r.log().contains("running as administrator already"));
     assert_eq!(alone.as_deref(), Some("Windows"));
     assert_eq!(shared, None, "it was heard without the helper, so what is the helper for?");
     assert_eq!((helped.as_deref(), again.as_deref()), (Some("the administrator listener"), Some("the administrator listener")));
